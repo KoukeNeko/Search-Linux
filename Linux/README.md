@@ -6,7 +6,7 @@ This is an unofficial port. It is not made or supported by Office Commun, who ma
 
 ## Install
 
-Ubuntu 24.04 or later, Debian 13 or later, on amd64:
+On amd64. It is built and tested on Ubuntu 26.04. It uses nothing newer than GTK 4.12, libadwaita 1.5 and WebKitGTK 6.0, so Ubuntu 24.04 and Debian 13 should run it too, but nobody has tried.
 
 ```sh
 curl -LO https://github.com/KoukeNeko/Search/releases/download/linux-continuous/search-browser_amd64.deb
