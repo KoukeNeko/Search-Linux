@@ -1,0 +1,68 @@
+name: Linux
+
+# Builds Linux/ and keeps one rolling prerelease, linux-continuous, whose
+# .deb always has the same name:
+# https://github.com/KoukeNeko/Search/releases/download/linux-continuous/search-browser_amd64.deb
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-continuous
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Linux/target
+          key: linux-cargo-${{ runner.os }}-${{ hashFiles('Linux/Cargo.lock') }}
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          BUILD=${{ github.run_number }} ./package.sh
+          dpkg-deb --info search-browser_amd64.deb
+          dpkg-deb --contents search-browser_amd64.deb
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Built from $GITHUB_SHA. Replaced on every push to main.
+
+          Install: \`sudo apt install ./search-browser_amd64.deb\`"
+          git tag -f linux-continuous
+          git push -f origin linux-continuous
+          if gh release view linux-continuous > /dev/null 2>&1; then
+            gh release upload linux-continuous search-browser_amd64.deb --clobber
+            gh release edit linux-continuous --prerelease --notes "$notes"
+          else
+            gh release create linux-continuous search-browser_amd64.deb --prerelease \
+              --title "Search for Linux (continuous)" --notes "$notes"
+          fi

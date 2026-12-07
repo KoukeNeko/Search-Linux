@@ -1,0 +1,162 @@
+//! What you type is either a place or words to search for.
+//! The rules are the Mac app's (Sources/Search/Address.swift, Engine.swift).
+
+/// (id, name, template). The first is the default, as on the Mac.
+pub const ENGINES: [(&str, &str, &str); 8] = [
+    ("google", "Google", "https://www.google.com/search?q=%s"),
+    ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+    ("bing", "Bing", "https://www.bing.com/search?q=%s"),
+    ("ecosia", "Ecosia", "https://www.ecosia.org/search?q=%s"),
+    ("startpage", "Startpage", "https://www.startpage.com/sp/search?query=%s"),
+    ("kagi", "Kagi", "https://kagi.com/search?q=%s"),
+    ("brave", "Brave Search", "https://search.brave.com/search?q=%s"),
+    ("qwant", "Qwant", "https://www.qwant.com/?q=%s"),
+];
+
+/// The address typed, or None when it is words.
+pub fn url(typed: &str) -> Option<String> {
+    let text = typed.trim();
+    if text.is_empty() || text.contains(' ') {
+        return None;
+    }
+    // Written with a scheme, it is taken at its word.
+    if let Some(i) = text.find("://") {
+        let scheme = text[..i].to_ascii_lowercase();
+        return ["http", "https", "file", "about", "data"].contains(&scheme.as_str()).then(|| text.to_string());
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("about:") || lower.starts_with("data:") {
+        return Some(text.to_string());
+    }
+    // Everything else has to look like a host before it gets a scheme put in
+    // front of it. "hello world" is not a website, and neither is "todo".
+    let head = text.split(['/', '?', '#']).next().unwrap_or("");
+    if head.contains('@') {
+        return None; // an email address
+    }
+    if head.starts_with("[::1]") {
+        return Some(format!("http://{text}"));
+    }
+    let host = head.split(':').next().unwrap_or(head).to_lowercase();
+    if !looks_like_host(&host) {
+        return None;
+    }
+    // A local server almost never has a certificate.
+    let local = host == "localhost" || host.ends_with(".localhost") || lan_name(&host) || host == "0.0.0.0" || private_range(&host);
+    Some(format!("{}{text}", if local { "http://" } else { "https://" }))
+}
+
+fn lan_name(host: &str) -> bool {
+    ["local", "lan", "home", "home.arpa", "localdomain", "internal"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+fn octets(host: &str) -> Option<Vec<u8>> {
+    let parts: Vec<_> = host.split('.').map(|p| p.parse::<u8>().ok()).collect::<Option<_>>()?;
+    (parts.len() == 4).then_some(parts)
+}
+
+fn private_range(host: &str) -> bool {
+    octets(host).is_some_and(|o| o[0] == 10 || o[0] == 127 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1])))
+}
+
+fn looks_like_host(host: &str) -> bool {
+    if host == "localhost" || octets(host).is_some() {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-')) {
+        return false;
+    }
+    // A dotted thing ending in letters is a domain, one ending in digits is a version number.
+    let tld = labels[labels.len() - 1];
+    tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
+}
+
+/// Where words go: the engine's address with the words in it.
+pub fn search(words: &str, engine: &str) -> String {
+    let template = ENGINES.iter().find(|e| e.0 == engine).unwrap_or(&ENGINES[0]).2;
+    let escaped: String = words
+        .trim()
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    template.replace("%s", &escaped)
+}
+
+/// The host of an address, lower case, or None when it has none.
+// shortcut: no IPv6 literals or userinfo; use a URL parser if those ever matter.
+pub fn host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.split(':').next()?;
+    (!host.is_empty() && !url.starts_with("file:")).then(|| host.to_lowercase())
+}
+
+/// A host as sites are remembered by: without a leading www.
+pub fn site(url: &str) -> Option<String> {
+    host(url).map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
+}
+
+/// An address as the field shows it for editing: sent as it is, it goes back
+/// to the same page.
+pub fn editable(page: &str) -> String {
+    let Some((_, short)) = page.split_once("://") else { return page.to_string() };
+    let mut candidates = vec![short];
+    if let Some(bare) = short.strip_suffix('/') {
+        if !bare.contains('/') {
+            candidates.insert(0, bare);
+        }
+    }
+    for candidate in candidates {
+        if let Some(back) = url(candidate) {
+            if back == page || format!("{back}/") == page {
+                return candidate.to_string();
+            }
+        }
+    }
+    page.to_string()
+}
+
+/// What a tab says before the page has told us its title.
+pub fn pretty(url: &str) -> String {
+    let Some(host) = site(url) else { return url.to_string() };
+    let path = url.split_once("://").map(|p| p.1).and_then(|r| r.find('/').map(|i| &r[i..])).unwrap_or("");
+    if path.len() <= 1 { host } else { format!("{host}{path}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_and_words() {
+        assert_eq!(url("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(url("example.com/a?b=1").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(url("localhost:3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(url("192.168.1.1").as_deref(), Some("http://192.168.1.1"));
+        assert_eq!(url("printer.local").as_deref(), Some("http://printer.local"));
+        assert_eq!(url("http://example.com").as_deref(), Some("http://example.com"));
+        assert_eq!(url("about:blank").as_deref(), Some("about:blank"));
+        for words in ["hello world", "todo", "1.2.3", "me@example.com", "javascript://x", ""] {
+            assert_eq!(url(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn searching() {
+        assert_eq!(search("a b&c", "google"), "https://www.google.com/search?q=a%20b%26c");
+        assert_eq!(search("貓", "duckduckgo"), "https://duckduckgo.com/?q=%E8%B2%93");
+        assert_eq!(search("x", "nonsense"), "https://www.google.com/search?q=x");
+    }
+
+    #[test]
+    fn showing() {
+        assert_eq!(editable("https://example.com/"), "example.com");
+        assert_eq!(editable("https://example.com/a"), "example.com/a");
+        assert_eq!(editable("http://example.com/"), "http://example.com/");
+        assert_eq!(editable("http://localhost:3000/"), "localhost:3000");
+        assert_eq!(pretty("https://www.example.com/"), "example.com");
+        assert_eq!(pretty("https://www.example.com/a/b"), "example.com/a/b");
+        assert_eq!(site("https://WWW.Example.com:8080/x").as_deref(), Some("example.com"));
+        assert_eq!(host("file:///tmp/a.html"), None);
+    }
+}
