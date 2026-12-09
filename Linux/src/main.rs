@@ -2,9 +2,15 @@
 //! A GTK 4 / libadwaita window around WebKitGTK, after the Mac app.
 
 mod address;
+mod bookmarks;
 mod crx;
 mod extensions;
+mod passwords;
+mod prefs;
+mod secrets;
 mod shield;
+mod spaces;
+mod split;
 mod store;
 
 use adw::prelude::*;
@@ -99,6 +105,17 @@ struct Browser {
     ext_puzzle: gtk::MenuButton,
     side_panel: adw::Bin,
     store_banner: adw::Banner,
+
+    /// Split View (split.rs): the two tabs side by side, and whether the right one has the keyboard.
+    pair: RefCell<Option<(adw::TabPage, adw::TabPage)>>,
+    right_focus: Cell<bool>,
+    /// The right side was picked from the list: the left tab is shown with it in front.
+    redirect: Cell<bool>,
+    // Spaces (spaces.rs) and the Bookmarks menu's list (bookmarks.rs).
+    spaces: RefCell<store::Spaces>,
+    spaces_menu: gio::Menu,
+    space_button: gtk::MenuButton,
+    marks_menu: gio::Menu,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -151,7 +168,14 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("About Search", "app.about")]));
+        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
+        menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
+        let marks_menu = gio::Menu::new();
+        let spaces_menu = gio::Menu::new();
+        let spaces_all = gio::Menu::new();
+        spaces_all.append_section(None, &spaces_menu);
+        spaces_all.append_section(None, &menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space"), ("Delete Space…", "win.delete-space")]));
+        menu.insert_submenu(1, Some("Spaces"), &spaces_all);
 
         let header = adw::HeaderBar::new();
         header.pack_start(&icon_button("sidebar-show-symbolic", "Hide Sidebar", "win.fold"));
@@ -169,7 +193,7 @@ impl Browser {
         header.pack_end(&ext_box);
 
         let tab_menu = gio::Menu::new();
-        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep")]));
+        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep"), ("Show Beside This Tab", "win.menu-split")]));
         tab_menu.append_section(None, &menu_of(&[("Close Tab", "win.menu-close")]));
         let tabs = adw::TabView::builder().menu_model(&tab_menu).build();
         let tab_bar = adw::TabBar::builder().view(&tabs).autohide(false).build();
@@ -211,6 +235,9 @@ impl Browser {
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["navigation-sidebar"]).build();
         let side_header = adw::HeaderBar::builder().show_title(false).build();
         side_header.pack_end(&icon_button("tab-new-symbolic", "New Tab", "win.new-tab"));
+        // Which space this is, and the others; shown once there is more than one.
+        let space_button = gtk::MenuButton::builder().menu_model(&spaces_all).tooltip_text("Spaces").css_classes(["flat"]).visible(false).build();
+        side_header.pack_start(&space_button);
         let side = adw::ToolbarView::new();
         side.add_top_bar(&side_header);
         side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build()));
@@ -295,10 +322,27 @@ impl Browser {
             ext_puzzle,
             side_panel,
             store_banner,
+            pair: RefCell::default(),
+            right_focus: Cell::new(false),
+            redirect: Cell::new(false),
+            spaces: RefCell::new({
+                let mut spaces: store::Spaces = store::read("spaces.json");
+                if spaces.list.is_empty() {
+                    spaces = store::Spaces::default();
+                }
+                spaces.current = spaces.current.min(spaces.list.len() - 1);
+                spaces
+            }),
+            spaces_menu,
+            space_button,
+            marks_menu,
         });
         browser.connect();
         browser.actions(app);
-        app.set_menubar(Some(&menubar(app)));
+        browser.apply_settings();
+        browser.bookmarks_changed();
+        app.set_menubar(Some(&menubar(app, &browser.marks_menu, &spaces_all)));
+        browser.spaces_changed();
         browser.layout();
         browser.watch_downloads(&browser.network, false);
         browser.prepare_shield();
@@ -320,8 +364,13 @@ impl Browser {
         self.tab(page, |t| t.view.clone()).flatten()
     }
 
+    /// The tab in front; in Split View, the side with the keyboard.
     fn current(&self) -> Option<adw::TabPage> {
-        self.tabs.selected_page()
+        let page = self.tabs.selected_page()?;
+        match &*self.pair.borrow() {
+            Some((left, right)) if left == &page && self.right_focus.get() => Some(right.clone()),
+            _ => Some(page),
+        }
     }
 
     fn current_view(&self) -> Option<webkit::WebView> {
@@ -369,7 +418,8 @@ impl Browser {
     }
 
     fn new_tab(self: &Rc<Self>, url: &str, private: bool) -> adw::TabPage {
-        let page = self.add_page(url, None, private, None);
+        let beside = self.tabs.selected_page().filter(|_| self.settings.borrow().new_tab_next && !self.restoring.get());
+        let page = self.add_page(url, None, private, beside.as_ref());
         self.tabs.set_selected_page(&page);
         // The first tab of a row is selected before its state exists.
         self.selected();
@@ -421,7 +471,12 @@ impl Browser {
 
     fn make_view(self: &Rc<Self>, page: &adw::TabPage, private: bool, opener: Option<&webkit::WebView>) -> webkit::WebView {
         let content = webkit::UserContentManager::new();
-        let builder = webkit::WebView::builder().web_context(&self.context).settings(&self.web_settings).user_content_manager(&content);
+        let autoplay = match self.settings.borrow().autoplay.as_str() {
+            "allow" => webkit::AutoplayPolicy::Allow,
+            "never" => webkit::AutoplayPolicy::Deny,
+            _ => webkit::AutoplayPolicy::AllowWithoutSound,
+        };
+        let builder = webkit::WebView::builder().web_context(&self.context).settings(&self.web_settings).user_content_manager(&content).website_policies(&webkit::WebsitePolicies::builder().autoplay(autoplay).build());
         let view = match opener {
             Some(opener) => builder.related_view(opener).build(),
             None if private => {
@@ -434,7 +489,15 @@ impl Browser {
         };
         content.register_script_message_handler(WORLD, Some(WORLD));
         self.ext_attach(&content, page, private);
+        self.add_logins(&content, private);
         self.style(&content);
+        view.set_zoom_level(self.settings.borrow().zoom);
+        let (b, p) = (self.clone(), page.clone());
+        view.connect_has_focus_notify(move |view| {
+            if view.has_focus() {
+                b.view_focused(&p);
+            }
+        });
         let b = self.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {
             let link = hit.link_uri().filter(|_| hit.context_is_link());
@@ -573,6 +636,19 @@ impl Browser {
         if self.restoring.get() {
             return;
         }
+        // In Split View, either side picked shows the two, with that side in front.
+        let pair = self.pair.borrow().clone();
+        if let (Some((left, right)), Some(picked)) = (pair, self.tabs.selected_page()) {
+            if picked == right {
+                self.right_focus.set(true);
+                self.redirect.set(true);
+                self.tabs.set_selected_page(&left);
+                return;
+            }
+            if picked == left && !self.redirect.replace(false) {
+                self.right_focus.set(false);
+            }
+        }
         let Some(page) = self.current() else { return };
         let Some((url, has_view)) = self.tab(&page, |t| (t.url.clone(), t.view.is_some())) else { return };
         self.stop_picking();
@@ -607,7 +683,7 @@ impl Browser {
     /// A name of the user's own for the tab; empty gives the page's title back.
     fn rename_tab(self: &Rc<Self>, page: &adw::TabPage) {
         let entry = gtk::Entry::builder().text(page.title()).activates_default(true).build();
-        let dialog = adw::AlertDialog::builder().heading("Rename Tab").extra_child(&entry).build();
+        let dialog = adw::AlertDialog::builder().heading("Rename Tab").extra_child(&entry).focus_widget(&entry).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("rename", "Rename")]);
         dialog.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("rename"));
@@ -625,7 +701,7 @@ impl Browser {
 
     /// Its page and process go; the tab stays, and loads again when looked at.
     fn sleep_tab(&self, page: &adw::TabPage) {
-        if self.current().as_ref() == Some(page) {
+        if self.current().as_ref() == Some(page) || self.in_pair(page) {
             return self.toast("The tab in front can't sleep");
         }
         let Some((holder, Some(view))) = self.tab(page, |t| (t.holder.clone(), t.view.take())) else { return };
@@ -806,7 +882,7 @@ impl Browser {
         let Some((Some(view), was)) = self.tab(page, |t| (t.view.clone(), t.shielded)) else { return };
         let Some(filter) = self.filter.borrow().clone() else { return };
         let site = going.map(String::from).or_else(|| view.uri().map(String::from)).and_then(|url| address::site(&url));
-        let want = site.is_none_or(|site| !shield::paused(&self.settings.borrow().shield_paused, &site));
+        let want = self.settings.borrow().shield && site.is_none_or(|site| !shield::paused(&self.settings.borrow().shield_paused, &site));
         let Some(content) = view.user_content_manager().filter(|_| want != was) else { return };
         if want {
             content.add_filter(&filter);
@@ -862,12 +938,16 @@ impl Browser {
     }
 
     /// What pick.js says: an element was clicked, or Escape was pressed.
-    fn page_said(&self, page: &adw::TabPage, text: &str) {
+    fn page_said(self: &Rc<Self>, page: &adw::TabPage, text: &str) {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(text) else { return };
+        // logins.js.
+        if said.get("login").is_some() || said.get("wants_login").is_some() {
+            return self.login_said(page, &said);
+        }
         // Only while hiding, and only from the tab that is.
         if self.picking.borrow().as_ref() != self.view(page).as_ref() {
             return;
         }
-        let Ok(said) = serde_json::from_str::<serde_json::Value>(text) else { return };
         if said["done"] == true {
             self.picking.replace(None);
             self.hide_banner.set_revealed(false);
@@ -960,7 +1040,7 @@ impl Browser {
         network.connect_download_started(move |_, download| {
             let (b1, from) = (b.clone(), download.web_view());
             download.connect_decide_destination(move |download, suggested| {
-                let folder = glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(|| glib::home_dir().join("Downloads"));
+                let folder = b1.downloads_folder();
                 let _ = std::fs::create_dir_all(&folder);
                 download.set_destination(&free_name(&folder, suggested).to_string_lossy());
                 // A tab opened only for the download has no page to show. It
@@ -1110,11 +1190,17 @@ impl Browser {
         self.panel(
             "Bookmarks",
             "No bookmarks yet",
-            |b| b.bookmarks.borrow().iter().map(|k| Item { title: k.title.clone(), subtitle: address::editable(&k.url), key: k.url.clone() }).collect(),
+            |b| {
+                b.bookmarks
+                    .borrow()
+                    .iter()
+                    .map(|k| Item { title: k.title.clone(), subtitle: if k.folder.is_empty() { address::editable(&k.url) } else { format!("{} · {}", k.folder, address::editable(&k.url)) }, key: k.url.clone() })
+                    .collect()
+            },
             |b, url| b.open(url),
             Some(Rc::new(|b: &Rc<Browser>, url: &str| {
                 b.bookmarks.borrow_mut().retain(|k| k.url != url);
-                store::write("bookmarks.json", &*b.bookmarks.borrow());
+                b.bookmarks_changed();
             })),
         );
     }
@@ -1200,6 +1286,14 @@ impl Browser {
     }
 
     fn save(&self) {
+        store::write("session.json", &self.session());
+        if self.history_changed.replace(false) {
+            store::write("history.json", &*self.history.borrow());
+        }
+    }
+
+    /// The tabs open now, as session.json keeps them.
+    fn session(&self) -> store::Session {
         let mut session = store::Session { tabs: Vec::new(), active: -1 };
         let front = self.current();
         for page in self.pages() {
@@ -1215,10 +1309,7 @@ impl Browser {
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
             session.tabs.push(store::Entry { url, title, pin });
         }
-        store::write("session.json", &session);
-        if self.history_changed.replace(false) {
-            store::write("history.json", &*self.history.borrow());
-        }
+        session
     }
 
     fn save_soon(self: &Rc<Self>) {
@@ -1236,7 +1327,21 @@ impl Browser {
 
     /// Last session's tabs come back, and only the one in front loads.
     fn restore(self: &Rc<Self>, opening: bool) {
-        let session: store::Session = store::read("session.json");
+        let session: store::Session = if self.settings.borrow().restore { store::read("session.json") } else { store::Session { tabs: vec![], active: -1 } };
+        self.open_session(&session);
+        // Started for a link: the link is the page in front, and last time's stays asleep.
+        if opening {
+            return;
+        }
+        if session.tabs.is_empty() || session.active < 0 {
+            self.new_tab("", false);
+        } else {
+            self.selected();
+        }
+    }
+
+    /// A set of tabs in the row, none loaded yet.
+    fn open_session(&self, session: &store::Session) {
         self.restoring.set(true);
         let pages: Vec<_> = session
             .tabs
@@ -1251,15 +1356,6 @@ impl Browser {
             self.tabs.set_selected_page(front);
         }
         self.restoring.set(false);
-        // Started for a link: the link is the page in front, and last time's stays asleep.
-        if opening {
-            return;
-        }
-        if pages.is_empty() || session.active < 0 {
-            self.new_tab("", false);
-        } else {
-            self.selected();
-        }
     }
 
     fn connect(self: &Rc<Self>) {
@@ -1269,7 +1365,11 @@ impl Browser {
         self.tabs.connect_close_page(move |tabs, page| {
             // Pinned tabs stay until they are unpinned, as in the tab bar.
             let closes = !page.is_pinned();
-            if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty()) {
+            if closes && b.in_pair(page) {
+                b.unsplit();
+            }
+            // Switching spaces takes tabs away without closing them.
+            if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
                 b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None });
             }
             tabs.close_page_finish(page, closes);
@@ -1294,7 +1394,7 @@ impl Browser {
                     });
                 }
             }
-            if tabs.n_pages() == 0 {
+            if tabs.n_pages() == 0 && !b.restoring.get() {
                 b.new_tab("", false);
             }
             b.save_soon();
@@ -1362,7 +1462,11 @@ impl Browser {
             let Some(row) = row else { return };
             let page = b.tabs.nth_page(row.index());
             if b.current().as_ref() != Some(&page) {
-                b.tabs.set_selected_page(&page);
+                // The other side of the split in front: only the keyboard moves.
+                match b.view(&page).filter(|_| b.in_pair(&page) && b.tabs.selected_page().is_some_and(|s| b.in_pair(&s))) {
+                    Some(view) => drop(view.grab_focus()),
+                    None => b.tabs.set_selected_page(&page),
+                }
             }
         });
         let b = self.clone();
@@ -1571,13 +1675,27 @@ impl Browser {
                 if had {
                     bookmarks.retain(|k| k.url != url);
                 } else {
-                    bookmarks.insert(0, store::Bookmark { title: page.title().into(), url });
+                    bookmarks.insert(0, store::Bookmark { title: page.title().into(), url, folder: String::new() });
                 }
-                store::write("bookmarks.json", &*bookmarks);
                 had
             };
+            b.bookmarks_changed();
             b.toast(if had { "Bookmark removed" } else { "Bookmarked" });
         });
+        action!("edit-bookmark", ["<Ctrl><Alt>b"], |b| b.edit_bookmark());
+        action!("import-bookmarks", none, |b| b.import_bookmarks());
+        action!("export-bookmarks", none, |b| b.export_bookmarks());
+        action!("settings", ["<Ctrl>comma"], |b| b.show_settings());
+        action!("passwords", none, |b| b.show_passwords());
+        action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
+        action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
+        action!("menu-split", none, |b| {
+            let (Some(front), Some(page)) = (b.tabs.selected_page(), b.menu_page.borrow().clone()) else { return };
+            b.split_with(&front, &page);
+        });
+        action!("new-space", none, |b| b.new_space());
+        action!("rename-space", none, |b| b.rename_space());
+        action!("delete-space", none, |b| b.delete_space());
         action!("bookmarks", ["<Ctrl><Shift>o"], |b| b.show_bookmarks());
         action!("history", ["<Ctrl>y"], |b| b.show_history());
         action!("downloads", ["<Ctrl><Shift>j"], |b| b.show_downloads());
@@ -1640,6 +1758,13 @@ impl Browser {
                     view.save_to_file(&file, webkit::SaveMode::Mhtml, NO_CANCEL, |_| {});
                 }
             });
+        });
+        action!("copy-clean", none, |b| {
+            let url = b.current_url();
+            if !url.is_empty() {
+                b.window.clipboard().set_text(&address::clean(&url));
+                b.toast("Clean link copied");
+            }
         });
         action!("copy-markdown", none, |b| {
             let Some(page) = b.current().filter(|p| !b.url(p).is_empty()) else { return };
@@ -1810,6 +1935,32 @@ impl Browser {
             app.set_accels_for_action(&format!("win.tab({n})"), &[&format!("<Ctrl>{n}")]);
         }
 
+        let space = gio::SimpleAction::new_stateful("space", Some(glib::VariantTy::INT32), &(self.spaces.borrow().current as i32).to_variant());
+        let b = self.clone();
+        space.connect_activate(move |_, n| {
+            if let Some(n) = n.and_then(|n| n.get::<i32>()).and_then(|n| usize::try_from(n).ok()) {
+                b.switch_space(n);
+            }
+        });
+        self.window.add_action(&space);
+        for n in 0..9 {
+            app.set_accels_for_action(&format!("win.space({n})"), &[&format!("<Ctrl><Alt>{}", n + 1)]);
+        }
+        // Any address, from the Bookmarks menu.
+        let open_url = gio::SimpleAction::new("open-url", Some(glib::VariantTy::STRING));
+        let b = self.clone();
+        open_url.connect_activate(move |_, url| {
+            if let Some(url) = url.and_then(|u| u.get::<String>()) {
+                b.open(&url);
+            }
+        });
+        self.window.add_action(&open_url);
+        // The program menu's Settings, in the desktop's menu bar.
+        let preferences = gio::SimpleAction::new("preferences", None);
+        let b = self.clone();
+        preferences.connect_activate(move |_, _| b.show_settings());
+        app.add_action(&preferences);
+
         let engine = gio::SimpleAction::new_stateful("engine", Some(glib::VariantTy::STRING), &self.settings.borrow().engine.to_variant());
         let b = self.clone();
         engine.connect_activate(move |action, chosen| {
@@ -1828,7 +1979,7 @@ fn global_menu_bar() -> bool {
 }
 
 /// The menus, as the Mac app's menu bar has them. Each item shows its shortcut.
-fn menubar(app: &adw::Application) -> gio::Menu {
+fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio::Menu {
     let menu = |sections: &[&[(&str, &str)]]| {
         let menu = gio::Menu::new();
         for section in sections {
@@ -1859,8 +2010,9 @@ fn menubar(app: &adw::Application) -> gio::Menu {
         &menu(&[
             &[("Undo", "win.undo"), ("Redo", "win.redo")],
             &[("Cut", "win.cut"), ("Copy", "win.copy"), ("Paste", "win.paste"), ("Paste and Match Style", "win.paste-plain"), ("Select All", "win.select-all")],
-            &[("Copy Address", "win.copy-address"), ("Copy as Markdown Link", "win.copy-markdown")],
+            &[("Copy Address", "win.copy-address"), ("Copy Clean Link", "win.copy-clean"), ("Copy as Markdown Link", "win.copy-markdown"), ("Fill Saved Password", "win.fill-password")],
             &[("Find…", "win.find"), ("Find Next", "win.find-next"), ("Find Previous", "win.find-previous")],
+            &[("Settings…", "win.settings")],
         ]),
     );
     let view = menu(&[
@@ -1884,10 +2036,17 @@ fn menubar(app: &adw::Application) -> gio::Menu {
             &[("Back", "win.back"), ("Forward", "win.forward")],
             &[("Show Next Tab", "win.next-tab"), ("Show Previous Tab", "win.previous-tab"), ("Search Tabs…", "win.switch-tab")],
             &[("Pin Tab", "win.pin-tab"), ("Rename Tab…", "win.rename-tab"), ("Duplicate Tab", "win.duplicate-tab"), ("Paste and Go", "win.paste-go")],
+            &[("Split View", "win.split")],
             &[("Close Other Tabs", "win.close-others"), ("Close Tabs Below", "win.close-below"), ("Mute Tab", "win.mute")],
         ]),
     );
-    bar.append_submenu(Some("Bookmarks"), &menu(&[&[("Add This Page", "win.bookmark"), ("Show Bookmarks…", "win.bookmarks")]]));
+    bar.append_submenu(Some("Spaces"), spaces);
+    let bookmarks = menu(&[
+        &[("Add This Page", "win.bookmark"), ("Edit Bookmark…", "win.edit-bookmark"), ("Show Bookmarks…", "win.bookmarks")],
+        &[("Import Bookmarks…", "win.import-bookmarks"), ("Export Bookmarks…", "win.export-bookmarks")],
+    ]);
+    bookmarks.append_section(None, marks);
+    bar.append_submenu(Some("Bookmarks"), &bookmarks);
     bar.append_submenu(Some("History"), &menu(&[&[("Show History…", "win.history"), ("Downloads…", "win.downloads")], &[("Clear History…", "win.clear-history"), ("Clear Browsing Data…", "win.clear-data")]]));
     bar.append_submenu(Some("Extensions"), &menu(&[&[("Manage Extensions…", "win.extensions")], &[("Chrome Web Store", "win.web-store"), ("Load Unpacked…", "win.load-unpacked")]]));
     bar

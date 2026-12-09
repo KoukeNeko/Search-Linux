@@ -123,9 +123,49 @@ pub fn pretty(url: &str) -> String {
     if path.len() <= 1 { host } else { format!("{host}{path}") }
 }
 
+/// Copy Clean Link: the address without parameters that only say where a click
+/// came from (the Mac app's CleanLink.swift). Unknown ones stay; a signed address is left whole.
+pub fn clean(url: &str) -> String {
+    const TRACKING: [&str; 15] = ["fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid", "mc_eid", "igshid", "igsh", "_hsenc", "_hsmi", "mkt_tok"];
+    const SIGNED: [&str; 4] = ["x-amz-signature", "x-goog-signature", "signature", "sig"];
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return url.to_string();
+    }
+    let (rest, fragment) = url.split_once('#').map_or((url, None), |(r, f)| (r, Some(f)));
+    let Some((base, query)) = rest.split_once('?').filter(|(_, q)| !q.is_empty()) else { return url.to_string() };
+    let host = host(url).unwrap_or_default();
+    let name = |piece: &str| piece.split('=').next().unwrap_or("").replace('+', " ").to_lowercase();
+    let pieces: Vec<&str> = query.split('&').collect();
+    if pieces.iter().any(|p| SIGNED.contains(&name(p).as_str())) {
+        return url.to_string();
+    }
+    let tracks = |n: &str| n.starts_with("utm_") || TRACKING.contains(&n) || (n == "si" && ["youtube.com", "youtu.be", "spotify.com"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))));
+    let kept: Vec<&str> = pieces.iter().copied().filter(|p| !tracks(&name(p))).collect();
+    if kept.len() == pieces.len() {
+        return url.to_string();
+    }
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out = format!("{out}?{}", kept.join("&"));
+    }
+    if let Some(f) = fragment {
+        out = format!("{out}#{f}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_links() {
+        assert_eq!(clean("https://a.example/p?id=3&utm_source=x&fbclid=y#top"), "https://a.example/p?id=3#top");
+        assert_eq!(clean("https://a.example/p?utm_medium=z"), "https://a.example/p");
+        assert_eq!(clean("https://youtu.be/abc?si=me"), "https://youtu.be/abc");
+        assert_eq!(clean("https://other.example/?si=keep"), "https://other.example/?si=keep");
+        assert_eq!(clean("https://s3.example/f?X-Amz-Signature=1&utm_source=x"), "https://s3.example/f?X-Amz-Signature=1&utm_source=x");
+    }
 
     #[test]
     fn places_and_words() {

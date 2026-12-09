@@ -19,7 +19,7 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 
 - **One field.** Type an address and you go there; type words and you search. It finishes addresses from your own history and bookmarks, and nothing you type is sent anywhere until you press Return.
 - **Chrome extensions.** Add one from the Chrome Web Store: open its page and press Add to Search, or paste its link in Extensions. Search downloads the package, checks the developer's signature against the extension's id, and asks before adding it, with what it will be able to do. Load Unpacked runs an extension from its folder, as Chrome's developer mode does. Extensions get their toolbar button and popup, pinned beside the field or in the puzzle menu, their options page, background page or service worker, content scripts and styles, context-menu items, keyboard commands, notifications, storage, messages and ports, alarms, cookies, tabs, scripting and user scripts, side panels, offscreen documents, native messaging hosts installed for Chrome or Chromium, and `declarativeNetRequest`, whose block, allow and upgrade rules become WebKit content blockers. Web Store extensions are kept up to date. What WebKit can't give an extension it is told plainly: `webRequest` sees no requests, redirect and header rules are skipped, and messages reach content scripts in a tab's top frame only.
-- **A menu bar.** On a desktop with a global menu bar, as Nekoland, the menus are there and not in the window: File, Edit, View, Tabs, Bookmarks, History and Extensions, each item with its shortcut, as the Mac app's. Elsewhere they stay in the window's menu.
+- **A menu bar.** On a desktop with a global menu bar, as Nekoland, the menus are there and not in the window: File, Edit, View, Tabs, Spaces, Bookmarks, History and Extensions, each item with its shortcut, as the Mac app's. Elsewhere they stay in the window's menu.
 - **Tabs down the left, or across the top.** `Ctrl+Shift+S` switches, `Ctrl+S` folds them away. Right-click a tab to pin, rename, duplicate, put to sleep or close it; a pinned tab stays put until it is unpinned or closed from that menu. `Ctrl+K` lists your open tabs by name. Close Other Tabs and Close Tabs Below are in the Tabs menu, and `Ctrl+Shift+M` mutes a tab.
 - **Last session's tabs come back, and cost nothing until you click them.** A tab you have not looked at yet has no web view and no process, and a tab you close gives its process back at once. The same goes for a link you middle-click or Ctrl-click: it waits in a tab of its own and loads when you go to it.
 - **Private tabs.** `Ctrl+Shift+N`. Each has its own cookie jar, is left out of the history and the session, and leaves nothing behind when it closes; what you hide on a page there is not remembered either.
@@ -27,7 +27,11 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 - **Reading mode.** `Ctrl+Shift+R` strips a page down to the article; again brings the page back.
 - **Hide anything, for good.** `Ctrl+Shift+H`, then click a cookie banner or an overlay. It is still gone on that site next time, before the page draws. `Ctrl+Shift+U` lists what is hidden on the site and brings things back.
 - **Find on page.** `Ctrl+F`.
-- **Bookmarks, history, downloads.** Each a searchable panel. Downloads go to your Downloads folder. Clear History and Clear Browsing Data (`Ctrl+Shift+Delete`) are in the History menu.
+- **Split View.** `Ctrl+Shift+\` shows the tab in front and the next one side by side; again, apart. Right-click a tab for Show Beside This Tab. Both stay tabs in the list, and the side you click is the tab in front: the field, the buttons and the menus follow it.
+- **Spaces.** Named sets of tabs, one shown at a time: New Space in the Spaces menu, `Ctrl+Alt+1`–`9` to go between them. Each keeps its tabs for when you come back; the sidebar's button names the one you are in.
+- **Passwords.** When you sign in, Search offers to save the password, in your desktop's keyring (GNOME Keyring, KeePassXC, anything that speaks the Secret Service), never in its own files. Next time the page comes filled in, only on the very site it was saved for and only while the keyring is open; Fill Saved Password (`Ctrl+Shift+L`) unlocks it and fills. Settings lists them: click one to copy it, or remove it. Never in a private tab.
+- **Bookmarks, history, downloads.** Each a searchable panel. Bookmarks go in folders (Edit Bookmark, `Ctrl+Alt+B`; a folder in a folder is written `Work / Docs`), the Bookmarks menu lists them, and they import from and export to the HTML file every browser reads. Clear History and Clear Browsing Data (`Ctrl+Shift+Delete`) are in the History menu.
+- **Settings** (`Ctrl+,`): the search engine; whether last time's tabs come back, where new tabs open and whether the tabs are down the left; where downloads go; the ad blocker, third-party cookies and passwords; JavaScript, auto-play and page zoom; bookmarks import and export, and extensions.
 - **Where a link goes,** in the page's corner while the pointer is on it. Save Page As keeps a page as one `.mhtml` file; Open File (`Ctrl+O`) opens one from disk; Copy as Markdown Link copies `[title](address)`.
 - **Light or dark,** following the system; pages follow too.
 
@@ -42,31 +46,33 @@ The Mac app's shortcuts, with Ctrl where it has ⌘.
 | `Ctrl+F` find · `Ctrl+D` duplicate tab · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+B` bookmark this page · `Ctrl+Shift+O` bookmarks · `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
 | `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin · `Ctrl++` `Ctrl+-` `Ctrl+0` zoom | `Ctrl+P` print · `Ctrl+Shift+I` WebKit's Web Inspector · `Ctrl+Q` quit |
 | `Ctrl+O` open file · `Ctrl+Shift+W` close window · `F11` full screen | `Ctrl+Shift+M` mute tab · `Ctrl+Shift+Delete` clear browsing data |
+| `Ctrl+Shift+\` Split View · `Ctrl+Alt+1`–`9` spaces · `Ctrl+,` settings | `Ctrl+Alt+B` edit bookmark · `Ctrl+Shift+L` fill saved password |
 
 `Esc` in the field puts the page's address back.
 
 ## What is not here
 
-Left out of this port, on purpose or for now:
+Left out of this port, on purpose or for now. [PARITY.md](PARITY.md) goes through the Mac app file by file.
 
 - Sync with iCloud, and Handoff.
-- Passwords: no keychain, no passkeys, no import from other browsers.
+- Passkeys, password generation, and importing passwords from other browsers.
 - Chrome themes, and the parts of extensions WebKit has no hook for (see above).
 - The Mac app's own DevTools. WebKit's Web Inspector is there instead.
 - Self-update. The package manager, or downloading the `.deb` again, updates it.
 - The AI engine, page summaries and questions.
-- Split View, Spaces, profiles, tab groups, pin folders, small windows, more than one window.
+- Profiles, tab groups, pin folders, small windows, more than one window, Split View of more than two tabs.
 - Floating video, the themes behind a blank tab, the bookmarks bar, translation, site styles, custom filter lists.
 - The Mac app's YouTube and SoundCloud page scripts. Their network rules are in the block list; what only a script can skip is not skipped.
-- A settings window. The search engine and the layout are in the menu.
+- The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first, Wi-Fi sign-in detection, and the like.
 
-Bookmarks here are a flat list, not folders. Reading mode is a small article finder, not the Mac app's.
+Reading mode is a small article finder, not the Mac app's.
 
 ## Where things are
 
 | What | Where |
 |---|---|
-| Open tabs, history, bookmarks, hidden elements, downloads, settings | Small JSON files in `~/.local/share/search/`: `session.json`, `history.json`, `bookmarks.json`, `hidden.json`, `downloads.json`, `settings.json` |
+| Open tabs, spaces, history, bookmarks, hidden elements, downloads, settings | Small JSON files in `~/.local/share/search/`: `session.json`, `spaces.json`, `history.json`, `bookmarks.json`, `hidden.json`, `downloads.json`, `settings.json` |
+| Passwords | Your desktop's keyring, through the Secret Service |
 | Cookies and site data | WebKit's own store, in `~/.local/share/search/webkit/` |
 | Extensions | From the Web Store in `~/.local/share/search/Extensions/`, what they keep in `~/.local/share/search/extensions/`, the list in `extensions.json` |
 | The compiled block lists | `~/.local/share/search/filters/` |
@@ -100,6 +106,8 @@ Rust with the `gtk4`, `libadwaita` and `webkit6` crates, and `serde` for the JSO
 - `src/extensions.rs`: the extension host: `chrome-extension://`, background pages, content scripts, the chrome.* calls, the toolbar and the Extensions window.
 - `src/ext_api.js`: chrome.* as extensions call it, run in each of an extension's pages and content-script worlds.
 - `src/crx.rs`: the Web Store's CRX3 packages, their signatures checked before anything is unpacked (the Mac app's `Crx.swift`).
+- `src/prefs.rs`: the settings window. `src/split.rs`: Split View. `src/spaces.rs`: spaces. `src/bookmarks.rs`: folders, the Bookmarks menu, and the HTML file.
+- `src/secrets.rs`: the keyring, over D-Bus. `src/passwords.rs` and `src/logins.js`: offering, saving and filling passwords.
 - `src/pick.js`, `src/reader.js`: hiding an element, and reading mode. Both run in a script world of their own, out of the page's reach.
 
 ## License

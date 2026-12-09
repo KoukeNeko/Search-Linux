@@ -1031,6 +1031,7 @@ impl Browser {
                 }
             }
             self.ext_attach(&content, &page, private);
+            self.add_logins(&content, private);
             self.style(&content);
         }
         self.ext_toolbar();
@@ -2270,13 +2271,13 @@ impl Browser {
             }
             "create" => {
                 let b = args.first().cloned().unwrap_or(Value::Null);
-                let bookmark = store::Bookmark { title: b["title"].as_str().unwrap_or("").to_string(), url: b["url"].as_str().unwrap_or("").to_string() };
+                let bookmark = store::Bookmark { title: b["title"].as_str().unwrap_or("").to_string(), url: b["url"].as_str().unwrap_or("").to_string(), folder: String::new() };
                 if bookmark.url.is_empty() {
-                    return reply(Err("Search keeps bookmarks in one list, without folders".into()));
+                    return reply(Err("Extensions can't make bookmark folders in Search".into()));
                 }
                 let made = node(0, &bookmark);
                 self.bookmarks.borrow_mut().insert(0, bookmark);
-                store::write("bookmarks.json", &*self.bookmarks.borrow());
+                self.bookmarks_changed();
                 reply(Ok(made));
             }
             "update" => {
@@ -2293,14 +2294,14 @@ impl Browser {
                     }
                     Some(node(i, b))
                 });
-                store::write("bookmarks.json", &*self.bookmarks.borrow());
+                self.bookmarks_changed();
                 reply(updated.ok_or_else(|| "Can't find bookmark for id.".into()));
             }
             "remove" => {
                 let index = args.first().and_then(|a| a.as_str()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| i.checked_sub(1));
                 if let Some(i) = index.filter(|i| *i < self.bookmarks.borrow().len()) {
                     self.bookmarks.borrow_mut().remove(i);
-                    store::write("bookmarks.json", &*self.bookmarks.borrow());
+                    self.bookmarks_changed();
                 }
                 reply(Ok(Value::Null));
             }

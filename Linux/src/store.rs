@@ -64,6 +64,9 @@ pub struct Visit {
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+    /// The folder it is in, "Work / Docs" when nested; empty at the top.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 /// hidden.json: what was hidden on each site, by its selector.
@@ -95,11 +98,63 @@ pub struct Settings {
     pub shield_paused: Vec<String>,
     pub width: i32,
     pub height: i32,
+    /// Last time's tabs come back when Search opens.
+    pub restore: bool,
+    pub new_tab_next: bool,
+    /// The ad blocker, everywhere it isn't paused.
+    pub shield: bool,
+    pub third_party_cookies: bool,
+    pub javascript: bool,
+    pub zoom: f64,
+    pub offer_passwords: bool,
+    /// Empty for the Downloads folder.
+    pub download_dir: String,
+    /// allow, no-sound or never: video and sound starting by themselves.
+    pub autoplay: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { engine: "google".into(), tabs_on_top: false, folded: false, shield_paused: vec![], width: 1200, height: 800 }
+        Settings {
+            engine: "google".into(),
+            tabs_on_top: false,
+            folded: false,
+            shield_paused: vec![],
+            width: 1200,
+            height: 800,
+            restore: true,
+            new_tab_next: false,
+            shield: true,
+            third_party_cookies: false,
+            javascript: true,
+            zoom: 1.0,
+            offer_passwords: true,
+            download_dir: String::new(),
+            autoplay: "no-sound".into(),
+        }
+    }
+}
+
+/// spaces.json: named sets of tabs. The one in use is in session.json.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Space {
+    pub name: String,
+    #[serde(default)]
+    pub tabs: Vec<Entry>,
+    #[serde(default)]
+    pub active: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spaces {
+    pub current: usize,
+    pub list: Vec<Space>,
+}
+
+impl Default for Spaces {
+    fn default() -> Self {
+        Spaces { current: 0, list: vec![Space { name: "Personal".into(), ..Space::default() }] }
     }
 }
 

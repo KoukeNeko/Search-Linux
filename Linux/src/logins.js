@@ -1,0 +1,49 @@
+// Passwords: says when a sign-in is sent, so Search can offer to save it, and
+// fills one in when asked. Runs in Search's own world, top frame only.
+(() => {
+  if (window.__searchFill) return;
+  const post = (m) => window.webkit.messageHandlers.search.postMessage(JSON.stringify(m));
+  const passwords = () => [...document.querySelectorAll("input[type=password]")];
+  // The text field just before the password: the user name.
+  const userFor = (pass) => {
+    let user = null;
+    for (const f of (pass.form || document).querySelectorAll("input")) {
+      if (f === pass) break;
+      if (/^(text|email|tel)$/.test(f.type) || f.autocomplete === "username") user = f;
+    }
+    return user;
+  };
+  let sent = "";
+  const offer = () => {
+    const pass = passwords().find((p) => p.value);
+    if (!pass) return;
+    const user = userFor(pass);
+    const key = (user ? user.value : "") + "\n" + pass.value;
+    if (key === sent) return;
+    sent = key;
+    post({ login: { user: user ? user.value : "", password: pass.value } });
+  };
+  document.addEventListener("submit", offer, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.type === "password") offer(); }, true);
+  document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("button, input[type=submit]")) offer(); }, true);
+  window.__searchFill = (user, password) => {
+    const pass = passwords()[0];
+    if (!pass) return false;
+    // The prototype's setter, so pages that watch their fields see the change.
+    const set = (el, v) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const field = userFor(pass);
+    if (field && user) set(field, user);
+    set(pass, password);
+    return true;
+  };
+  const ask = () => passwords().length > 0 && (post({ wants_login: true }), true);
+  if (!ask()) {
+    const watch = new MutationObserver(() => { if (ask()) watch.disconnect(); });
+    watch.observe(document.documentElement, { childList: true, subtree: true });
+    setTimeout(() => watch.disconnect(), 15000);
+  }
+})();
