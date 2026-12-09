@@ -95,7 +95,8 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | Mac | Linux |
 |---|---|
 | `Extensions`, `ExtensionsUI`, `ExtensionShims`, `ExtensionPopup`, `ExtensionNative`, `ExtensionOffscreen`, `ExtensionOptionalGrants`, `ExtensionSiteAccess`, `ExtensionWatch`, `ExtensionSandbox`, `ExtensionPageScript`, `SidePanel`, `Crx`, `StoreRelay` | Here, in Search's own extension host (`extensions.rs`, `ext_api.js`, `crx.rs`): Web Store install with the signature checked, popups, background pages and service workers, content scripts, the chrome.* calls, side panels, offscreen documents, native messaging, `declarativeNetRequest` blocks. |
-| `ExtensionDevtools`, `ExtensionCapture`, `RecordingIndicator`, `ExtensionProxy`, `ExtensionExternal`, `ExtensionFetch`, `ExtensionSocket` | Not yet, or not possible where WebKitGTK has no hook (`webRequest`, `devtools` panels, redirect rules). |
+| `ExtensionProxy` | Here, further than the Mac, which checks what an extension sets but routes nothing yet: `chrome.proxy.settings` with the `proxy` permission. `direct`, `system` and `fixed_servers` (one HTTP or SOCKS5 proxy, its bypass list) are followed, over the proxy in Settings as in Chrome, by pages and Search's own requests alike; a PAC script, auto-detection, an HTTPS or SOCKS4 proxy are refused so the extension hears so. `get` says whose it is. Turned off or removed, the extension's proxy goes with it. Different proxies per scheme, a proxy that asks for a password, and keeping it over a restart: not yet. |
+| `ExtensionDevtools`, `ExtensionCapture`, `RecordingIndicator`, `ExtensionExternal`, `ExtensionFetch`, `ExtensionSocket` | Not yet, or not possible where WebKitGTK has no hook (`webRequest`, `devtools` panels, redirect rules). |
 | `SafariApps` | Not possible: Safari extensions inside Mac apps. |
 
 ## The program

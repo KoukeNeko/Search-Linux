@@ -700,7 +700,7 @@
       ["cookies", "images", "javascript", "location", "plugins", "popups", "notifications", "microphone", "camera", "automaticDownloads", "clipboard"].map((n) => [n, { get: quiet({ setting: "allow" }), set: quiet(undefined), clear: quiet(undefined), getResourceIdentifiers: quiet([]) }]),
     );
     const debuggerApi = { attach: call("unsupported", () => ["debugger"]), detach: quiet(undefined), sendCommand: call("unsupported", () => ["debugger"]), getTargets: quiet([]), onEvent: event("debugger.onEvent"), onDetach: event("debugger.onDetach") };
-    const proxy = { settings: { get: quiet({ value: { mode: "system" }, levelOfControl: "controllable_by_this_extension" }), set: call("unsupported", () => ["proxy"]), clear: quiet(undefined), onChange: event("proxy.settings.onChange") }, onProxyError: event("proxy.onProxyError") };
+    const proxy = { settings: { get: call("proxy.get"), set: call("proxy.set"), clear: call("proxy.clear"), onChange: event("proxy.settings.onChange") }, onProxyError: event("proxy.onProxyError") };
     const omnibox = { setDefaultSuggestion: quiet(undefined), onInputStarted: event("omnibox.onInputStarted"), onInputChanged: event("omnibox.onInputChanged"), onInputEntered: event("omnibox.onInputEntered"), onInputCancelled: event("omnibox.onInputCancelled"), onDeleteSuggestion: event("omnibox.onDeleteSuggestion") };
 
     Object.assign(chrome, {

@@ -779,6 +779,7 @@ impl Browser {
     }
 
     fn ext_stop(self: &Rc<Self>, id: &str) {
+        crate::proxy::extension_clear(id);
         let old_filter = self.ext(id, |e| {
             e.background = None;
             e.offscreen = None;
@@ -1998,6 +1999,13 @@ impl Browser {
                     (_, Ok(f)) => json!([f]),
                     _ => Value::Null,
                 }));
+            }
+            c if c.starts_with("proxy.") && !self.ext(id, |e| e.has("proxy")).unwrap_or(false) => reply(Err(format!("{c} needs the \"proxy\" permission"))),
+            "proxy.get" => reply(Ok(crate::proxy::extension_get(id))),
+            "proxy.set" => reply(crate::proxy::extension_set(id, &arg(0)["value"]).map(|()| Value::Null)),
+            "proxy.clear" => {
+                crate::proxy::extension_clear(id);
+                reply(Ok(Value::Null))
             }
             "privacy.get" => reply(Ok(json!({"value": arg(0) == "on", "levelOfControl": "not_controllable"}))),
             c if c.starts_with("browsingData.") => {
