@@ -19,11 +19,10 @@ fn dusk_source(on: bool) -> String {
     format!(r#"({whole})({{"on":{on},"mode":"colours","filter":true,"choice":null,"known":null,"host":location.hostname.toLowerCase().replace(/^www\./,"")}});"#)
 }
 
-/// A frame inside a darkened page darkens itself if it measures light, as on the Mac. WebKitGTK
-/// can't run a script in one frame, so a frame finds its page by its ancestor origins, and the
-/// page's toggle reaches it as a message from the top window.
-fn dusk_frames(sites: &[String]) -> String {
-    let sites = serde_json::to_string(sites).unwrap_or_default();
+/// A frame inside a darkened page darkens itself if it measures light, as on the Mac: it asks,
+/// and the page answers whenever it is darkened or let go (see dusk_relay). WebKitGTK can't run
+/// a script in one frame, so the answer goes to every frame as a message from the top window.
+fn dusk_frames() -> String {
     let run = dusk_source(true);
     format!(
         r#"(function () {{
@@ -37,16 +36,28 @@ fn dusk_frames(sites: &[String]) -> String {
   addEventListener('message', function (e) {{
     if (e.source === window.top && e.data && typeof e.data.searchDusk === 'boolean') go(e.data.searchDusk);
   }});
-  var a = location.ancestorOrigins, t = '';
-  try {{ t = new URL(a[a.length - 1]).hostname.toLowerCase().replace(/^www\./, ''); }} catch (e) {{}}
-  if (t && {sites}.some(function (s) {{ return t === s || t.endsWith('.' + s); }})) go(true);
+  try {{ webkit.messageHandlers.officeDusk.postMessage({{ frame: true }}); }} catch (e) {{}}
 }})();"#
     )
 }
 
-/// The page's toggle, told to every frame in it however deep.
-fn dusk_tell_frames(on: bool) -> String {
-    format!("(function t(w){{for(var i=0;i<w.length;i++){{try{{w[i].postMessage({{searchDusk:{on}}},'*');t(w[i]);}}catch(e){{}}}}}})(window);")
+/// Whether the page is darkened now, told to every frame in it however deep.
+const DUSK_TELL: &str = "window.__officeDusk && (function t(w,on){for(var i=0;i<w.length;i++){try{w[i].postMessage({searchDusk:on},'*');t(w[i],on);}catch(e){}}})(window,window.__officeDusk.state().shown);";
+
+fn dusk_patterns(sites: &[String]) -> Vec<String> {
+    sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect()
+}
+
+/// The page script says when the page is darkened or let go, and a frame asks; either way the
+/// frames hear from the page.
+pub fn dusk_relay(view: &webkit::WebView, content: &webkit::UserContentManager) {
+    content.register_script_message_handler("officeDusk", Some(WORLD));
+    let view = view.downgrade();
+    content.connect_script_message_received(Some("officeDusk"), move |_, _| {
+        if let Some(view) = view.upgrade() {
+            view.evaluate_javascript(DUSK_TELL, Some(WORLD), None, NO_CANCEL, |_| {});
+        }
+    });
 }
 
 const IMAGE_BACKDROP: &str = r#"(() => {
@@ -108,21 +119,27 @@ impl Browser {
             webkit::UserStyleSheet::new(css, webkit::UserContentInjectedFrames::TopFrame, webkit::UserStyleLevel::User, &[&allow[0], &allow[1]], &[])
         };
         // As on the Mac, only while the desktop is dark: a light page in a light desktop is as meant.
-        let sites = if adw::StyleManager::default().is_dark() { self.settings.borrow().dusk.clone() } else { vec![] };
+        // Every light page but the sites switched off, or only the sites switched on.
+        let (all, on, off) = {
+            let s = self.settings.borrow();
+            (s.dusk_all, s.dusk.clone(), s.dusk_off.clone())
+        };
+        let dark = adw::StyleManager::default().is_dark();
         DUSK.with(|made| {
             let mut made = made.borrow_mut();
             for old in made.iter().flat_map(|(_, s)| s) {
                 content.remove_script(old);
             }
-            if sites.is_empty() {
+            if !dark || !all && on.is_empty() {
                 return;
             }
-            let key = sites.join(" ");
+            let key = if all { format!("all {}", off.join(" ")) } else { on.join(" ") };
             if made.last().is_none_or(|(k, _)| *k != key) {
-                let allow: Vec<String> = sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect();
+                let (allow, block) = if all { (vec![], dusk_patterns(&off)) } else { (dusk_patterns(&on), vec![]) };
                 let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
-                let top = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &[]);
-                let frames = webkit::UserScript::for_world(&dusk_frames(&sites), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+                let block: Vec<&str> = block.iter().map(String::as_str).collect();
+                let top = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &block);
+                let frames = webkit::UserScript::for_world(&dusk_frames(), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
                 made.push((key, [top, frames]));
             }
             for script in &made.last().expect("just made").1 {
@@ -229,24 +246,35 @@ impl Browser {
         let Some(site) = address::site(&self.current_url()) else { return };
         let on = {
             let mut s = self.settings.borrow_mut();
-            match s.dusk.iter().position(|d| d == &site) {
+            // Every light page: the sites switched off are kept. Only some: the sites switched on.
+            let all = s.dusk_all;
+            let list = if all { &mut s.dusk_off } else { &mut s.dusk };
+            let listed = match list.iter().position(|d| d == &site) {
                 Some(i) => {
-                    s.dusk.remove(i);
+                    list.remove(i);
                     false
                 }
                 None => {
-                    s.dusk.push(site);
+                    list.push(site);
                     true
                 }
-            }
+            };
+            listed != all
         };
         self.save_settings();
         self.state_of("dusk", on);
         self.restyle();
-        // The page in front at once; the next ones have the script from the start.
+        // The page in front at once; the next ones have the script from the start. Its frames
+        // hear of it from the page (dusk_relay).
         if let (Some(view), true) = (self.current_view(), adw::StyleManager::default().is_dark()) {
-            view.evaluate_javascript(&(dusk_source(on) + &dusk_tell_frames(on)), Some(WORLD), None, NO_CANCEL, |_| {});
+            view.evaluate_javascript(&dusk_source(on), Some(WORLD), None, NO_CANCEL, |_| {});
         }
+    }
+
+    /// Whether the site's pages are darkened, when they measure light.
+    pub fn dusk_on(&self, site: &str) -> bool {
+        let s = self.settings.borrow();
+        if s.dusk_all { !s.dusk_off.iter().any(|d| d == site) } else { s.dusk.iter().any(|d| d == site) }
     }
 
     /// CSS of your own for the site in front.

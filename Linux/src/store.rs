@@ -206,6 +206,9 @@ pub struct Settings {
     pub keywords: Vec<(String, String)>,
     /// Sites drawn dark by Search.
     pub dusk: Vec<String>,
+    /// Every light page drawn dark, as the Mac's Settings › Appearance does, but the sites in dusk_off.
+    pub dusk_all: bool,
+    pub dusk_off: Vec<String>,
     /// Minutes before a tab not looked at sleeps; 0 never.
     pub sleep_after: u32,
     /// Where mailto: links go: empty for the desktop's mail program.
@@ -326,6 +329,8 @@ impl Default for Settings {
             filter_lists: vec![],
             keywords: vec![],
             dusk: vec![],
+            dusk_all: false,
+            dusk_off: vec![],
             sleep_after: 60,
             webmail: String::new(),
             bookmarks_bar: false,

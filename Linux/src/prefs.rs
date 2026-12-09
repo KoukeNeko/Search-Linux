@@ -224,6 +224,10 @@ impl Browser {
             b.settings.borrow_mut().single_keys = on;
             b.set_single_keys(on);
         });
+        let dusk = self.switch("Dark pages", "While the desktop is dark, a page measured light is drawn dark in its own colours. View → Dark Pages on This Site turns a site off. Off, only the sites turned on there", s.dusk_all, |b, on| {
+            b.settings.borrow_mut().dusk_all = on;
+            b.restyle();
+        });
         let peek_stays = self.switch("Peek stays with its tab", "A Shift-clicked link's peek hides behind another tab and is back with its own. Off, another tab puts it away", s.peek_stays, |b, on| b.settings.borrow_mut().peek_stays = on);
         const CLOSING: [(u32, &str); 5] = [(0, "Never"), (12, "After 12 hours"), (24, "After a day"), (168, "After a week"), (720, "After 30 days")];
         let names: Vec<&str> = CLOSING.iter().map(|c| c.1).collect();
@@ -285,7 +289,7 @@ impl Browser {
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), peek_stays.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.

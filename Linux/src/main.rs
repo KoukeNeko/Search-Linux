@@ -574,6 +574,7 @@ impl Browser {
         self.add_logins(&content, private);
         self.style(&content);
         self.dusk_test(&content);
+        extras::dusk_relay(&view, &content);
         self.retry_dns(&view);
         view.set_zoom_level(self.settings.borrow().zoom);
         let (b, p) = (self.clone(), page.clone());
@@ -1467,7 +1468,7 @@ impl Browser {
         self.state_of("shield", site.as_ref().is_none_or(|s| !shield::paused(&self.settings.borrow().shield_paused, s)));
         self.enable("dusk", site.is_some());
         self.enable("site-style", site.is_some());
-        self.state_of("dusk", site.is_some_and(|s| self.settings.borrow().dusk.contains(&s)));
+        self.state_of("dusk", site.is_some_and(|s| self.dusk_on(&s)));
         if let Some(page) = self.current() {
             self.show_progress(&page);
         }
