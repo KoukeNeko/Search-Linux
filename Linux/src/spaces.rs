@@ -68,17 +68,25 @@ impl Browser {
     /// A link opened in its space, the window switched to it (the Mac's SpaceRoutes); here if no
     /// space names it. Called after a page's own callbacks, since switching closes this space's tabs.
     pub fn open_routed(self: &Rc<Self>, url: &str) {
-        if let Some(to) = self.routed(url) {
+        if let Some(to) = self.routed(url).or_else(|| self.everything_else(url)) {
             self.switch_space(to);
         }
         self.open(url);
     }
 
+    /// The space a web link from another program that no site names goes to, the one whose sites
+    /// have "*" (the Mac's "Everything else"); None to stay. A page's own links never go there.
+    fn everything_else(&self, url: &str) -> Option<usize> {
+        let spaces = self.spaces.borrow();
+        let web = url.starts_with("http://") || url.starts_with("https://");
+        spaces.list.iter().position(|s| s.sites.iter().any(|x| x == "*")).filter(|&to| web && to != spaces.current)
+    }
+
     /// The sites whose links come to this space.
     pub fn edit_space_sites(self: &Rc<Self>) {
         let text = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| s.sites.join("\n")).unwrap_or_default();
-        self.text_dialog("Sites for This Space", "Links to these sites and their subdomains open in this space: from other programs, and the links a page opens in a new tab. One a line, such as notion.so.", &text, |b, text| {
-            let mut sites: Vec<String> = text.lines().filter_map(site).collect();
+        self.text_dialog("Sites for This Space", "Links to these sites and their subdomains open in this space: from other programs, and the links a page opens in a new tab. One a line, such as notion.so; a line of * brings every other link from other programs here.", &text, |b, text| {
+            let mut sites: Vec<String> = text.lines().filter_map(|l| if l.trim() == "*" { Some("*".to_string()) } else { site(l) }).collect();
             sites.dedup();
             {
                 let mut spaces = b.spaces.borrow_mut();
@@ -316,7 +324,8 @@ mod tests {
         assert_eq!(site("intranet"), None);
         assert_eq!(site("a b"), None);
         let space = |sites: &[&str]| store::Space { sites: sites.iter().map(|s| s.to_string()).collect(), ..store::Space::default() };
-        let list = [space(&[]), space(&["github.com"]), space(&["gist.github.com"])];
+        // "*" is everything else from other programs, which no address names itself.
+        let list = [space(&["*"]), space(&["github.com"]), space(&["gist.github.com"])];
         assert_eq!(space_for("https://github.com/rust-lang", &list), Some(1));
         assert_eq!(space_for("https://api.github.com/", &list), Some(1));
         assert_eq!(space_for("https://gist.github.com/x", &list), Some(2));
