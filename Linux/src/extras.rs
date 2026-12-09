@@ -14,10 +14,39 @@ const JSON_VIEW: &str = include_str!("json.js");
 /// Dark pages in their own colours: the Mac app's Dusk page script and colour engine as they are
 /// there. It measures the page itself and leaves one already dark alone; the filter shows only
 /// until the colours are ready, or where the browser can't do them.
-// shortcut: top frames only; the Mac darkens a light frame inside too, told by its page through a message handler.
 fn dusk_source(on: bool) -> String {
     let whole = include_str!("dusk.js").replace("/*COLOURS*/", include_str!("dusk-colours.js"));
     format!(r#"({whole})({{"on":{on},"mode":"colours","filter":true,"choice":null,"known":null,"host":location.hostname.toLowerCase().replace(/^www\./,"")}});"#)
+}
+
+/// A frame inside a darkened page darkens itself if it measures light, as on the Mac. WebKitGTK
+/// can't run a script in one frame, so a frame finds its page by its ancestor origins, and the
+/// page's toggle reaches it as a message from the top window.
+fn dusk_frames(sites: &[String]) -> String {
+    let sites = serde_json::to_string(sites).unwrap_or_default();
+    let run = dusk_source(true);
+    format!(
+        r#"(function () {{
+  if (window.top === window) return;
+  var go = function (on) {{
+    if (window.__officeDusk) return window.__officeDusk.top(on);
+    if (!on) return;
+    {run}
+    if (window.__officeDusk) window.__officeDusk.top(true);
+  }};
+  addEventListener('message', function (e) {{
+    if (e.source === window.top && e.data && typeof e.data.searchDusk === 'boolean') go(e.data.searchDusk);
+  }});
+  var a = location.ancestorOrigins, t = '';
+  try {{ t = new URL(a[a.length - 1]).hostname.toLowerCase().replace(/^www\./, ''); }} catch (e) {{}}
+  if (t && {sites}.some(function (s) {{ return t === s || t.endsWith('.' + s); }})) go(true);
+}})();"#
+    )
+}
+
+/// The page's toggle, told to every frame in it however deep.
+fn dusk_tell_frames(on: bool) -> String {
+    format!("(function t(w){{for(var i=0;i<w.length;i++){{try{{w[i].postMessage({{searchDusk:{on}}},'*');t(w[i]);}}catch(e){{}}}}}})(window);")
 }
 
 const IMAGE_BACKDROP: &str = r#"(() => {
@@ -41,7 +70,7 @@ thread_local! {
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
     /// Every Dusk script made, by the sites it was for, the one for now last: each page's is
     /// swapped for it when the list changes.
-    static DUSK: std::cell::RefCell<Vec<(String, webkit::UserScript)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DUSK: std::cell::RefCell<Vec<(String, [webkit::UserScript; 2])>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The peek open now, and whether it is on screen (see follow_peek).
     static PEEK: std::cell::RefCell<Option<Peek>> = const { std::cell::RefCell::new(None) };
 }
@@ -82,7 +111,7 @@ impl Browser {
         let sites = if adw::StyleManager::default().is_dark() { self.settings.borrow().dusk.clone() } else { vec![] };
         DUSK.with(|made| {
             let mut made = made.borrow_mut();
-            for (_, old) in made.iter() {
+            for old in made.iter().flat_map(|(_, s)| s) {
                 content.remove_script(old);
             }
             if sites.is_empty() {
@@ -92,10 +121,13 @@ impl Browser {
             if made.last().is_none_or(|(k, _)| *k != key) {
                 let allow: Vec<String> = sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect();
                 let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
-                let script = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &[]);
-                made.push((key, script));
+                let top = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &[]);
+                let frames = webkit::UserScript::for_world(&dusk_frames(&sites), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+                made.push((key, [top, frames]));
             }
-            content.add_script(&made.last().expect("just made").1);
+            for script in &made.last().expect("just made").1 {
+                content.add_script(script);
+            }
         });
         for (site, css) in self.site_styles.borrow().iter().filter(|(_, css)| !css.trim().is_empty()) {
             content.add_style_sheet(&sheet(site, css));
@@ -213,7 +245,7 @@ impl Browser {
         self.restyle();
         // The page in front at once; the next ones have the script from the start.
         if let (Some(view), true) = (self.current_view(), adw::StyleManager::default().is_dark()) {
-            view.evaluate_javascript(&dusk_source(on), Some(WORLD), None, NO_CANCEL, |_| {});
+            view.evaluate_javascript(&(dusk_source(on) + &dusk_tell_frames(on)), Some(WORLD), None, NO_CANCEL, |_| {});
         }
     }
 
