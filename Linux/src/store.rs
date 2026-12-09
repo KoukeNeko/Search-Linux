@@ -278,6 +278,8 @@ pub struct Settings {
     pub floats_on_leave: bool,
     /// Sites whose videos never float out by themselves (the Mac's Grounded).
     pub grounded: Vec<String>,
+    /// Sites whose windows open with no click just before (the Mac's BlockedPopups, Always Allow).
+    pub popups_allowed: Vec<String>,
     /// Sync through this folder (syncing.rs); empty, off.
     pub sync_folder: String,
 }
@@ -394,6 +396,7 @@ impl Default for Settings {
             peek_stays: false,
             floats_on_leave: true,
             grounded: vec![],
+            popups_allowed: vec![],
             sync_folder: String::new(),
         }
     }

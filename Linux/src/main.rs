@@ -498,7 +498,10 @@ fn pages_engine(proxy: &store::Proxy) -> (webkit::NetworkSession, webkit::WebCon
     let context = webkit::WebContext::new();
     // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
     // a test build has WebKit's stand-in devices, a machine without them having none.
-    let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
+    let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions))
+        // Every window a page asks for comes to connect_create, which refuses one with no click before.
+        .javascript_can_open_windows_automatically(true)
+        .build();
 
     (network, context, web_settings)
 }
@@ -542,6 +545,19 @@ impl Browser {
 
     fn toast(&self, words: &str) {
         self.toasts.add_toast(adw::Toast::builder().title(words).timeout(3).build());
+    }
+
+    /// A refused window said, with Open for a web address: in a tab, as if its link were clicked.
+    /// javascript:, data:, blob: and about: are never opened outside the page that made them.
+    fn popup_blocked(self: &Rc<Self>, opener: &webkit::WebView, url: Option<String>) {
+        let host = glib::Uri::parse(&opener.uri().unwrap_or_default(), glib::UriFlags::NONE).ok().and_then(|u| u.host()).map(String::from).unwrap_or_else(|| "This page".into());
+        let toast = adw::Toast::builder().title(format!("{host} wanted to open a window")).timeout(8).build();
+        if let Some(url) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            toast.set_button_label(Some("Open"));
+            let b = self.clone();
+            toast.connect_button_clicked(move |_| b.open(&url));
+        }
+        self.toasts.add_toast(toast);
     }
 
     // ---- Tabs
@@ -745,6 +761,14 @@ impl Browser {
         // A page asking for a new window gets a tab beside it, in the same session.
         let (b, p) = (self.clone(), page.clone());
         view.connect_create(move |opener, action| {
+            // A window with no click or key just before, from a site not allowed to: refused, and
+            // said, as Safari does (the Mac's BlockedPopups).
+            // shortcut: allowed by the tab's site, so a frame of another site on its page gets through too; WebKitGTK names no asking frame's origin.
+            let allowed = address::site(&opener.uri().unwrap_or_default()).is_some_and(|s| b.settings.borrow().popups_allowed.contains(&s));
+            if !action.is_user_gesture() && !allowed {
+                b.popup_blocked(opener, action.request().and_then(|r| r.uri()).map(String::from));
+                return None;
+            }
             // A link clicked into a new tab may belong to another space; a window a script opens
             // ("Sign in with…") needs its opener and stays.
             let url = action.request().and_then(|r| r.uri()).filter(|_| action.navigation_type() == webkit::NavigationType::LinkClicked);
@@ -1555,6 +1579,8 @@ impl Browser {
         self.state_of("dusk", site.as_ref().is_some_and(|s| self.dusk_on(s)));
         self.enable("float-here", site.is_some());
         self.state_of("float-here", site.as_ref().is_none_or(|s| !self.settings.borrow().grounded.contains(s)));
+        self.enable("popups-here", site.is_some());
+        self.state_of("popups-here", site.as_ref().is_some_and(|s| self.settings.borrow().popups_allowed.contains(s)));
         if let Some(page) = self.current() {
             self.show_progress(&page);
         }
@@ -2103,6 +2129,19 @@ impl Browser {
             b.save_settings();
             b.sync();
         });
+        // The Mac's Always Allow for a site's blocked windows; ticked again, its windows need a click.
+        action!("popups-here", none, false, |b| {
+            let Some(site) = address::site(&b.current_url()) else { return };
+            {
+                let mut settings = b.settings.borrow_mut();
+                match settings.popups_allowed.iter().position(|s| s == &site) {
+                    Some(i) => drop(settings.popups_allowed.remove(i)),
+                    None => settings.popups_allowed.push(site),
+                }
+            }
+            b.save_settings();
+            b.sync();
+        });
         action!("site-style", none, |b| b.edit_site_style());
         action!("archive", none, |b| b.show_archive());
         action!("bookmarks-bar", none, self.settings.borrow().bookmarks_bar, |b| {
@@ -2349,7 +2388,8 @@ impl Browser {
         let jump = gio::SimpleAction::new("tab", Some(glib::VariantTy::INT32));
         let b = self.clone();
         jump.connect_activate(move |_, n| {
-            let n = n.and_then(|n| n.get::<i32>()).unwrap_or(1);
+            // From 1; anything less, asked from outside over D-Bus, is the first rather than a crash.
+            let n = n.and_then(|n| n.get::<i32>()).unwrap_or(1).max(1);
             let count = b.tabs.n_pages();
             if count > 0 {
                 b.tabs.set_selected_page(&b.tabs.nth_page(if n >= 9 { count - 1 } else { (n - 1).min(count - 1) }));
@@ -2493,7 +2533,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
-        &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
+        &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],
     ]);
