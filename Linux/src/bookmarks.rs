@@ -162,7 +162,7 @@ impl Browser {
 
     /// Another browser's saved passwords into the keyring, under Search's own name (Import.swift):
     /// a Chromium one's "v11" passwords are locked with its Safe Storage secret, asked of the
-    /// keyring once; a Firefox one's with the key in its key4.db.
+    /// keyring and of KWallet once; a Firefox one's with the key in its key4.db.
     fn import_browser_passwords(self: &Rc<Self>, files: &[std::path::PathBuf]) {
         let (mut logins, mut unread, mut primary) = (vec![], 0, false);
         for file in files.iter().filter(|f| f.ends_with("logins.json")) {
@@ -194,7 +194,13 @@ impl Browser {
             b.save_imported(logins, 0, unread);
         };
         if locked {
-            crate::secrets::foreign(&["chrome_libsecret_os_crypt_password_v2", "chrome_libsecret_os_crypt_password_v1"], go);
+            // The keyring's, and KDE's wallet's: a Chromium on KDE keeps its key there.
+            crate::secrets::foreign(&["chrome_libsecret_os_crypt_password_v2", "chrome_libsecret_os_crypt_password_v1"], move |mut keys| {
+                crate::secrets::kwallet(move |more| {
+                    keys.extend(more);
+                    go(keys);
+                });
+            });
         } else {
             go(vec![]);
         }

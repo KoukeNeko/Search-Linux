@@ -306,6 +306,39 @@ pub fn foreign(schemas: &[&str], then: impl FnOnce(Vec<String>) + 'static) {
     unlock(&bus, &asked, move |ok| then(if ok { passwords(&b, &items).into_values().collect() } else { vec![] }));
 }
 
+/// Chromium's "Safe Storage" keys as KDE keeps them, in KWallet ("Chromium Keys" › "Chromium Safe
+/// Storage", Chrome's, Brave's and the rest alike): only a KWallet already running is asked, never
+/// started; opening the wallet may ask you in KWallet's own window.
+pub fn kwallet(then: impl FnOnce(Vec<String>) + 'static) {
+    aside(
+        || {
+            let Ok(bus) = bus() else { return vec![] };
+            let running = |name: &str| {
+                bus.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", Some(&(name,).to_variant()), Some(glib::VariantTy::new("(b)").expect("a reply type")), gio::DBusCallFlags::NONE, 2_000, NONE)
+                    .is_ok_and(|r| r.child_value(0).get::<bool>() == Some(true))
+            };
+            let Some(daemon) = ["kwalletd6", "kwalletd5"].into_iter().find(|d| running(&format!("org.kde.{d}"))) else { return vec![] };
+            let (name, path, app) = (format!("org.kde.{daemon}"), format!("/modules/{daemon}"), "Search");
+            // A minute for you to answer KWallet's own window.
+            let ask = |method: &str, args: glib::Variant, reply: &str| bus.call_sync(Some(&name), &path, "org.kde.KWallet", method, Some(&args), Some(glib::VariantTy::new(reply).expect("a reply type")), gio::DBusCallFlags::NONE, 60_000, NONE).ok().map(|r| r.child_value(0));
+            let Some(wallet) = ask("networkWallet", ().to_variant(), "(s)").and_then(|v| v.get::<String>()) else { return vec![] };
+            let Some(handle) = ask("open", (wallet, 0i64, app).to_variant(), "(i)").and_then(|v| v.get::<i32>()).filter(|h| *h >= 0) else { return vec![] };
+            let list = |method: &str, args: glib::Variant| ask(method, args, "(as)").and_then(|v| v.get::<Vec<String>>()).unwrap_or_default();
+            let mut found = vec![];
+            for folder in list("folderList", (handle, app).to_variant()).into_iter().filter(|f| f.ends_with(" Keys")) {
+                for key in list("entryList", (handle, folder.as_str(), app).to_variant()).into_iter().filter(|k| k.ends_with(" Safe Storage")) {
+                    if let Some(secret) = ask("readPassword", (handle, folder.as_str(), key.as_str(), app).to_variant(), "(s)").and_then(|v| v.get::<String>()).filter(|s| !s.is_empty()) {
+                        found.push(secret);
+                    }
+                }
+            }
+            let _ = ask("close", (handle, false, app).to_variant(), "(i)");
+            found
+        },
+        then,
+    );
+}
+
 /// Every secret kept under that "site" gone.
 // shortcut: an item in a locked keyring is left, as Delete would prompt; fine while one is only replaced.
 pub fn forget(site: &str) {
