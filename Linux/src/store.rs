@@ -403,6 +403,12 @@ pub struct Space {
     /// SpaceGradient); empty for the colour alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gradient: Vec<usize>,
+    /// The way the gradient runs, in degrees as CSS has them (0 up, 90 right); None the Mac's 135.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_angle: Option<u16>,
+    /// A faint, still grain over the gradient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grain: bool,
 }
 
 #[derive(Serialize, Deserialize)]

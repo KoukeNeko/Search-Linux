@@ -14,21 +14,90 @@ thread_local! {
     static GRADIENT: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
 }
 
-/// A space's gradient as CSS, at the plain wash's strength in light and dark; nothing unless two
-/// or three of its colours are real ones.
-// shortcut: mixed in sRGB, top to bottom, over the column and the bars each; the Mac mixes in OKLab, at any angle, across the window, with a grain.
-fn gradient_css(gradient: &[usize]) -> String {
-    let colours: Vec<(u8, u8, u8)> = gradient.iter().filter(|&&i| (1..COLOURS.len()).contains(&i)).take(3).map(|&i| COLOURS[i].1).collect();
+/// A space's gradient as CSS, at the plain wash's strength in light and dark, at `angle` and with
+/// the grain tile at `grain` over it; nothing unless two or three of its colours are real ones.
+/// Mixed in OKLab as the Mac's, each stop as coloured as its ends, so blue to orange doesn't go
+/// grey in the middle; twelve stops, close enough that GTK's blending between them doesn't show.
+// shortcut: drawn over the column and the bars each, where the Mac runs one across the window; the five colours, where the Mac's editor offers any.
+fn gradient_css(gradient: &[usize], angle: u16, grain: Option<&str>) -> String {
+    let colours: Vec<[f64; 3]> = gradient.iter().filter(|&&i| (1..COLOURS.len()).contains(&i)).take(3).map(|&i| oklab(COLOURS[i].1)).collect();
     if colours.len() < 2 {
         return String::new();
     }
+    const STOPS: usize = 12;
+    let grain = grain.map(|path| format!("url(\"file://{path}\"), ")).unwrap_or_default();
     [("", 0.07), (".space-gradient-dark", 0.11)]
         .iter()
         .map(|(dark, a)| {
-            let stops: Vec<String> = colours.iter().map(|(r, g, b)| format!("rgba({r},{g},{b},{a})")).collect();
-            format!("window.space-gradient{dark} .space-side, window.space-gradient{dark} .space-bars > .top-bar {{ background-image: linear-gradient(to bottom, {}); }}\n", stops.join(", "))
+            let stops: Vec<String> = (0..STOPS)
+                .map(|step| {
+                    let t = step as f64 / (STOPS - 1) as f64;
+                    let (r, g, b) = srgb(along(&colours, t));
+                    format!("rgba({r},{g},{b},{a}) {:.1}%", t * 100.0)
+                })
+                .collect();
+            format!("window.space-gradient{dark} .space-side, window.space-gradient{dark} .space-bars > .top-bar {{ background-image: {grain}linear-gradient({angle}deg, {}); }}\n", stops.join(", "))
         })
         .collect()
+}
+
+fn linear(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn gamma(c: f64) -> f64 {
+    if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// sRGB to OKLab (Björn Ottosson's).
+fn oklab((r, g, b): (u8, u8, u8)) -> [f64; 3] {
+    let [r, g, b] = [r, g, b].map(|c| linear(f64::from(c) / 255.0));
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    [0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s, 1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s, 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s]
+}
+
+fn srgb([lightness, a, b]: [f64; 3]) -> (u8, u8, u8) {
+    let l = (lightness + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+    let m = (lightness - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+    let s = (lightness - 0.089_484_177_5 * a - 1.291_485_548 * b).powi(3);
+    let channel = |c: f64| (gamma(c.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    (channel(4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s), channel(-1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s), channel(-0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701 * s))
+}
+
+/// The colour `t` of the way along, 0 to 1: mixed in OKLab between its two neighbours, its
+/// chroma that of the neighbours mixed, so the middle keeps their colour.
+fn along(colours: &[[f64; 3]], t: f64) -> [f64; 3] {
+    let spans = (colours.len() - 1) as f64;
+    let at = (t * spans).min(spans - 1e-9).max(0.0);
+    let (from, to, k) = (colours[at as usize], colours[at as usize + 1], at.fract());
+    let mix = |x: f64, y: f64| x + (y - x) * k;
+    let (a, b) = (mix(from[1], to[1]), mix(from[2], to[2]));
+    let chroma = mix(from[1].hypot(from[2]), to[1].hypot(to[2]));
+    let scale = if a.hypot(b) > 1e-6 { chroma / a.hypot(b) } else { 1.0 };
+    [mix(from[0], to[0]), a * scale, b * scale]
+}
+
+/// A small tile of still noise, made once, for a gradient with a grain.
+fn grain_tile() -> Option<String> {
+    let path = store::dir().join("grain.png");
+    if !path.exists() {
+        const SIDE: usize = 96;
+        let mut seed: u32 = 0x9e37_79b9;
+        let mut pixels = Vec::with_capacity(SIDE * SIDE * 4);
+        for _ in 0..SIDE * SIDE {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            // Black or white specks, a few percent at most.
+            let shade = if seed & 1 == 0 { 0 } else { 255 };
+            pixels.extend_from_slice(&[shade, shade, shade, (seed >> 8) as u8 % 14]);
+        }
+        let texture = gtk::gdk::MemoryTexture::new(SIDE as i32, SIDE as i32, gtk::gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from(&pixels), SIDE * 4);
+        texture.save_to_png(&path).ok()?;
+    }
+    path.to_str().map(String::from)
 }
 
 /// A space's colour washes the tab column and the bars above the page, never the page: faint, as
@@ -227,8 +296,9 @@ impl Browser {
         self.window.remove_css_class("space-gradient");
         self.window.remove_css_class("space-gradient-dark");
         let dark = adw::StyleManager::default().is_dark();
-        let (colour, gradient) = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or((0, vec![]), |s| (s.colour, s.gradient.clone()));
-        let css = gradient_css(&gradient);
+        let (colour, gradient, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or((0, vec![], None, false), |s| (s.colour, s.gradient.clone(), s.gradient_angle, s.grain));
+        let tile = grain.then(grain_tile).flatten();
+        let css = gradient_css(&gradient, angle.unwrap_or(135), tile.as_deref());
         GRADIENT.with(|g| {
             g.get_or_init(|| {
                 let provider = gtk::CssProvider::new();
@@ -252,7 +322,7 @@ impl Browser {
     /// Spaces › Colour › Gradient…: two or three colours washing the space in its colour's place.
     /// Removing it gives the space back its colour.
     pub fn edit_space_gradient(self: &Rc<Self>) {
-        let now = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| s.gradient.clone()).unwrap_or_default();
+        let (now, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| (s.gradient.clone(), s.gradient_angle, s.grain)).unwrap_or_default();
         let names: Vec<&str> = COLOURS.iter().map(|c| c.0).collect();
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
         // First and second from the colours; the third may be none.
@@ -266,6 +336,13 @@ impl Browser {
                 row
             })
             .collect();
+        let turn = adw::SpinRow::with_range(0.0, 345.0, 15.0);
+        turn.set_title("Angle");
+        turn.set_subtitle("0 runs up, 90 right, 180 down");
+        turn.set_value(f64::from(angle.unwrap_or(135)));
+        list.append(&turn);
+        let speckled = adw::SwitchRow::builder().title("Grain").active(grain).build();
+        list.append(&speckled);
         let dialog = adw::AlertDialog::builder().heading("Gradient").body("Two or three colours across the space, in its colour's place. None for the last makes it two.").extra_child(&list).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove"), ("apply", "Apply")]);
         dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
@@ -287,6 +364,8 @@ impl Browser {
                 let current = spaces.current;
                 if let Some(space) = spaces.list.get_mut(current) {
                     space.gradient = gradient;
+                    space.gradient_angle = Some(turn.value() as u16).filter(|a| *a != 135);
+                    space.grain = speckled.is_active();
                 }
             }
             b.spaces_changed();
@@ -487,12 +566,27 @@ mod tests {
 
     #[test]
     fn gradients() {
-        assert_eq!(gradient_css(&[]), "");
-        assert_eq!(gradient_css(&[1, 0, 9]), "", "one real colour is no gradient");
-        let css = gradient_css(&[1, 3]);
-        assert!(css.contains("linear-gradient(to bottom, rgba(66,133,245,0.07), rgba(245,158,51,0.07))"));
+        assert_eq!(gradient_css(&[], 135, None), "");
+        assert_eq!(gradient_css(&[1, 0, 9], 135, None), "", "one real colour is no gradient");
+        let css = gradient_css(&[1, 3], 90, None);
+        assert!(css.contains("linear-gradient(90deg, rgba(66,133,245,0.07) 0.0%, "), "{css}");
+        assert!(css.contains("rgba(245,158,51,0.07) 100.0%)"), "{css}");
         assert!(css.contains("window.space-gradient.space-gradient-dark .space-side"));
-        assert_eq!(gradient_css(&[1, 2, 3, 4]).matches("rgba").count(), 6, "three colours at most, light and dark");
+        assert_eq!(gradient_css(&[1, 2, 3, 4], 135, None).matches("rgba").count(), 24, "twelve stops, light and dark");
+        assert!(gradient_css(&[1, 3], 135, Some("/g.png")).contains("background-image: url(\"file:///g.png\"), linear-gradient(135deg"));
+    }
+
+    #[test]
+    fn oklab_mixing() {
+        for c in [(66, 133, 245), (245, 158, 51), (0, 0, 0), (255, 255, 255)] {
+            assert_eq!(srgb(oklab(c)), c, "there and back");
+        }
+        // Blue to orange: the middle keeps their colour rather than going grey, as sRGB's would.
+        let (blue, orange) = (oklab((66, 133, 245)), oklab((245, 158, 51)));
+        let middle = along(&[blue, orange], 0.5);
+        let chroma = |c: [f64; 3]| c[1].hypot(c[2]);
+        assert!(chroma(middle) > 0.9 * chroma(blue).min(chroma(orange)), "{middle:?}");
+        assert_eq!(srgb(along(&[blue, orange], 1.0)), (245, 158, 51));
     }
 
     #[test]
