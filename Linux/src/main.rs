@@ -17,6 +17,7 @@ mod fuzzy;
 mod home;
 mod live;
 mod omni;
+mod owner;
 mod passwords;
 mod permissions;
 mod prefs;

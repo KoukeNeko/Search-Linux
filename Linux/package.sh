@@ -11,6 +11,7 @@ trap 'rm -rf "$root"' EXIT
 install -Dm755 target/release/search-browser "$root/usr/bin/search-browser"
 install -Dm644 data/app.searchbrowser.Search.desktop "$root/usr/share/applications/app.searchbrowser.Search.desktop"
 install -Dm644 data/app.searchbrowser.Search.svg "$root/usr/share/icons/hicolor/scalable/apps/app.searchbrowser.Search.svg"
+install -Dm644 data/app.searchbrowser.Search.policy "$root/usr/share/polkit-1/actions/app.searchbrowser.Search.policy"
 install -Dm644 ../LICENSE "$root/usr/share/doc/search-browser/copyright"
 
 mkdir -p "$root/DEBIAN"

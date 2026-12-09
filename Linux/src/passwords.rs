@@ -312,15 +312,20 @@ impl Browser {
             "Passwords",
             "No saved passwords",
             move |_| shown.borrow().iter().map(|l| Item { title: l.site.split("://").nth(1).unwrap_or(&l.site).to_string(), subtitle: if l.user.is_empty() { "No user name".into() } else { l.user.clone() }, key: l.item.clone() }).collect(),
-            // Picked: the password goes to the clipboard, for a few seconds' use.
+            // Picked: you first (owner.rs), then the password goes to the clipboard, for a few seconds' use.
             |b, item| {
-                let b = b.clone();
-                secrets::password(item, move |password| match password {
-                    Some(password) => {
-                        b.window.clipboard().set_text(&password);
-                        b.toast("Password copied");
+                let (b, item) = (b.clone(), item.to_string());
+                crate::owner::prove("settings", move |proven| {
+                    if let Err(why) = proven {
+                        return b.toast(&format!("The password wasn't copied: {why}"));
                     }
-                    None => b.toast("The keyring stayed locked"),
+                    secrets::password(&item, move |password| match password {
+                        Some(password) => {
+                            b.window.clipboard().set_text(&password);
+                            b.toast("Password copied");
+                        }
+                        None => b.toast("The keyring stayed locked"),
+                    });
                 });
             },
             Some(Rc::new(move |b: &Rc<Browser>, item: &str| {

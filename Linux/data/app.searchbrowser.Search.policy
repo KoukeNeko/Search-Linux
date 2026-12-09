@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Search asks who you are before it reads a saved card or shows a saved password
+     (passwords.rs, the Mac's Touch ID there): your own password, as the desktop takes it. -->
+<policyconfig>
+  <vendor>Search</vendor>
+  <vendor_url>https://github.com/KoukeNeko/Search-Linux</vendor_url>
+  <action id="app.searchbrowser.Search.prove">
+    <description>Use a saved card or password</description>
+    <message>Search wants to use a saved card or password</message>
+    <icon_name>app.searchbrowser.Search</icon_name>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

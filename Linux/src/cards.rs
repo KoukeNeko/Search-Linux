@@ -110,13 +110,20 @@ impl Browser {
             let (view2, origin) = (view.clone(), spot["origin"].clone());
             Self::hang(&view, &spot, &rows, move |i| {
                 let Some(card) = cards.get(i) else { return };
-                let (b, view, page, origin) = (b.clone(), view2.clone(), page.clone(), origin.clone());
-                secrets::password(&card.item, move |secret| {
-                    let Some(card) = secret.and_then(|s| serde_json::from_str::<Card>(&s).ok()) else { return b.toast("The keyring stayed locked") };
-                    if view.uri().as_deref() == Some(page.as_str()) {
-                        let fill = serde_json::to_string(&card).unwrap_or_default();
-                        view.evaluate_javascript(&format!("window.__searchPayFill && window.__searchPayFill({fill}, {origin})"), Some(WORLD), None, NO_CANCEL, |_| {});
+                let (b, view, page, origin, item) = (b.clone(), view2.clone(), page.clone(), origin.clone(), card.item.clone());
+                // You first, as the Mac's Touch ID before a card (owner.rs).
+                let site = crate::address::site(&page).unwrap_or_default();
+                crate::owner::prove(&site, move |proven| {
+                    if let Err(why) = proven {
+                        return b.toast(&format!("The card wasn't filled: {why}"));
                     }
+                    secrets::password(&item, move |secret| {
+                        let Some(card) = secret.and_then(|s| serde_json::from_str::<Card>(&s).ok()) else { return b.toast("The keyring stayed locked") };
+                        if view.uri().as_deref() == Some(page.as_str()) {
+                            let fill = serde_json::to_string(&card).unwrap_or_default();
+                            view.evaluate_javascript(&format!("window.__searchPayFill && window.__searchPayFill({fill}, {origin})"), Some(WORLD), None, NO_CANCEL, |_| {});
+                        }
+                    });
                 });
             });
         });
