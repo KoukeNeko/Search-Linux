@@ -231,6 +231,10 @@ impl Browser {
             b.sync();
         });
         let cookies = self.switch("Block third-party cookies", "Sites can't follow you from one to another", !s.third_party_cookies, |b, on| b.settings.borrow_mut().third_party_cookies = !on);
+        let signal = self.switch("Tell sites not to sell or share your data", "Global Privacy Control, which some laws make a site honour. Pages see it from their next load", s.privacy_signal, |b, on| {
+            b.settings.borrow_mut().privacy_signal = on;
+            b.set_privacy_signal(on);
+        });
         let offer = self.switch("Offer to save passwords", "Kept in your desktop's keyring", s.offer_passwords, |b, on| b.settings.borrow_mut().offer_passwords = on);
         let portal = self.switch("Tell when Wi-Fi wants a sign-in", "From what NetworkManager finds", s.captive_portal, |b, on| {
             b.settings.borrow_mut().captive_portal = on;
@@ -239,7 +243,7 @@ impl Browser {
         let privacy = adw::PreferencesPage::builder().name("privacy").title("Privacy").icon_name("security-high-symbolic").build();
         let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
-        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), portal.upcast_ref()]));
+        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
         privacy.add(&group("Passwords", &[offer.upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
         privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 

@@ -141,6 +141,8 @@ pub struct Settings {
     pub close_after: u32,
     /// The new tab's background: empty, or a gradient's name (home.rs).
     pub home_theme: String,
+    /// Global Privacy Control: pages read navigator.globalPrivacyControl as true.
+    pub privacy_signal: bool,
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -183,6 +185,7 @@ impl Default for Settings {
             captive_portal: false,
             close_after: 0,
             home_theme: String::new(),
+            privacy_signal: true,
         }
     }
 }

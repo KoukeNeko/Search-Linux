@@ -51,7 +51,10 @@ thread_local! {
     /// One script shared by every page, so turning it off can take it out of each.
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
     static KEYS: webkit::UserScript = webkit::UserScript::for_world(include_str!("keys.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
-    static SELECTION: webkit::UserScript = webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+    /// Global Privacy Control as a page reads it (the Mac's PrivacySignal). In the page's own world, so its scripts see it;
+    /// the Sec-GPC header WebKitGTK gives no way to add.
+    static GPC: webkit::UserScript = webkit::UserScript::new("Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true});", webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &[], &[]);
+    static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
 }
@@ -98,7 +101,7 @@ impl Browser {
         // A picture opened in a tab of its own sits on dark grey, not white (the Mac's ImageBackdrop).
         content.add_script(&webkit::UserScript::for_world(IMAGE_BACKDROP, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]));
         let s = self.settings.borrow();
-        for (on, script) in [(s.autoscroll, &AUTOSCROLL), (s.single_keys, &KEYS)] {
+        for (on, script) in [(s.autoscroll, &AUTOSCROLL), (s.single_keys, &KEYS), (s.privacy_signal, &GPC)] {
             if on {
                 script.with(|s| content.add_script(s));
             }
@@ -115,7 +118,15 @@ impl Browser {
         self.page_script(on, &KEYS, include_str!("keys.js"), "window.__searchKeysOff = true;");
     }
 
-    fn page_script(&self, on: bool, script: &'static std::thread::LocalKey<webkit::UserScript>, source: &str, off: &str) {
+    /// Global Privacy Control on or off for every open page, from its next load.
+    pub fn set_privacy_signal(&self, on: bool) {
+        for view in self.state.borrow().values().filter_map(|t| t.view.as_ref()) {
+            let Some(content) = view.user_content_manager() else { continue };
+            GPC.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });
+        }
+    }
+
+    fn page_script(&self,on: bool, script: &'static std::thread::LocalKey<webkit::UserScript>, source: &str, off: &str) {
         let views: Vec<_> = self.state.borrow().values().filter_map(|t| t.view.clone()).collect();
         for view in views {
             let Some(content) = view.user_content_manager() else { continue };

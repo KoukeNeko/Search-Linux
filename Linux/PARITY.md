@@ -63,7 +63,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `FrameRate` | Not possible: WebKitGTK follows the display. |
 | `Substitutions`, `CompositionReturn`, `KeyLayout`, `SecureInput` | Here, differently: GTK's input methods; shortcuts already work on any layout. |
 | `CleanLink` | Here: Edit › Copy Clean Link. |
-| `Privacy`, `SessionCookies`, `Proxy` | Here, differently: third-party cookies blocked, WebKit's tracking prevention on, the desktop's proxy. Global Privacy Control, a proxy of Search's own: not yet. |
+| `Privacy`, `SessionCookies`, `Proxy` | Here, differently: third-party cookies blocked, WebKit's tracking prevention on, the desktop's proxy. Global Privacy Control as pages read it, `navigator.globalPrivacyControl` true in every frame (Settings → Privacy, on at first); the `Sec-GPC: 1` header WebKitGTK gives no way to add, not possible. A proxy of Search's own: not yet. |
 | `CaptivePortal`, `CaptivePortalBar` | Here, differently: off at first as on the Mac; turned on, a bar says “Wi-Fi sign-in required” when NetworkManager (through GIO) finds a portal, and opens the login page. |
 | `Inspector`, `DevMode` | Here: WebKit's Web Inspector, `Ctrl+Shift+I`. |
 | `DevToolsPackages`, and `Sources/DevToolsFull`, `DevToolsLite`, `DevToolsShared`, `SearchPluginAPI` | Not possible as such: the packages are macOS bundles. WebKit's Web Inspector covers Elements, Console, Sources, Network, Storage and Timelines. |
