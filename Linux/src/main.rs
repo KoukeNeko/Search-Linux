@@ -220,6 +220,7 @@ impl Browser {
             item.set_action_and_target_value(Some("win.space-colour"), Some(&(i as i32).to_variant()));
             colours.append_item(&item);
         }
+        colours.append_section(None, &menu_of(&[("Gradient…", "win.space-gradient")]));
         let space_items = menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space")]);
         space_items.append_submenu(Some("Colour"), &colours);
         space_items.append_item(&gio::MenuItem::new(Some("Sites for This Space…"), Some("win.space-sites")));
@@ -1919,6 +1920,7 @@ impl Browser {
         action!("new-space", none, |b| b.new_space());
         action!("rename-space", none, |b| b.rename_space());
         action!("space-sites", none, |b| b.edit_space_sites());
+        action!("space-gradient", none, |b| b.edit_space_gradient());
         action!("delete-space", none, |b| b.delete_space());
         action!("new-profile", none, |b| b.new_profile());
         let here = match store::profile() {

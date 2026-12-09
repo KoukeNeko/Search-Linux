@@ -365,6 +365,10 @@ pub struct Space {
     /// Sites whose links open in this space (spaces.rs), "notion.so".
     #[serde(default)]
     pub sites: Vec<String>,
+    /// Two or three of spaces::COLOURS washing it top to bottom in the colour's place (the Mac's
+    /// SpaceGradient); empty for the colour alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gradient: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
