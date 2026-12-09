@@ -4,7 +4,8 @@
 //! screen never; Settings › Privacy › Site permissions forgets one. Pointer lock, which WebKit
 //! gives only on a click and Escape ends, is let be. While a page has the camera or the
 //! microphone, its tab's row says so, and a click on either pauses it or brings it back (the
-//! Mac's CaptureSign).
+//! Mac's CaptureSign). A page sharing the screen also says so at the window's foot, with Stop,
+//! as the Mac's RecordingIndicator does for a site.
 
 use crate::{Browser, Item};
 use adw::prelude::*;
@@ -180,16 +181,52 @@ impl Browser {
         self.draw_capture(page);
     }
 
-    /// Watches a page's camera and microphone for its row.
+    /// Watches a page's camera, microphone and screen for its row and the window's foot.
     pub fn watch_capture(self: &Rc<Self>, view: &webkit::WebView, page: &adw::TabPage) {
-        for device in ["camera-capture-state", "microphone-capture-state"] {
+        for device in ["camera-capture-state", "microphone-capture-state", "display-capture-state"] {
             let (b, p) = (Rc::downgrade(self), page.downgrade());
             view.connect_notify_local(Some(device), move |_, _| {
                 if let (Some(b), Some(p)) = (b.upgrade(), p.upgrade()) {
                     b.draw_capture(&p);
+                    b.show_sharing();
                 }
             });
         }
+    }
+
+    /// The pages sharing the screen now, with their hosts.
+    fn sharing(&self) -> Vec<(webkit::WebView, String)> {
+        self.pages()
+            .iter()
+            .filter_map(|page| self.view(page))
+            .filter(|view| view.display_capture_state() != Capture::None)
+            .map(|view| {
+                let host = view.uri().and_then(|u| glib::Uri::parse(&u, glib::UriFlags::NONE).ok()).and_then(|u| u.host()).map_or_else(|| "A page".into(), |h| h.to_string());
+                (view, host)
+            })
+            .collect()
+    }
+
+    /// The Mac's RecordingIndicator, for sites: while any tab shares the screen, the window's foot
+    /// says which, wherever you are, with Stop.
+    pub fn show_sharing(&self) {
+        let sharing = self.sharing();
+        self.share_banner.set_title(&match sharing.as_slice() {
+            [(_, host)] => format!("{host} is sharing your screen"),
+            many => format!("{} pages are sharing your screen", many.len()),
+        });
+        self.share_banner.set_revealed(!sharing.is_empty());
+    }
+
+    pub fn stop_sharing_button(self: &Rc<Self>) {
+        let b = Rc::downgrade(self);
+        self.share_banner.connect_button_clicked(move |_| {
+            let Some(b) = b.upgrade() else { return };
+            for (view, _) in b.sharing() {
+                view.set_display_capture_state(Capture::None);
+            }
+            b.show_sharing();
+        });
     }
 
     fn draw_capture(&self, page: &adw::TabPage) {
@@ -198,12 +235,13 @@ impl Browser {
             marks.remove(&child);
         }
         let Some(view) = self.view(page) else { return };
-        // Live, each in the colour of the Mac's own dot for it: green the camera, orange the microphone.
-        for camera in [true, false] {
-            let (state, on, off, name, colour) = if camera {
-                (view.camera_capture_state(), "camera-web-symbolic", "camera-disabled-symbolic", "Camera", "success")
-            } else {
-                (view.microphone_capture_state(), "audio-input-microphone-symbolic", "microphone-disabled-symbolic", "Microphone", "warning")
+        // Live, each in the colour of the Mac's own dot for it: green the camera, orange the
+        // microphone, the accent the screen.
+        for device in 0..3 {
+            let (state, on, off, name, colour) = match device {
+                0 => (view.camera_capture_state(), "camera-web-symbolic", "camera-disabled-symbolic", "Camera", "success"),
+                1 => (view.microphone_capture_state(), "audio-input-microphone-symbolic", "microphone-disabled-symbolic", "Microphone", "warning"),
+                _ => (view.display_capture_state(), "video-display-symbolic", "video-display-symbolic", "Screen Sharing", "accent"),
             };
             if state == Capture::None {
                 continue;
@@ -218,10 +256,10 @@ impl Browser {
             let view = view.clone();
             mark.connect_clicked(move |_| {
                 let to = if live { Capture::Muted } else { Capture::Active };
-                if camera {
-                    view.set_camera_capture_state(to);
-                } else {
-                    view.set_microphone_capture_state(to);
+                match device {
+                    0 => view.set_camera_capture_state(to),
+                    1 => view.set_microphone_capture_state(to),
+                    _ => view.set_display_capture_state(to),
                 }
             });
             marks.append(&mark);

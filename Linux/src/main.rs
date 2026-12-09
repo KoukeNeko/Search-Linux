@@ -164,6 +164,8 @@ struct Browser {
     suggest_gen: Cell<u32>,
     /// "Wi-Fi sign-in required" (extras.rs).
     portal_banner: adw::Banner,
+    /// "example.org is sharing your screen", at the window's foot (permissions.rs).
+    share_banner: adw::Banner,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -296,6 +298,8 @@ impl Browser {
         bars.add_top_bar(&store_banner);
         let portal_banner = adw::Banner::builder().title("Wi-Fi sign-in required").button_label("Open Login Page").build();
         bars.add_top_bar(&portal_banner);
+        let share_banner = adw::Banner::builder().button_label("Stop").build();
+        bars.add_bottom_bar(&share_banner);
         bars.set_content(Some(&beside));
 
         // Tabs down the left.
@@ -415,8 +419,10 @@ impl Browser {
             site_chip,
             suggest_gen: Cell::new(0),
             portal_banner,
+            share_banner,
         });
         browser.connect();
+        browser.stop_sharing_button();
         browser.actions(app);
         browser.apply_settings();
         browser.bookmarks_changed();
@@ -1613,6 +1619,9 @@ impl Browser {
                 b.float_follows(page, true);
             }
             tabs.close_page_finish(page, closes);
+            if closes {
+                b.show_sharing();
+            }
             glib::Propagation::Stop
         });
         let b = self.clone();
