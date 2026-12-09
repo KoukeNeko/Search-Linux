@@ -1,0 +1,3351 @@
+//! Chrome extensions, without Chrome. WebKitGTK reads an extension's manifest but runs
+//! nothing of it, so Search is the host: extension pages are served from
+//! `chrome-extension://<id>/`, the address they have in Chrome; the background page or
+//! service worker runs in a web view nobody sees; content scripts run in a script world of
+//! their own on the pages they match; and every chrome.* call, from `ext_api.js`, is
+//! answered here. The Mac app does the same on WebKit's own extension engine, with
+//! `ExtensionShims.swift` filling in what WebKit lacks.
+//!
+//! What Search can't do, an extension is told by a rejected call or an event that never
+//! fires, never by a missing namespace: blocking web requests in flight (webRequest's
+//! events never fire; declarativeNetRequest's block, allow and upgrade rules do work, as
+//! WebKit content blockers), messages to a content script in a frame other than the top
+//! one, and the debugger.
+
+use super::*;
+use crate::crx;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+
+pub const SCHEME: &str = "chrome-extension";
+const API: &str = include_str!("ext_api.js");
+/// The message handler an extension's own pages talk through, in their main world.
+const PAGE_HANDLER: &str = "searchExtension";
+const WEB_STORE: &str = "https://chromewebstore.google.com/category/extensions";
+/// Pages no extension may script, as in Chrome (and WebKit's web process falls over
+/// when one does to the Web Store's page).
+const PROTECTED: [&str; 2] = ["*://chromewebstore.google.com/*", "*://chrome.google.com/webstore/*"];
+
+/// A script's exclude list, with the protected pages added.
+fn excluded(value: &Value) -> Vec<String> {
+    let mut list = strings(value);
+    list.extend(PROTECTED.iter().map(|p| p.to_string()));
+    list
+}
+
+/// extensions.json: what is installed, and how.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Installed {
+    pub id: String,
+    /// The folder of an unpacked extension, run from where it is; None for the Web Store's.
+    pub path: Option<String>,
+    pub enabled: bool,
+    pub pinned: bool,
+    /// The version its background last started at, to tell it it was installed or updated.
+    pub seen: String,
+    /// Optional permissions it was granted.
+    pub granted: Vec<String>,
+}
+
+/// Kept per extension in extensions/<id>.json.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Kept {
+    pub local: Map<String, Value>,
+    pub sync: Map<String, Value>,
+    pub scripts: Vec<Value>,
+    pub user_scripts: Vec<Value>,
+    pub rules: Vec<Value>,
+    pub rulesets: Option<Vec<String>>,
+}
+
+#[derive(Default, Clone)]
+pub struct ActionState {
+    pub title: Option<String>,
+    pub badge: String,
+    pub badge_color: Option<String>,
+    pub popup: Option<String>,
+    pub icon: Option<gdk::Texture>,
+    pub disabled: bool,
+    pub tab: HashMap<u32, Map<String, Value>>,
+}
+
+pub struct Ext {
+    pub info: Installed,
+    pub dir: PathBuf,
+    pub manifest: Value,
+    pub messages: Value,
+    pub name: String,
+    pub token: String,
+    pub kept: Kept,
+    pub session: Map<String, Value>,
+    pub session_rules: Vec<Value>,
+    pub background: Option<webkit::WebView>,
+    /// Its popup, options and other pages: they hear its events.
+    pub pages: Vec<glib::WeakRef<webkit::WebView>>,
+    pub offscreen: Option<webkit::WebView>,
+    pub action: ActionState,
+    pub menus: Vec<Value>,
+    pub alarms: HashMap<String, (Value, glib::SourceId)>,
+    pub filter: Option<webkit::UserContentFilter>,
+    pub side_panel: Value,
+    pub error: Option<String>,
+    /// Messages for its background, held while the background is still loading.
+    pub waiting: Option<Vec<Box<dyn FnOnce()>>>,
+}
+
+/// Where a call came from.
+#[derive(Clone)]
+pub enum Ctx {
+    Content(adw::TabPage),
+    Page(webkit::WebView, Option<adw::TabPage>),
+    Background,
+}
+
+type Reply = Box<dyn FnOnce(Result<Value, String>)>;
+
+fn ext_dir() -> PathBuf {
+    let dir = store::dir().join("extensions");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)).is_err() {
+        bytes = store::now().to_le_bytes().repeat(2).try_into().unwrap_or_default();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The languages to look for messages in, best first.
+fn languages() -> Vec<String> {
+    let mut found = Vec::new();
+    for name in glib::language_names() {
+        let name = name.split(['.', '@']).next().unwrap_or("").to_string();
+        if !name.is_empty() && name != "C" && name != "POSIX" && !found.contains(&name) {
+            found.push(name.clone());
+            if let Some((lang, _)) = name.split_once('_') {
+                if !found.iter().any(|f| f == lang) {
+                    found.push(lang.into());
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn ui_language() -> String {
+    languages().first().map_or("en-US".into(), |l| l.replace('_', "-"))
+}
+
+/// _locales: the messages of the first language the extension has, over its default's.
+fn read_messages(dir: &Path, default: Option<&str>) -> Value {
+    let mut merged = Map::new();
+    let mut order: Vec<String> = default.map(String::from).into_iter().collect();
+    order.extend(languages().into_iter().rev());
+    for lang in order {
+        let Ok(text) = std::fs::read_to_string(dir.join("_locales").join(&lang).join("messages.json")) else { continue };
+        let Ok(Value::Object(messages)) = serde_json::from_str::<Value>(strip_bom(&text)) else { continue };
+        for (key, value) in messages {
+            merged.insert(key.to_lowercase(), value);
+        }
+    }
+    Value::Object(merged)
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// "__MSG_name__" in the manifest, put in words.
+fn localize(text: &str, messages: &Value) -> String {
+    let Some(key) = text.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return text.to_string() };
+    messages[key.to_lowercase()]["message"].as_str().unwrap_or(text).to_string()
+}
+
+/// A manifest read as Chrome reads it: comments allowed.
+fn read_manifest(dir: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(dir.join("manifest.json")).map_err(|e| format!("manifest.json: {e}"))?;
+    let text = strip_bom(&text);
+    serde_json::from_str(text).or_else(|_| serde_json::from_str(&strip_comments(text))).map_err(|e| format!("manifest.json does not read: {e}"))
+}
+
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut last = ' ';
+            for c in chars.by_ref() {
+                if last == '*' && c == '/' {
+                    break;
+                }
+                last = c;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// The pages an extension may reach: its host permissions and content scripts' matches.
+pub fn host_patterns(manifest: &Value) -> Vec<String> {
+    let mut found: Vec<String> = strings(&manifest["host_permissions"]);
+    found.extend(strings(&manifest["permissions"]).into_iter().filter(|p| p.contains("://") || p == "<all_urls>"));
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn permissions(manifest: &Value) -> Vec<String> {
+    strings(&manifest["permissions"]).into_iter().filter(|p| !p.contains("://") && p != "<all_urls>").collect()
+}
+
+/// A Chrome match pattern as WebKit's user content takes it; None for every page.
+fn webkit_pattern(pattern: &str) -> Option<String> {
+    match pattern {
+        "<all_urls>" | "*://*/*" => None,
+        p if p.starts_with("file://") => Some(p.to_string()),
+        p => Some(p.to_string()),
+    }
+}
+
+fn patterns(list: &[String]) -> Vec<String> {
+    if list.iter().any(|p| webkit_pattern(p).is_none()) {
+        return Vec::new();
+    }
+    list.iter().filter_map(|p| webkit_pattern(p)).collect()
+}
+
+/// Whether a Chrome match pattern takes in `url`.
+pub fn matches(pattern: &str, url: &str) -> bool {
+    if pattern == "<all_urls>" {
+        return url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") || url.starts_with("ws");
+    }
+    let Some((scheme, rest)) = pattern.split_once("://") else { return false };
+    let Some((url_scheme, url_rest)) = url.split_once("://") else { return false };
+    let scheme_ok = match scheme {
+        "*" => url_scheme == "http" || url_scheme == "https",
+        s => s == url_scheme,
+    };
+    if !scheme_ok {
+        return false;
+    }
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    let (url_host, url_path) = url_rest.split_once('/').map_or((url_rest, ""), |(h, p)| (h, p));
+    let url_host = url_host.rsplit('@').next().unwrap_or(url_host);
+    let url_host = url_host.split(':').next().unwrap_or(url_host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host_ok = match host {
+        "*" => true,
+        h if h.starts_with("*.") => url_host == &h[2..] || url_host.ends_with(&h[1..]),
+        h => h == url_host,
+    };
+    host_ok && glob(path, url_path)
+}
+
+/// `*` for any run of characters, as match patterns and include_globs use it.
+fn glob(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            let Some(r) = rest.strip_prefix(part) else { return false };
+            rest = r;
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            let Some(at) = rest.find(part) else { return false };
+            rest = &rest[at + part.len()..];
+        }
+    }
+    true
+}
+
+fn mime_of(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("js" | "mjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("json" | "map") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain",
+        Some("xml") => "application/xml",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// An HTML page with Search's chrome.* in front of the page's own scripts.
+fn with_api(html: &str) -> String {
+    let tag = "<script src=\"/_search/api.js\"></script>";
+    let lower = html.to_ascii_lowercase();
+    let at = if lower.trim_start().starts_with("<!doctype") { lower.find('>').map_or(0, |i| i + 1) } else { 0 };
+    format!("{}{tag}{}", &html[..at], &html[at..])
+}
+
+/// An icon from a manifest's icon map, the one nearest `size` and not smaller when there is one.
+fn icon_path(icons: &Value, size: u32) -> Option<String> {
+    if let Some(path) = icons.as_str() {
+        return Some(path.to_string());
+    }
+    let mut sizes: Vec<(u32, String)> = icons.as_object()?.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect();
+    sizes.sort_by_key(|s| s.0);
+    sizes.iter().find(|s| s.0 >= size).or(sizes.last()).map(|s| s.1.clone())
+}
+
+fn load_texture(dir: &Path, path: &str) -> Option<gdk::Texture> {
+    let file = dir.join(path.trim_start_matches('/'));
+    gdk::Texture::from_filename(file).ok()
+}
+
+/// A Chrome command key as GTK writes accelerators: "Ctrl+Shift+Y" → "<Control><Shift>y".
+pub fn accelerator(key: &str) -> Option<String> {
+    let mut out = String::new();
+    let parts: Vec<&str> = key.split('+').map(str::trim).collect();
+    let (last, mods) = parts.split_last()?;
+    for m in mods {
+        out.push_str(match *m {
+            "Ctrl" | "Command" | "MacCtrl" => "<Control>",
+            "Alt" | "Option" => "<Alt>",
+            "Shift" => "<Shift>",
+            "Search" => "<Super>",
+            _ => return None,
+        });
+    }
+    let name = match *last {
+        "Comma" => "comma".to_string(),
+        "Period" => "period".to_string(),
+        "Space" => "space".to_string(),
+        "Home" | "End" | "Insert" | "Delete" | "Up" | "Down" | "Left" | "Right" => last.to_string(),
+        "PageUp" => "Page_Up".to_string(),
+        "PageDown" => "Page_Down".to_string(),
+        "MediaNextTrack" => "AudioNext".to_string(),
+        "MediaPrevTrack" => "AudioPrev".to_string(),
+        "MediaPlayPause" => "AudioPlay".to_string(),
+        "MediaStop" => "AudioStop".to_string(),
+        k if k.len() == 1 => k.to_ascii_lowercase(),
+        k if k.starts_with('F') && k[1..].parse::<u8>().is_ok() => k.to_string(),
+        _ => return None,
+    };
+    out.push_str(&name);
+    Some(out)
+}
+
+// ---- declarativeNetRequest, as WebKit content blockers
+
+/// A rule's urlFilter as a WebKit url-filter: `||` the domain and its subdomains, `|` an
+/// end, `^` a separator, `*` anything. None when WebKit could not read it.
+fn url_filter(filter: &str) -> Option<String> {
+    if !filter.is_ascii() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut rest = filter;
+    if let Some(r) = rest.strip_prefix("||") {
+        out.push_str("^[a-z][a-z0-9.+-]*:(//)?([^/?#]*\\.)?");
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('|') {
+        out.push('^');
+        rest = r;
+    }
+    let (body, end) = match rest.strip_suffix('|') {
+        Some(b) => (b, true),
+        None => (rest, false),
+    };
+    for c in body.chars() {
+        match c {
+            '*' => out.push_str(".*"),
+            '^' => out.push_str("[^a-zA-Z0-9_.%-]"),
+            '.' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '$' | '|' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    if end {
+        out.push('$');
+    }
+    if out.is_empty() {
+        out.push_str(".*");
+    }
+    Some(out)
+}
+
+/// Whether WebKit's content-blocker regular expressions can read `re`: no alternation,
+/// counted repeats, classes like \d, or lookarounds.
+fn webkit_regex(re: &str) -> Option<String> {
+    let unsupported = ["|", "{", "\\d", "\\w", "\\s", "\\b", "\\D", "\\W", "\\S", "(?"];
+    (re.is_ascii() && !unsupported.iter().any(|u| re.contains(u))).then(|| re.to_string())
+}
+
+fn resource_type(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "main_frame" | "sub_frame" => "document",
+        "stylesheet" => "style-sheet",
+        "script" => "script",
+        "image" => "image",
+        "font" => "font",
+        "media" => "media",
+        "ping" | "csp_report" => "ping",
+        "xmlhttprequest" | "websocket" | "object" | "other" | "webtransport" | "webbundle" => "raw",
+        _ => return None,
+    })
+}
+
+const ALL_TYPES: [&str; 13] = ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"];
+
+fn domains(list: &Value) -> Vec<String> {
+    strings(list).into_iter().filter(|d| d.is_ascii()).map(|d| format!("*{}", d.to_lowercase())).collect()
+}
+
+/// declarativeNetRequest rules as WebKit content-blocker rules, lowest priority first, so
+/// that a later allow undoes an earlier block as a higher priority does in Chrome.
+pub fn content_rules(rules: &[Value]) -> Vec<Value> {
+    let mut ordered: Vec<(i64, u8, Value)> = Vec::new();
+    for rule in rules {
+        let condition = &rule["condition"];
+        let (action, rank) = match rule["action"]["type"].as_str() {
+            Some("block") => (json!({"type": "block"}), 0),
+            Some("upgradeScheme") => (json!({"type": "make-https"}), 1),
+            Some("allow" | "allowAllRequests") => (json!({"type": "ignore-previous-rules"}), 2),
+            _ => continue,
+        };
+        let mut filters: Vec<String> = Vec::new();
+        if let Some(f) = condition["urlFilter"].as_str() {
+            filters.extend(url_filter(f));
+        } else if let Some(re) = condition["regexFilter"].as_str() {
+            filters.extend(webkit_regex(re));
+        } else {
+            let request = strings(&condition["requestDomains"]);
+            if request.is_empty() {
+                filters.push(".*".into());
+            }
+            for d in request.iter().filter(|d| d.is_ascii()) {
+                filters.extend(url_filter(&format!("||{d}^")));
+            }
+        }
+        if filters.is_empty() {
+            continue;
+        }
+        let mut trigger = Map::new();
+        let kinds: Vec<String> = if let Some(list) = condition["resourceTypes"].as_array() {
+            list.iter().filter_map(|k| k.as_str()).map(String::from).collect()
+        } else {
+            let excluded = strings(&condition["excludedResourceTypes"]);
+            // Chrome's default leaves the page itself out, except for allowAllRequests.
+            let mut all: Vec<String> = ALL_TYPES.iter().filter(|k| !excluded.iter().any(|e| e == *k)).map(|k| k.to_string()).collect();
+            if rule["action"]["type"] != "allowAllRequests" && condition["excludedResourceTypes"].is_null() {
+                all.retain(|k| k != "main_frame");
+            }
+            all
+        };
+        let mut types: Vec<&str> = kinds.iter().filter_map(|k| resource_type(k)).collect();
+        types.sort();
+        types.dedup();
+        if types.is_empty() {
+            continue;
+        }
+        if types.len() < 7 {
+            trigger.insert("resource-type".into(), json!(types));
+        }
+        match condition["domainType"].as_str() {
+            Some("firstParty") => drop(trigger.insert("load-type".into(), json!(["first-party"]))),
+            Some("thirdParty") => drop(trigger.insert("load-type".into(), json!(["third-party"]))),
+            _ => {}
+        }
+        let mut only = domains(&condition["initiatorDomains"]);
+        only.extend(domains(&condition["domains"]));
+        let mut except = domains(&condition["excludedInitiatorDomains"]);
+        except.extend(domains(&condition["excludedDomains"]));
+        if !only.is_empty() {
+            trigger.insert("if-domain".into(), json!(only));
+        } else if !except.is_empty() {
+            trigger.insert("unless-domain".into(), json!(except));
+        }
+        if condition["isUrlFilterCaseSensitive"] == true {
+            trigger.insert("url-filter-is-case-sensitive".into(), json!(true));
+        }
+        let priority = rule["priority"].as_i64().unwrap_or(1);
+        for filter in filters {
+            let mut t = trigger.clone();
+            t.insert("url-filter".into(), json!(filter));
+            ordered.push((priority, rank, json!({"trigger": t, "action": action.clone()})));
+        }
+    }
+    ordered.sort_by_key(|r| (r.0, r.1));
+    ordered.into_iter().map(|r| r.2).collect()
+}
+
+impl Ext {
+    fn open(info: Installed) -> Result<Ext, String> {
+        let dir = match &info.path {
+            Some(path) => PathBuf::from(path),
+            None => ext_dir().join(&info.id),
+        };
+        let manifest = read_manifest(&dir)?;
+        let messages = read_messages(&dir, manifest["default_locale"].as_str());
+        let name = localize(manifest["name"].as_str().unwrap_or(&info.id), &messages);
+        let kept = {
+            let file = ext_dir().join(format!("{}.json", info.id));
+            std::fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+        };
+        let mut localized = manifest.clone();
+        for key in ["name", "short_name", "description"] {
+            if let Some(text) = manifest[key].as_str() {
+                localized[key] = json!(localize(text, &messages));
+            }
+        }
+        let action = action_of(&manifest).clone();
+        let mut ext = Ext {
+            info,
+            dir,
+            manifest: localized,
+            messages,
+            name,
+            token: random_token(),
+            kept,
+            session: Map::new(),
+            session_rules: Vec::new(),
+            background: None,
+            pages: Vec::new(),
+            offscreen: None,
+            action: ActionState::default(),
+            menus: Vec::new(),
+            alarms: HashMap::new(),
+            filter: None,
+            side_panel: manifest["side_panel"].clone(),
+            error: None,
+            waiting: None,
+        };
+        ext.action.title = action["default_title"].as_str().map(|t| localize(t, &ext.messages));
+        ext.action.popup = action["default_popup"].as_str().filter(|p| !p.is_empty()).map(String::from);
+        ext.action.icon = icon_path(&action["default_icon"], 32).or_else(|| icon_path(&ext.manifest["icons"], 32)).and_then(|p| load_texture(&ext.dir, &p));
+        Ok(ext)
+    }
+
+    fn save(&self) {
+        if let Ok(data) = serde_json::to_vec(&self.kept) {
+            let file = ext_dir().join(format!("{}.json", self.info.id));
+            let part = file.with_extension("part");
+            if std::fs::write(&part, data).is_ok() {
+                let _ = std::fs::rename(part, file);
+            }
+        }
+    }
+
+    fn version(&self) -> String {
+        self.manifest["version"].as_str().unwrap_or("0").to_string()
+    }
+
+    fn background_page(&self) -> Option<String> {
+        let bg = &self.manifest["background"];
+        if let Some(page) = bg["page"].as_str() {
+            return Some(page.trim_start_matches('/').to_string());
+        }
+        (bg["service_worker"].is_string() || bg["scripts"].is_array()).then(|| "_search/background.html".to_string())
+    }
+
+    fn generated_background(&self) -> String {
+        let bg = &self.manifest["background"];
+        let mut html = String::from("<!doctype html><meta charset=utf-8><script src=\"/_search/api.js\"></script>");
+        if let Some(worker) = bg["service_worker"].as_str() {
+            let kind = if bg["type"] == "module" { " type=module" } else { "" };
+            html.push_str(&format!("<script{kind} src=\"/{}\"></script>", worker.trim_start_matches('/')));
+        }
+        for script in strings(&bg["scripts"]) {
+            html.push_str(&format!("<script src=\"/{}\"></script>", script.trim_start_matches('/')));
+        }
+        html
+    }
+
+    fn options_page(&self) -> Option<String> {
+        self.manifest["options_ui"]["page"].as_str().or(self.manifest["options_page"].as_str()).map(|p| format!("{SCHEME}://{}/{}", self.info.id, p.trim_start_matches('/')))
+    }
+
+    fn has(&self, permission: &str) -> bool {
+        permissions(&self.manifest).iter().any(|p| p == permission) || self.info.granted.iter().any(|p| p == permission)
+    }
+
+    fn config(&self, kind: &str, handler: &str, token: &str) -> String {
+        let config = json!({
+            "id": self.info.id,
+            "kind": kind,
+            "handler": handler,
+            "token": token,
+            "manifest": self.manifest,
+            "messages": self.messages,
+            "language": ui_language(),
+        });
+        format!("const SEARCH_EXT = {config};\n")
+    }
+
+    fn api(&self, kind: &str, handler: &str, token: &str) -> String {
+        // In a function, so that SEARCH_EXT is not left on the page's global object.
+        format!("(function(){{{}{API}\n}})();\n", self.config(kind, handler, token))
+    }
+
+    /// The content scripts it declares, then those it registered.
+    fn content_scripts(&self) -> Vec<Value> {
+        let mut all: Vec<Value> = self.manifest["content_scripts"].as_array().cloned().unwrap_or_default();
+        all.extend(self.kept.scripts.iter().cloned());
+        all
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        let file = self.dir.join(path.trim_start_matches('/'));
+        let real = file.canonicalize().ok()?;
+        real.starts_with(self.dir.canonicalize().ok()?).then(|| std::fs::read_to_string(real).ok()).flatten()
+    }
+
+    /// Whether a web page at `page` may load `path` of the extension: what its manifest's
+    /// web_accessible_resources lists (MV2 as paths, MV3 with the pages that may).
+    fn web_accessible(&self, path: &str, page: &str) -> bool {
+        self.manifest["web_accessible_resources"].as_array().into_iter().flatten().any(|entry| match entry {
+            Value::String(glob_path) => glob(glob_path.trim_start_matches('/'), path),
+            entry => {
+                strings(&entry["resources"]).iter().any(|r| glob(r.trim_start_matches('/'), path))
+                    && (strings(&entry["matches"]).iter().any(|m| matches(m, page) || matches(&format!("{}*", m.trim_end_matches('*')), page)) || strings(&entry["extension_ids"]).iter().any(|i| i == "*"))
+            }
+        })
+    }
+
+    fn all_rules(&self) -> Vec<Value> {
+        let mut rules = Vec::new();
+        let resources = self.manifest["declarative_net_request"]["rule_resources"].as_array().cloned().unwrap_or_default();
+        for resource in resources {
+            let id = resource["id"].as_str().unwrap_or("").to_string();
+            let on = match &self.kept.rulesets {
+                Some(enabled) => enabled.contains(&id),
+                None => resource["enabled"] == true,
+            };
+            if !on {
+                continue;
+            }
+            if let Some(Ok(Value::Array(list))) = resource["path"].as_str().and_then(|p| self.read(p)).map(|t| serde_json::from_str(&t)) {
+                rules.extend(list);
+            }
+        }
+        rules.extend(self.kept.rules.iter().cloned());
+        rules.extend(self.session_rules.iter().cloned());
+        rules
+    }
+}
+
+fn action_of(manifest: &Value) -> &Value {
+    ["action", "browser_action", "page_action"].iter().map(|k| &manifest[*k]).find(|v| v.is_object()).unwrap_or(&Value::Null)
+}
+
+/// What a page gave as JSON, put as the JS function call Search runs.
+fn json_arg(value: &Value) -> glib::Variant {
+    let dict = glib::VariantDict::new(None);
+    dict.insert("m", value.to_string());
+    dict.end()
+}
+
+impl Browser {
+    // ---- Starting
+
+    pub fn ext_start(self: &Rc<Self>) {
+        // The badge on a toolbar button: small, over the icon's corner.
+        let css = gtk::CssProvider::new();
+        css.load_from_string(".search-badge { font-size: 8px; font-weight: 700; padding: 0 3px; min-height: 11px; border-radius: 6px; background: @accent_bg_color; color: @accent_fg_color; }");
+        gtk::style_context_add_provider_for_display(&WidgetExt::display(&self.window), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let b = self.clone();
+        self.context.register_uri_scheme(SCHEME, move |request| b.ext_serve(request));
+        if let Some(security) = self.context.security_manager() {
+            security.register_uri_scheme_as_secure(SCHEME);
+            security.register_uri_scheme_as_cors_enabled(SCHEME);
+        }
+        let installed: Vec<Installed> = store::read("extensions.json");
+        for info in installed {
+            match Ext::open(info.clone()) {
+                Ok(ext) => self.exts.borrow_mut().push(ext),
+                Err(trouble) => eprintln!("search: extension {} does not open: {trouble}", info.id),
+            }
+        }
+        let ids: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled).map(|e| e.info.id.clone()).collect();
+        for id in ids {
+            self.ext_run(&id);
+        }
+        self.ext_toolbar();
+    }
+
+    fn ext_save_list(&self) {
+        let list: Vec<Installed> = self.exts.borrow().iter().map(|e| e.info.clone()).collect();
+        store::write("extensions.json", &list);
+    }
+
+    fn ext<R>(&self, id: &str, read: impl FnOnce(&mut Ext) -> R) -> Option<R> {
+        self.exts.borrow_mut().iter_mut().find(|e| e.info.id == id).map(read)
+    }
+
+    fn ext_enabled(&self, id: &str) -> bool {
+        self.ext(id, |e| e.info.enabled).unwrap_or(false)
+    }
+
+    /// Its background starts, its rules compile, its scripts go on every tab.
+    fn ext_run(self: &Rc<Self>, id: &str) {
+        let Some((page, first, updated)) = self.ext(id, |e| {
+            let version = e.version();
+            let first = e.info.seen.is_empty();
+            let updated = !first && e.info.seen != version;
+            e.info.seen = version;
+            (e.background_page(), first, updated)
+        }) else {
+            return;
+        };
+        if let Some(page) = page {
+            let view = self.ext_view(id, "background");
+            view.load_uri(&format!("{SCHEME}://{id}/{page}"));
+            let (b, ext_id) = (self.clone(), id.to_string());
+            let fired = Rc::new(Cell::new(false));
+            view.connect_load_changed(move |_, event| {
+                if event != webkit::LoadEvent::Finished || fired.replace(true) {
+                    return;
+                }
+                if first || updated {
+                    let reason = if first { json!({"reason": "install"}) } else { json!({"reason": "update"}) };
+                    b.ext_emit(Some(&ext_id), "runtime.onInstalled", json!([reason]), false);
+                } else {
+                    b.ext_emit(Some(&ext_id), "runtime.onStartup", json!([]), false);
+                }
+                // What came while it loaded, now that its listeners are there.
+                for job in b.ext(&ext_id, |e| e.waiting.take()).flatten().unwrap_or_default() {
+                    job();
+                }
+            });
+            // A background whose process went away starts again, as a worker would.
+            view.connect_web_process_terminated(|view, reason| {
+                eprintln!("search: an extension's background ended ({reason:?}): {}", view.uri().unwrap_or_default());
+                view.reload();
+            });
+            self.ext(id, |e| {
+                e.background = Some(view);
+                e.waiting = Some(Vec::new());
+            });
+        }
+        self.ext_save_list();
+        self.ext_compile_rules(id);
+        self.ext_commands(id);
+        self.ext_refresh_tabs();
+    }
+
+    fn ext_stop(self: &Rc<Self>, id: &str) {
+        let old_filter = self.ext(id, |e| {
+            e.background = None;
+            e.offscreen = None;
+            e.pages.clear();
+            e.menus.clear();
+            for (_, (_, source)) in e.alarms.drain() {
+                source.remove();
+            }
+            e.filter.take()
+        });
+        if let Some(Some(filter)) = old_filter {
+            for content in self.ext_contents() {
+                content.remove_filter(&filter);
+            }
+        }
+        self.ext_refresh_tabs();
+    }
+
+    /// Every tab's content manager.
+    fn ext_contents(&self) -> Vec<webkit::UserContentManager> {
+        self.state.borrow().values().filter_map(|t| t.view.as_ref().and_then(|v| v.user_content_manager())).collect()
+    }
+
+    /// A web view for one of an extension's own pages.
+    fn ext_view(self: &Rc<Self>, id: &str, kind: &str) -> webkit::WebView {
+        let content = webkit::UserContentManager::new();
+        content.register_script_message_handler_with_reply(PAGE_HANDLER, None);
+        let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).build();
+        let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&settings).user_content_manager(&content).build();
+        let hosts = self.ext(id, |e| host_patterns(&e.manifest)).unwrap_or_default();
+        let allow: Vec<String> = hosts.iter().map(|h| if h == "<all_urls>" { "*://*/*".into() } else { h.clone() }).collect();
+        view.set_cors_allowlist(&allow.iter().map(String::as_str).collect::<Vec<_>>());
+        let (b, w) = (self.clone(), view.downgrade());
+        let background = kind == "background";
+        content.connect_script_message_with_reply_received(Some(PAGE_HANDLER), move |_, value, reply| {
+            let Some(view) = w.upgrade() else { return false };
+            let ctx = if background { Ctx::Background } else { Ctx::Page(view, None) };
+            b.ext_message(None, ctx, value, reply);
+            true
+        });
+        if !background {
+            self.ext(id, |e| e.pages.push(view.downgrade()));
+        }
+        // A page's window.open, as in Chrome: a tab.
+        let b = self.clone();
+        view.connect_create(move |_, action| {
+            if let Some(url) = action.request().and_then(|r| r.uri()) {
+                b.open(&url);
+            }
+            None
+        });
+        view
+    }
+
+    // ---- chrome-extension://
+
+    fn ext_serve(self: &Rc<Self>, request: &webkit::URISchemeRequest) {
+        let fail = |request: &webkit::URISchemeRequest, why: &str| request.finish_error(&mut glib::Error::new(gio::IOErrorEnum::NotFound, why));
+        let uri = request.uri().unwrap_or_default().to_string();
+        let rest = uri.strip_prefix(&format!("{SCHEME}://")).unwrap_or("");
+        let (id, path) = rest.split_once('/').map_or((rest, ""), |(i, p)| (i, p));
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        let path = glib::Uri::unescape_string(path, None::<&str>).map(String::from).unwrap_or_else(|| path.to_string());
+        // Who asks is the page of the web view asking: WebKit sends no Referer from a
+        // chrome-extension:// page, and a web page's can't be trusted to say.
+        let asker = request.web_view();
+        let page = asker.as_ref().and_then(|v| v.uri()).map(String::from).unwrap_or_default();
+        let own = page.starts_with(&format!("{SCHEME}://{id}/"));
+        let found = self.ext(id, |e| {
+            if !e.info.enabled {
+                return Err("This extension is turned off".to_string());
+            }
+            if path == "_search/api.js" {
+                // Only to the extension's own pages: another page that got it would hold the token.
+                if !own {
+                    return Err("Not available".into());
+                }
+                let kind = if asker.is_some() && asker == e.background { "background" } else { "page" };
+                return Ok((e.api(kind, PAGE_HANDLER, &e.token).into_bytes(), "text/javascript"));
+            }
+            if path == "_search/background.html" {
+                return Ok((e.generated_background().into_bytes(), "text/html"));
+            }
+            if !own && !e.web_accessible(&path, &page) {
+                return Err("Not a web accessible resource".into());
+            }
+            let file = e.dir.join(if path.is_empty() { "index.html" } else { &path });
+            let real = file.canonicalize().map_err(|_| format!("{path} is not in this extension"))?;
+            if !real.starts_with(e.dir.canonicalize().map_err(|e| e.to_string())?) {
+                return Err("Outside the extension".into());
+            }
+            let mime = mime_of(&real);
+            let data = std::fs::read(&real).map_err(|e| e.to_string())?;
+            if mime == "text/html" {
+                return Ok((with_api(&String::from_utf8_lossy(&data)).into_bytes(), mime));
+            }
+            Ok((data, mime))
+        });
+        match found {
+            Some(Ok((data, mime))) => {
+                let len = data.len() as i64;
+                let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
+                let response = webkit::URISchemeResponse::new(&stream, len);
+                response.set_content_type(mime);
+                response.set_status(200, Some("OK"));
+                let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
+                headers.append("Access-Control-Allow-Origin", "*");
+                headers.append("Cache-Control", "no-cache");
+                response.set_http_headers(headers);
+                request.finish_with_response(&response);
+            }
+            Some(Err(why)) => fail(request, &why),
+            None => fail(request, "No such extension"),
+        }
+    }
+
+    // ---- Tabs: content scripts, styles, rules
+
+    /// What an extension puts on a tab's pages: a handler for its content scripts' calls,
+    /// the scripts, and its rules. Called for each new tab and when extensions change.
+    pub fn ext_attach(self: &Rc<Self>, content: &webkit::UserContentManager, page: &adw::TabPage, private: bool) {
+        // A page that turns out to be an extension's own (its options in a tab) talks too.
+        if self.ext_wired.borrow_mut().entry(content.clone()).or_default().insert(PAGE_HANDLER.into()) {
+            content.register_script_message_handler_with_reply(PAGE_HANDLER, None);
+            let (b, p) = (self.clone(), page.clone());
+            content.connect_script_message_with_reply_received(Some(PAGE_HANDLER), move |_, value, reply| {
+                let Some(view) = b.view(&p) else { return false };
+                b.ext_message(None, Ctx::Page(view, Some(p.clone())), value, reply);
+                true
+            });
+        }
+        if private {
+            return;
+        }
+        let exts: Vec<(String, Vec<Value>, String, Vec<Value>, Option<webkit::UserContentFilter>)> = self
+            .exts
+            .borrow()
+            .iter()
+            .filter(|e| e.info.enabled)
+            .map(|e| (e.info.id.clone(), e.content_scripts(), e.api("content", &format!("ext{}", e.info.id), ""), e.kept.user_scripts.clone(), e.filter.clone()))
+            .collect();
+        for (id, scripts, api, user_scripts, filter) in exts {
+            let world = format!("ext-{id}");
+            let handler = format!("ext{id}");
+            if self.ext_wired.borrow_mut().entry(content.clone()).or_default().insert(handler.clone()) {
+                content.register_script_message_handler_with_reply(&handler, Some(&world));
+                let (b, p, ext_id) = (self.clone(), page.clone(), id.clone());
+                content.connect_script_message_with_reply_received(Some(&handler), move |_, value, reply| {
+                    b.ext_message(Some(&ext_id), Ctx::Content(p.clone()), value, reply);
+                    true
+                });
+                // A user script's world has its own handler too.
+                let user_handler = format!("user{id}");
+                content.register_script_message_handler_with_reply(&user_handler, Some(&format!("user-{id}")));
+                let (b, p, ext_id) = (self.clone(), page.clone(), id.clone());
+                content.connect_script_message_with_reply_received(Some(&user_handler), move |_, value, reply| {
+                    b.ext_message(Some(&ext_id), Ctx::Content(p.clone()), value, reply);
+                    true
+                });
+            }
+            if let Some(filter) = &filter {
+                content.add_filter(filter);
+            }
+            let mut every: Vec<String> = Vec::new();
+            for script in &scripts {
+                let matches = strings(&script["matches"]);
+                every.extend(matches.iter().cloned());
+            }
+            if !scripts.is_empty() {
+                let allow = patterns(&every);
+                let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+                content.add_script(&webkit::UserScript::for_world(&api, webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &world, &allow, &PROTECTED));
+            }
+            for script in &scripts {
+                let ext_id = id.clone();
+                let source: String = strings(&script["js"]).iter().filter_map(|path| self.ext(&ext_id, |e| e.read(path)).flatten().map(|code| format!("{code}\n;\n"))).collect();
+                if source.is_empty() {
+                    continue;
+                }
+                let allow = patterns(&strings(&script["matches"]));
+                let block = excluded(&script["exclude_matches"]);
+                let frames = if script["all_frames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
+                let time = if script["run_at"] == "document_start" { webkit::UserScriptInjectionTime::Start } else { webkit::UserScriptInjectionTime::End };
+                let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+                let block: Vec<&str> = block.iter().map(String::as_str).collect();
+                let user = if script["world"] == "MAIN" {
+                    webkit::UserScript::new(&source, frames, time, &allow, &block)
+                } else {
+                    webkit::UserScript::for_world(&source, frames, time, &world, &allow, &block)
+                };
+                content.add_script(&user);
+            }
+            // userScripts: each in the user-script world, with a smaller chrome.* of its own.
+            if !user_scripts.is_empty() {
+                let user_api = self.ext(&id, |e| e.api("user", &format!("user{id}"), "")).unwrap_or_default();
+                let user_world = format!("user-{id}");
+                content.add_script(&webkit::UserScript::for_world(&user_api, webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &user_world, &[], &[]));
+                for script in &user_scripts {
+                    let source: String = script["js"].as_array().into_iter().flatten().filter_map(|part| part["code"].as_str().map(String::from).or_else(|| part["file"].as_str().and_then(|f| self.ext(&id, |e| e.read(f)).flatten()))).collect::<Vec<_>>().join("\n;\n");
+                    let allow = patterns(&strings(&script["matches"]));
+                    let block = excluded(&script["excludeMatches"]);
+                    let frames = if script["allFrames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
+                    let time = match script["runAt"].as_str() {
+                        Some("document_start") => webkit::UserScriptInjectionTime::Start,
+                        _ => webkit::UserScriptInjectionTime::End,
+                    };
+                    let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+                    let block: Vec<&str> = block.iter().map(String::as_str).collect();
+                    let user = if script["world"] == "MAIN" { webkit::UserScript::new(&source, frames, time, &allow, &block) } else { webkit::UserScript::for_world(&source, frames, time, &user_world, &allow, &block) };
+                    content.add_script(&user);
+                }
+            }
+        }
+    }
+
+    /// The stylesheets content scripts bring, added with the hidden elements' own.
+    pub fn ext_styles(&self, content: &webkit::UserContentManager) {
+        let sheets: Vec<(String, Vec<String>, Vec<String>, bool)> = self
+            .exts
+            .borrow()
+            .iter()
+            .filter(|e| e.info.enabled)
+            .flat_map(|e| {
+                e.content_scripts()
+                    .into_iter()
+                    .filter_map(|script| {
+                        let css: String = strings(&script["css"]).iter().filter_map(|path| e.read(path)).collect::<Vec<_>>().join("\n");
+                        (!css.is_empty()).then(|| (css, patterns(&strings(&script["matches"])), excluded(&script["exclude_matches"]), script["all_frames"] == true))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (css, allow, block, all_frames) in sheets {
+            let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+            let block: Vec<&str> = block.iter().map(String::as_str).collect();
+            let frames = if all_frames { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
+            content.add_style_sheet(&webkit::UserStyleSheet::new(&css, frames, webkit::UserStyleLevel::Author, &allow, &block));
+        }
+    }
+
+    /// The scripts and styles of every tab again, after an extension came, went or changed them.
+    pub fn ext_refresh_tabs(self: &Rc<Self>) {
+        let tabs: Vec<(adw::TabPage, webkit::WebView, bool)> = self.state.borrow().iter().filter_map(|(p, t)| t.view.clone().map(|v| (p.clone(), v, t.private))).collect();
+        for (page, view, private) in tabs {
+            let Some(content) = view.user_content_manager() else { continue };
+            content.remove_all_scripts();
+            for e in self.exts.borrow().iter() {
+                if let Some(filter) = &e.filter {
+                    content.remove_filter(filter);
+                }
+            }
+            self.ext_attach(&content, &page, private);
+            self.style(&content);
+        }
+        self.ext_toolbar();
+    }
+
+    pub fn ext_forget(&self, content: &webkit::UserContentManager) {
+        self.ext_wired.borrow_mut().remove(content);
+    }
+
+    fn ext_compile_rules(self: &Rc<Self>, id: &str) {
+        let Some(rules) = self.ext(id, |e| e.has("declarativeNetRequest") || e.has("declarativeNetRequestWithHostAccess")).filter(|on| *on).and_then(|_| self.ext(id, |e| content_rules(&e.all_rules()))) else { return };
+        let old = self.ext(id, |e| e.filter.take()).flatten();
+        if let Some(old) = &old {
+            for content in self.ext_contents() {
+                content.remove_filter(old);
+            }
+        }
+        if rules.is_empty() {
+            return;
+        }
+        let text = Value::Array(rules).to_string();
+        let mut hasher = std::hash::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let filter_id = format!("ext-{id}-{:x}", hasher.finish());
+        // Earlier versions of its rules are of no more use.
+        // shortcut: read from WebKit's file names (ContentRuleList-<id>), as webkit6 has no fetch_identifiers.
+        let prefix = format!("ContentRuleList-ext-{id}-");
+        let stale = std::fs::read_dir(store::dir().join("filters")).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix));
+        for old in stale.filter_map(|n| n.strip_prefix("ContentRuleList-").map(String::from)).filter(|n| *n != filter_id) {
+            self.filters.remove(&old, NO_CANCEL, |_| {});
+        }
+        // Compiled once: the same rules are loaded as they were built.
+        let (b, ext_id) = (self.clone(), id.to_string());
+        self.filters.load(&filter_id.clone(), NO_CANCEL, move |found| match found {
+            Ok(filter) => b.ext_use_filter(&ext_id, filter),
+            Err(_) => {
+                let b2 = b.clone();
+                b.filters.save(&filter_id, &glib::Bytes::from_owned(text.into_bytes()), NO_CANCEL, move |made| match made {
+                    Ok(filter) => b2.ext_use_filter(&ext_id, filter),
+                    Err(trouble) => {
+                        eprintln!("search: {ext_id}'s rules do not compile: {trouble}");
+                        b2.ext(&ext_id, |e| e.error = Some(format!("Its blocking rules could not be used: {trouble}")));
+                    }
+                });
+            }
+        });
+    }
+
+    fn ext_use_filter(&self, id: &str, filter: webkit::UserContentFilter) {
+        self.ext(id, |e| e.filter = Some(filter.clone()));
+        let private: HashSet<webkit::UserContentManager> = self.state.borrow().values().filter(|t| t.private).filter_map(|t| t.view.as_ref().and_then(|v| v.user_content_manager())).collect();
+        for content in self.ext_contents().into_iter().filter(|c| !private.contains(c)) {
+            content.add_filter(&filter);
+        }
+    }
+
+    fn ext_commands(self: &Rc<Self>, id: &str) {
+        let Some((commands, app)) = self.ext(id, |e| e.manifest["commands"].as_object().cloned()).flatten().zip(self.window.application()) else { return };
+        for (name, command) in commands {
+            let key = &command["suggested_key"];
+            let Some(accel) = key["linux"].as_str().or(key["default"].as_str()).and_then(accelerator) else { continue };
+            if app.actions_for_accel(&accel).is_empty() {
+                app.set_accels_for_action(&format!("win.ext-command(\"{id}/{name}\")"), &[&accel]);
+            }
+        }
+    }
+
+    pub fn ext_command(self: &Rc<Self>, target: &str) {
+        let Some((id, name)) = target.split_once('/') else { return };
+        if name == "_execute_action" || name == "_execute_browser_action" || name == "_execute_page_action" {
+            return self.ext_click(id, None);
+        }
+        let tab = self.current().map(|p| self.tab_info(&p));
+        self.ext_emit(Some(id), "commands.onCommand", json!([name, tab]), false);
+    }
+
+    // ---- Messages
+
+    fn ext_message(self: &Rc<Self>, from: Option<&str>, ctx: Ctx, value: &javascriptcore::Value, reply: &webkit::ScriptMessageReply) {
+        let Some(js) = value.context() else { return };
+        let reply = reply.clone();
+        let answer: Reply = Box::new(move |result| {
+            let text = match result {
+                Ok(value) => json!({ "ok": value }),
+                Err(error) => json!({ "error": error }),
+            }
+            .to_string();
+            reply.return_value(&javascriptcore::Value::new_string(&js, Some(&text)));
+        });
+        let Ok(said) = serde_json::from_str::<Value>(&value.to_str()) else { return answer(Err("unreadable call".into())) };
+        // An extension's own page says who it is by its token; a content script by its world.
+        let id = match from {
+            Some(id) => Some(id.to_string()),
+            None => {
+                let token = said["token"].as_str().unwrap_or("");
+                self.exts.borrow().iter().find(|e| !token.is_empty() && e.token == token).map(|e| e.info.id.clone())
+            }
+        };
+        let Some(id) = id.filter(|id| self.ext_enabled(id)) else { return answer(Err("This extension is not running".into())) };
+        let call = said["call"].as_str().unwrap_or("").to_string();
+        let args = said["args"].as_array().cloned().unwrap_or_default();
+        self.ext_call(&id, ctx, &call, args, answer);
+    }
+
+    /// Everything of an extension's that hears its events: background and pages, and
+    /// with `content`, its content scripts on every tab.
+    fn ext_places(&self, id: &str, content: bool) -> Vec<(webkit::WebView, Option<String>)> {
+        let mut places: Vec<(webkit::WebView, Option<String>)> = self
+            .ext(id, |e| {
+                e.pages.retain(|w| w.upgrade().is_some());
+                e.background.iter().chain(e.offscreen.iter()).cloned().chain(e.pages.iter().filter_map(|w| w.upgrade())).map(|v| (v, None)).collect()
+            })
+            .unwrap_or_default();
+        // Its pages opened in tabs.
+        let prefix = format!("{SCHEME}://{id}/");
+        let tabs: Vec<webkit::WebView> = self.state.borrow().values().filter_map(|t| t.view.clone()).collect();
+        for view in tabs {
+            if view.uri().is_some_and(|u| u.starts_with(&prefix)) {
+                places.push((view.clone(), None));
+            }
+            if content {
+                places.push((view, Some(format!("ext-{id}"))));
+            }
+        }
+        places
+    }
+
+    /// Sends `message` to each place, and gives the first answer, or None when nobody answers.
+    fn ext_ask(&self, places: Vec<(webkit::WebView, Option<String>)>, message: Value, done: impl FnOnce(Option<Value>) + 'static) {
+        if places.is_empty() {
+            return done(None);
+        }
+        let done: Rc<RefCell<Option<Box<dyn FnOnce(Option<Value>)>>>> = Rc::new(RefCell::new(Some(Box::new(done))));
+        let left = Rc::new(Cell::new(places.len()));
+        let argument = json_arg(&message);
+        for (view, world) in places {
+            let (done, left) = (done.clone(), left.clone());
+            view.call_async_javascript_function(
+                "return globalThis.__searchExtDeliver ? globalThis.__searchExtDeliver(m) : '{\"none\":true}';",
+                Some(&argument),
+                world.as_deref(),
+                None,
+                NO_CANCEL,
+                move |result| {
+                    left.set(left.get() - 1);
+                    let answer = result.ok().filter(|v| v.is_string()).and_then(|v| serde_json::from_str::<Value>(&v.to_str()).ok()).unwrap_or(json!({"none": true}));
+                    if answer.get("value").is_some() {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done(Some(answer["value"].clone()));
+                        }
+                    } else if left.get() == 0 {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done(None);
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    /// An event to one extension, or to all that are on.
+    pub fn ext_emit(&self, id: Option<&str>, event: &str, args: Value, content: bool) {
+        let ids: Vec<String> = match id {
+            Some(id) => vec![id.to_string()],
+            None => self.exts.borrow().iter().filter(|e| e.info.enabled).map(|e| e.info.id.clone()).collect(),
+        };
+        let message = json!({"event": event, "args": args});
+        for id in ids {
+            let places = self.ext_places(&id, content);
+            self.ext_ask(places, message.clone(), |_| {});
+        }
+    }
+
+    /// A tab as chrome.tabs describes it.
+    pub fn tab_info(&self, page: &adw::TabPage) -> Value {
+        let (id, url, private, view) = self.tab(page, |t| (t.id, t.url.clone(), t.private, t.view.clone())).unwrap_or_default();
+        let active = self.current().as_ref() == Some(page);
+        let loading = view.as_ref().is_some_and(|v| v.is_loading());
+        json!({
+            "id": id,
+            "index": self.tabs.page_position(page),
+            "windowId": 1,
+            "openerTabId": null,
+            "active": active,
+            "highlighted": active,
+            "selected": active,
+            "pinned": page.is_pinned(),
+            "incognito": private,
+            "url": url,
+            "pendingUrl": if loading { json!(url) } else { Value::Null },
+            "title": page.title().to_string(),
+            "favIconUrl": Value::Null,
+            "status": if view.is_none() { "unloaded" } else if loading { "loading" } else { "complete" },
+            "discarded": view.is_none(),
+            "autoDiscardable": true,
+            "audible": view.as_ref().is_some_and(|v| v.is_playing_audio()),
+            "mutedInfo": { "muted": view.as_ref().is_some_and(|v| v.is_muted()) },
+            "groupId": -1,
+            "width": self.tabs.width(),
+            "height": self.tabs.height(),
+        })
+    }
+
+    fn page_by_id(&self, id: u32) -> Option<adw::TabPage> {
+        self.state.borrow().iter().find(|(_, t)| t.id == id).map(|(p, _)| p.clone())
+    }
+
+    fn page_of_view(&self, view: &webkit::WebView) -> Option<adw::TabPage> {
+        self.state.borrow().iter().find(|(_, t)| t.view.as_ref() == Some(view)).map(|(p, _)| p.clone())
+    }
+
+    /// The tab a call names, or the tab in front.
+    fn target_page(&self, tab: &Value) -> Result<adw::TabPage, String> {
+        match tab.as_u64() {
+            Some(id) => self.page_by_id(id as u32).ok_or_else(|| format!("No tab with id: {id}.")),
+            None => self.current().ok_or_else(|| "No tab".to_string()),
+        }
+    }
+
+    fn sender(&self, id: &str, ctx: &Ctx) -> Value {
+        match ctx {
+            Ctx::Content(page) => {
+                let tab = self.tab_info(page);
+                let url = tab["url"].clone();
+                let origin = url.as_str().and_then(|u| glib::Uri::parse(u, glib::UriFlags::NONE).ok()).map(|u| format!("{}://{}", u.scheme(), u.host().unwrap_or_default())).unwrap_or_default();
+                json!({"id": id, "url": url, "tab": tab, "frameId": 0, "origin": origin, "documentId": "", "documentLifecycle": "active"})
+            }
+            Ctx::Page(view, page) => {
+                let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+                let mut sender = json!({"id": id, "url": url, "origin": format!("{SCHEME}://{id}"), "frameId": 0});
+                if let Some(page) = page {
+                    sender["tab"] = self.tab_info(page);
+                }
+                sender
+            }
+            Ctx::Background => json!({"id": id, "url": self.ext(id, |e| e.background_page().map(|p| format!("{SCHEME}://{id}/{p}"))).flatten(), "origin": format!("{SCHEME}://{id}")}),
+        }
+    }
+
+    fn view_of_ctx(&self, id: &str, ctx: &Ctx) -> Option<(webkit::WebView, Option<String>)> {
+        match ctx {
+            Ctx::Content(page) => self.view(page).map(|v| (v, Some(format!("ext-{id}")))),
+            Ctx::Page(view, _) => Some((view.clone(), None)),
+            Ctx::Background => self.ext(id, |e| e.background.clone()).flatten().map(|v| (v, None)),
+        }
+    }
+
+    // ---- The calls
+
+    fn ext_call(self: &Rc<Self>, id: &str, ctx: Ctx, call: &str, args: Vec<Value>, reply: Reply) {
+        // A message for a background still loading waits for it, as Chrome starts the worker first.
+        let to_background = matches!(call, "runtime.sendMessage" | "runtime.connect" | "runtime.userScriptMessage") && !matches!(ctx, Ctx::Background);
+        if to_background && self.ext(id, |e| e.waiting.is_some()) == Some(true) {
+            let (b, ext_id, name) = (self.clone(), id.to_string(), call.to_string());
+            let job: Box<dyn FnOnce()> = Box::new(move || b.ext_call(&ext_id, ctx, &name, args, reply));
+            self.ext(id, |e| e.waiting.as_mut().map(|w| w.push(job)));
+            return;
+        }
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+        let content = matches!(ctx, Ctx::Content(_));
+        // Content scripts get what Chrome gives them: messages, storage, ports.
+        let allowed_in_content = ["runtime.sendMessage", "runtime.connect", "port.post", "port.disconnect", "runtime.userScriptMessage", "runtime.openOptionsPage"];
+        if content && !call.starts_with("storage.") && !allowed_in_content.contains(&call) {
+            return reply(Err(format!("{call} is not available to content scripts")));
+        }
+        match call {
+            // -- runtime and messaging
+            "runtime.sendMessage" | "runtime.userScriptMessage" => {
+                let (message, target) = if call == "runtime.userScriptMessage" { (arg(0), Value::Null) } else { (arg(1), arg(0)) };
+                if target.as_str().is_some_and(|t| t != id) {
+                    return reply(Err("Could not establish connection. Receiving end does not exist.".into()));
+                }
+                let sender = self.sender(id, &ctx);
+                let own = self.view_of_ctx(id, &ctx).map(|v| v.0);
+                // A message goes to the extension's other places, never back to its sender, and
+                // never to content scripts: those hear tabs.sendMessage.
+                let places: Vec<_> = self.ext_places(id, false).into_iter().filter(|(v, _)| Some(v) != own.as_ref()).collect();
+                let event = if call == "runtime.userScriptMessage" { "runtime.onUserScriptMessage" } else { "runtime.onMessage" };
+                let message = json!({"event": "runtime.onMessage", "args": [message, sender], "as": event});
+                self.ext_ask(places, message, move |answer| reply(Ok(answer.unwrap_or(Value::Null))));
+            }
+            "runtime.connect" | "tabs.connect" => {
+                let (port, name) = (arg(0), arg(1));
+                let sender = self.sender(id, &ctx);
+                let own = self.view_of_ctx(id, &ctx).map(|v| v.0);
+                let places: Vec<_> = if call == "tabs.connect" {
+                    match self.target_page(&arg(2)).ok().and_then(|p| self.view(&p)) {
+                        Some(view) => vec![(view, Some(format!("ext-{id}")))],
+                        None => return reply(Err("Could not establish connection. Receiving end does not exist.".into())),
+                    }
+                } else {
+                    self.ext_places(id, false).into_iter().filter(|(v, _)| Some(v) != own.as_ref()).collect()
+                };
+                let message = json!({"event": "runtime.onConnect", "args": [port, name, sender]});
+                let (b, ext_id, port_id) = (self.clone(), id.to_string(), port.clone());
+                self.ext_ask(places, message, move |answer| match answer {
+                    Some(_) => reply(Ok(Value::Null)),
+                    None => {
+                        b.ext_emit(Some(&ext_id), "port.disconnect", json!([port_id]), true);
+                        reply(Err("Could not establish connection. Receiving end does not exist.".into()))
+                    }
+                });
+            }
+            "port.post" | "port.disconnect" => {
+                let port = arg(0).as_str().unwrap_or("").to_string();
+                if self.ext_native_port(&port, call, &arg(1)) {
+                    return reply(Ok(Value::Null));
+                }
+                let event = if call == "port.post" { "port.message" } else { "port.disconnect" };
+                let own = self.view_of_ctx(id, &ctx);
+                let places: Vec<_> = self.ext_places(id, true).into_iter().filter(|p| Some(p) != own.as_ref()).collect();
+                self.ext_ask(places, json!({"event": event, "args": [port, arg(1)]}), |_| {});
+                reply(Ok(Value::Null));
+            }
+            "runtime.openOptionsPage" => match self.ext(id, |e| e.options_page()).flatten() {
+                Some(url) => {
+                    self.new_tab(&url, false);
+                    reply(Ok(Value::Null))
+                }
+                None => reply(Err("Could not create an options page.".into())),
+            },
+            "runtime.reload" => {
+                let (b, ext_id) = (self.clone(), id.to_string());
+                glib::idle_add_local_once(move || b.ext_reload(&ext_id));
+                reply(Ok(Value::Null));
+            }
+            "runtime.getContexts" => {
+                let background = self.ext(id, |e| e.background_page().map(|p| format!("{SCHEME}://{id}/{p}"))).flatten();
+                let mut contexts = Vec::new();
+                if let Some(url) = background {
+                    contexts.push(json!({"contextType": "BACKGROUND", "documentUrl": url, "tabId": -1, "windowId": -1, "frameId": -1, "incognito": false}));
+                }
+                if let Some(url) = self.ext(id, |e| e.offscreen.as_ref().and_then(|v| v.uri()).map(String::from)).flatten() {
+                    contexts.push(json!({"contextType": "OFFSCREEN_DOCUMENT", "documentUrl": url, "tabId": -1, "windowId": -1, "frameId": -1, "incognito": false}));
+                }
+                reply(Ok(Value::Array(contexts)));
+            }
+            "runtime.sendNativeMessage" => self.ext_native_once(id, arg(0).as_str().unwrap_or(""), arg(1), reply),
+            "runtime.connectNative" => self.ext_native_connect(id, arg(0).as_str().unwrap_or(""), arg(1).as_str().unwrap_or(""), reply),
+
+            // -- storage
+            c if c.starts_with("storage.") => self.ext_storage(id, &c["storage.".len()..], &args, reply),
+
+            // -- tabs and windows
+            "tabs.query" => {
+                let info = arg(0);
+                let current = self.current();
+                let tabs: Vec<Value> = self
+                    .pages()
+                    .iter()
+                    .filter(|p| info["active"].as_bool().is_none_or(|a| a == (current.as_ref() == Some(*p))))
+                    .filter(|p| info["pinned"].as_bool().is_none_or(|a| a == p.is_pinned()))
+                    .map(|p| self.tab_info(p))
+                    .filter(|t| {
+                        let urls: Vec<String> = match &info["url"] {
+                            Value::String(s) => vec![s.clone()],
+                            v => strings(v),
+                        };
+                        urls.is_empty() || urls.iter().any(|u| matches(u, t["url"].as_str().unwrap_or("")))
+                    })
+                    .filter(|t| info["title"].as_str().is_none_or(|title| glob(title, t["title"].as_str().unwrap_or(""))))
+                    .filter(|t| info["status"].as_str().is_none_or(|s| t["status"] == s))
+                    .filter(|t| info["index"].as_u64().is_none_or(|i| t["index"] == i))
+                    .collect();
+                reply(Ok(Value::Array(tabs)));
+            }
+            "tabs.get" => reply(self.target_page(&arg(0)).map(|p| self.tab_info(&p))),
+            "tabs.getCurrent" => reply(Ok(match &ctx {
+                Ctx::Page(_, Some(page)) => self.tab_info(page),
+                Ctx::Page(view, None) => self.page_of_view(view).map_or(Value::Null, |p| self.tab_info(&p)),
+                _ => Value::Null,
+            })),
+            "tabs.create" | "windows.create" => {
+                let props = arg(0);
+                let url = match &props["url"] {
+                    Value::Array(list) => list.first().and_then(|u| u.as_str()).map(String::from),
+                    v => v.as_str().map(String::from),
+                }
+                .map(|u| self.ext_resolve(id, &u))
+                .unwrap_or_default();
+                let page = if props["active"] == false || props["focused"] == false {
+                    let page = self.add_page(&url, None, false, None);
+                    self.save_soon();
+                    page
+                } else {
+                    self.new_tab(&url, false)
+                };
+                if props["pinned"] == true {
+                    self.tabs.set_page_pinned(&page, true);
+                }
+                let tab = self.tab_info(&page);
+                reply(Ok(if call == "windows.create" { json!({"id": 1, "focused": true, "tabs": [tab], "type": "normal", "state": "normal", "incognito": false, "alwaysOnTop": false}) } else { tab }));
+            }
+            "tabs.update" => {
+                let props = arg(1);
+                match self.target_page(&arg(0)) {
+                    Ok(page) => {
+                        if let Some(url) = props["url"].as_str() {
+                            self.load(&page, &self.ext_resolve(id, url));
+                        }
+                        if props["active"] == true || props["highlighted"] == true {
+                            self.tabs.set_selected_page(&page);
+                        }
+                        if let Some(pinned) = props["pinned"].as_bool() {
+                            self.tabs.set_page_pinned(&page, pinned);
+                        }
+                        if let (Some(muted), Some(view)) = (props["muted"].as_bool(), self.view(&page)) {
+                            view.set_is_muted(muted);
+                        }
+                        reply(Ok(self.tab_info(&page)));
+                    }
+                    Err(e) => reply(Err(e)),
+                }
+            }
+            "tabs.remove" => {
+                for tab in arg(0).as_array().into_iter().flatten() {
+                    if let Some(page) = tab.as_u64().and_then(|t| self.page_by_id(t as u32)) {
+                        self.tabs.set_page_pinned(&page, false);
+                        self.close(&page);
+                    }
+                }
+                reply(Ok(Value::Null));
+            }
+            "tabs.reload" => match self.target_page(&arg(0)) {
+                Ok(page) => {
+                    if let Some(view) = self.view(&page) {
+                        if arg(1)["bypassCache"] == true {
+                            view.reload_bypass_cache();
+                        } else {
+                            view.reload();
+                        }
+                    }
+                    reply(Ok(Value::Null));
+                }
+                Err(e) => reply(Err(e)),
+            },
+            "tabs.duplicate" => match self.target_page(&arg(0)) {
+                Ok(page) => {
+                    self.duplicate(&page);
+                    reply(Ok(self.current().map_or(Value::Null, |p| self.tab_info(&p))));
+                }
+                Err(e) => reply(Err(e)),
+            },
+            "tabs.goBack" | "tabs.goForward" => match self.target_page(&arg(0)).map(|p| self.view(&p)) {
+                Ok(Some(view)) => {
+                    if call == "tabs.goBack" {
+                        view.go_back();
+                    } else {
+                        view.go_forward();
+                    }
+                    reply(Ok(Value::Null));
+                }
+                Ok(None) => reply(Ok(Value::Null)),
+                Err(e) => reply(Err(e)),
+            },
+            "tabs.highlight" => {
+                let first = arg(0)["tabs"].as_array().and_then(|t| t.first().cloned()).or_else(|| arg(0)["tabs"].as_u64().map(|t| json!(t)));
+                if let Some(page) = first.and_then(|i| i.as_u64()).and_then(|i| (i < self.tabs.n_pages() as u64).then(|| self.tabs.nth_page(i as i32))) {
+                    self.tabs.set_selected_page(&page);
+                }
+                reply(Ok(json!({"id": 1, "focused": true})));
+            }
+            "tabs.move" => {
+                let index = arg(1)["index"].as_i64().unwrap_or(-1);
+                for tab in arg(0).as_array().into_iter().flatten() {
+                    if let Some(page) = tab.as_u64().and_then(|t| self.page_by_id(t as u32)) {
+                        let to = if index < 0 { self.tabs.n_pages() - 1 } else { (index as i32).min(self.tabs.n_pages() - 1) };
+                        self.tabs.reorder_page(&page, to);
+                    }
+                }
+                reply(Ok(Value::Null));
+            }
+            "tabs.discard" => reply(self.target_page(&arg(0)).map(|p| self.tab_info(&p))),
+            "tabs.sendMessage" => {
+                let Ok(page) = self.target_page(&arg(0)) else { return reply(Err("Could not establish connection. Receiving end does not exist.".into())) };
+                let Some(view) = self.view(&page) else { return reply(Err("Could not establish connection. Receiving end does not exist.".into())) };
+                let sender = self.sender(id, &ctx);
+                let message = json!({"event": "runtime.onMessage", "args": [arg(1), sender]});
+                self.ext_ask(vec![(view, Some(format!("ext-{id}")))], message, move |answer| reply(Ok(answer.unwrap_or(Value::Null))));
+            }
+            "tabs.captureVisibleTab" => {
+                let Some(view) = self.current_view() else { return reply(Err("No tab".into())) };
+                view.snapshot(webkit::SnapshotRegion::Visible, webkit::SnapshotOptions::NONE, NO_CANCEL, move |picture| match picture {
+                    Ok(texture) => {
+                        let png = texture.save_to_png_bytes();
+                        reply(Ok(json!(format!("data:image/png;base64,{}", glib::base64_encode(&png)))));
+                    }
+                    Err(e) => reply(Err(e.message().to_string())),
+                });
+            }
+            "tabs.executeScript" | "tabs.insertCSS" | "tabs.removeCSS" => {
+                let details = arg(1);
+                let Ok(page) = self.target_page(&arg(0)) else { return reply(Err("No tab".into())) };
+                let code = details["code"].as_str().map(String::from).or_else(|| details["file"].as_str().and_then(|f| self.ext(id, |e| e.read(f)).flatten())).unwrap_or_default();
+                let code = match call {
+                    "tabs.executeScript" => code,
+                    "tabs.insertCSS" => css_code(&code, true),
+                    _ => css_code(&code, false),
+                };
+                let world = if call == "tabs.executeScript" { Some(format!("ext-{id}")) } else { None };
+                self.ext_run_code(id, &page, &code, world, move |result| reply(result.map(|v| json!([v]))));
+            }
+            "tabs.getZoom" => reply(self.target_page(&arg(0)).map(|p| json!(self.view(&p).map_or(1.0, |v| v.zoom_level())))),
+            "tabs.setZoom" => match self.target_page(&arg(0)) {
+                Ok(page) => {
+                    if let (Some(view), Some(z)) = (self.view(&page), arg(1).as_f64()) {
+                        view.set_zoom_level(if z <= 0.0 { 1.0 } else { z });
+                    }
+                    reply(Ok(Value::Null))
+                }
+                Err(e) => reply(Err(e)),
+            },
+            "windows.get" | "windows.getAll" => {
+                let populate = if call == "windows.get" { arg(1)["populate"] == true } else { arg(0)["populate"] == true };
+                let tabs: Value = if populate { Value::Array(self.pages().iter().map(|p| self.tab_info(p)).collect()) } else { Value::Null };
+                let (width, height) = self.window.default_size();
+                let window = json!({"id": 1, "focused": self.window.is_active(), "top": 0, "left": 0, "width": width, "height": height, "incognito": false, "type": "normal", "state": if self.window.is_maximized() { "maximized" } else { "normal" }, "alwaysOnTop": false, "tabs": tabs});
+                reply(Ok(if call == "windows.get" { window } else { json!([window]) }));
+            }
+
+            // -- scripting and user scripts
+            "scripting.executeScript" | "userScripts.execute" => {
+                let details = arg(0);
+                let Ok(page) = self.target_page(&details["target"]["tabId"]) else { return reply(Err("No tab with that id".into())) };
+                let world = match details["world"].as_str() {
+                    Some("MAIN") => None,
+                    _ if call == "userScripts.execute" => Some(format!("user-{id}")),
+                    _ => Some(format!("ext-{id}")),
+                };
+                let code = if let Some(func) = details["func"].as_str().or(details["function"].as_str()) {
+                    let arguments = details["args"].clone();
+                    format!("({func})(...{})", if arguments.is_array() { arguments.to_string() } else { "[]".into() })
+                } else {
+                    let files = strings(&details["files"]);
+                    let mut code: Vec<String> = files.iter().filter_map(|f| self.ext(id, |e| e.read(f)).flatten()).collect();
+                    code.extend(details["js"].as_array().into_iter().flatten().filter_map(|part| part["code"].as_str().map(String::from)));
+                    code.join("\n;\n")
+                };
+                let tab_id = self.tab(&page, |t| t.id).unwrap_or(0);
+                self.ext_run_code(id, &page, &code, world, move |result| reply(result.map(|v| json!([{"frameId": 0, "result": v, "documentId": tab_id.to_string()}]))));
+            }
+            "scripting.insertCSS" | "scripting.removeCSS" => {
+                let details = arg(0);
+                let Ok(page) = self.target_page(&details["target"]["tabId"]) else { return reply(Err("No tab with that id".into())) };
+                let css = details["css"].as_str().map(String::from).unwrap_or_else(|| strings(&details["files"]).iter().filter_map(|f| self.ext(id, |e| e.read(f)).flatten()).collect::<Vec<_>>().join("\n"));
+                let code = css_code(&css, call == "scripting.insertCSS");
+                self.ext_run_code(id, &page, &code, None, move |result| reply(result.map(|_| Value::Null)));
+            }
+            "scripting.register" | "scripting.update" | "userScripts.register" | "userScripts.update" => {
+                let user = call.starts_with("userScripts");
+                let scripts: Vec<Value> = arg(0).as_array().cloned().unwrap_or_default();
+                self.ext(id, |e| {
+                    let list = if user { &mut e.kept.user_scripts } else { &mut e.kept.scripts };
+                    for script in scripts {
+                        // Chrome's names for a registered script, as content_scripts names them.
+                        let mut s = script.clone();
+                        if !user {
+                            for (from, to) in [("excludeMatches", "exclude_matches"), ("allFrames", "all_frames"), ("runAt", "run_at")] {
+                                if let Some(v) = s.get(from).cloned() {
+                                    s[to] = v;
+                                }
+                            }
+                        }
+                        match list.iter_mut().find(|x| x["id"] == s["id"]) {
+                            Some(existing) => {
+                                if let (Some(old), Some(new)) = (existing.as_object_mut(), s.as_object()) {
+                                    old.extend(new.clone());
+                                }
+                            }
+                            None => list.push(s),
+                        }
+                    }
+                    e.save();
+                });
+                self.ext_refresh_tabs();
+                reply(Ok(Value::Null));
+            }
+            "scripting.unregister" | "userScripts.unregister" => {
+                let ids = strings(&arg(0)["ids"]);
+                let user = call.starts_with("userScripts");
+                self.ext(id, |e| {
+                    let list = if user { &mut e.kept.user_scripts } else { &mut e.kept.scripts };
+                    list.retain(|s| !ids.is_empty() && !ids.iter().any(|i| s["id"] == *i.as_str()));
+                    e.save();
+                });
+                self.ext_refresh_tabs();
+                reply(Ok(Value::Null));
+            }
+            "scripting.getRegistered" | "userScripts.getScripts" => {
+                let ids = strings(&arg(0)["ids"]);
+                let user = call.starts_with("userScripts");
+                let list = self.ext(id, |e| if user { e.kept.user_scripts.clone() } else { e.kept.scripts.clone() }).unwrap_or_default();
+                reply(Ok(Value::Array(list.into_iter().filter(|s| ids.is_empty() || ids.iter().any(|i| s["id"] == *i.as_str())).collect())));
+            }
+
+            // -- declarativeNetRequest
+            "dnr.update" => {
+                let (kind, options) = (arg(0), arg(1));
+                let remove: Vec<i64> = options["removeRuleIds"].as_array().into_iter().flatten().filter_map(|v| v.as_i64()).collect();
+                let add: Vec<Value> = options["addRules"].as_array().cloned().unwrap_or_default();
+                self.ext(id, |e| {
+                    let list = if kind == "session" { &mut e.session_rules } else { &mut e.kept.rules };
+                    list.retain(|r| !r["id"].as_i64().is_some_and(|i| remove.contains(&i) || add.iter().any(|a| a["id"].as_i64() == Some(i))));
+                    list.extend(add);
+                    e.save();
+                });
+                self.ext_compile_rules(id);
+                reply(Ok(Value::Null));
+            }
+            "dnr.get" => {
+                let kind = arg(0);
+                let only: Vec<i64> = arg(1)["ruleIds"].as_array().into_iter().flatten().filter_map(|v| v.as_i64()).collect();
+                let list = self.ext(id, |e| if kind == "session" { e.session_rules.clone() } else { e.kept.rules.clone() }).unwrap_or_default();
+                reply(Ok(Value::Array(list.into_iter().filter(|r| only.is_empty() || r["id"].as_i64().is_some_and(|i| only.contains(&i))).collect())));
+            }
+            "dnr.rulesets" => {
+                let options = arg(0);
+                self.ext(id, |e| {
+                    let mut on = e.kept.rulesets.clone().unwrap_or_else(|| e.manifest["declarative_net_request"]["rule_resources"].as_array().into_iter().flatten().filter(|r| r["enabled"] == true).filter_map(|r| r["id"].as_str().map(String::from)).collect());
+                    let off = strings(&options["disableRulesetIds"]);
+                    on.retain(|r| !off.contains(r));
+                    for r in strings(&options["enableRulesetIds"]) {
+                        if !on.contains(&r) {
+                            on.push(r);
+                        }
+                    }
+                    e.kept.rulesets = Some(on);
+                    e.save();
+                });
+                self.ext_compile_rules(id);
+                reply(Ok(Value::Null));
+            }
+            "dnr.enabledRulesets" => reply(Ok(json!(self.ext(id, |e| e.kept.rulesets.clone().unwrap_or_else(|| e.manifest["declarative_net_request"]["rule_resources"].as_array().into_iter().flatten().filter(|r| r["enabled"] == true).filter_map(|r| r["id"].as_str().map(String::from)).collect())).unwrap_or_default()))),
+
+            // -- the toolbar button
+            "action.set" => {
+                let (what, details) = (arg(0).as_str().unwrap_or("").to_string(), arg(1));
+                let tab = details["tabId"].as_u64().map(|t| t as u32);
+                let value = match what.as_str() {
+                    "badge" => details["text"].clone(),
+                    "title" => details["title"].clone(),
+                    "popup" => details["popup"].clone(),
+                    "badgeColor" | "badgeTextColor" => details["color"].clone(),
+                    "enabled" => details["value"].clone(),
+                    _ => Value::Null,
+                };
+                let icon = if what == "icon" { self.ext_icon_from(id, &details) } else { None };
+                self.ext(id, |e| match tab {
+                    Some(tab) if what != "icon" => drop(e.action.tab.entry(tab).or_default().insert(what.clone(), value.clone())),
+                    _ => match what.as_str() {
+                        "badge" => e.action.badge = value.as_str().unwrap_or("").to_string(),
+                        "title" => e.action.title = value.as_str().map(String::from),
+                        "popup" => e.action.popup = value.as_str().filter(|p| !p.is_empty()).map(String::from),
+                        "badgeColor" => e.action.badge_color = color_of(&value),
+                        "enabled" => e.action.disabled = value == false,
+                        "icon" => {
+                            if icon.is_some() {
+                                e.action.icon = icon.clone();
+                            }
+                        }
+                        _ => {}
+                    },
+                });
+                self.ext_toolbar();
+                reply(Ok(Value::Null));
+            }
+            "action.get" => {
+                let (what, details) = (arg(0).as_str().unwrap_or("").to_string(), arg(1));
+                let tab = details["tabId"].as_u64().map(|t| t as u32);
+                let value = self.ext(id, |e| {
+                    let over = tab.and_then(|t| e.action.tab.get(&t)).and_then(|m| m.get(&what)).cloned();
+                    over.unwrap_or_else(|| match what.as_str() {
+                        "badge" => json!(e.action.badge),
+                        "title" => json!(e.action.title.clone().unwrap_or_else(|| e.name.clone())),
+                        "popup" => json!(e.action.popup.as_ref().map(|p| format!("{SCHEME}://{}/{}", e.info.id, p.trim_start_matches('/'))).unwrap_or_default()),
+                        "badgeColor" => json!([0, 0, 0, 255]),
+                        "badgeTextColor" => json!([255, 255, 255, 255]),
+                        "enabled" => json!(!e.action.disabled),
+                        _ => Value::Null,
+                    })
+                });
+                reply(Ok(value.unwrap_or(Value::Null)));
+            }
+            "action.openPopup" => {
+                self.ext_click(id, None);
+                reply(Ok(Value::Null));
+            }
+            "action.getUserSettings" => reply(Ok(json!({"isOnToolbar": self.ext(id, |e| e.info.pinned).unwrap_or(false)}))),
+
+            // -- context menus
+            "menus.create" => {
+                let item = arg(0);
+                self.ext(id, |e| {
+                    e.menus.retain(|m| m["id"] != item["id"]);
+                    e.menus.push(item);
+                });
+                reply(Ok(Value::Null));
+            }
+            "menus.update" => {
+                let (menu, props) = (arg(0), arg(1));
+                let found = self.ext(id, |e| {
+                    let Some(item) = e.menus.iter_mut().find(|m| m["id"] == menu) else { return false };
+                    if let (Some(item), Some(props)) = (item.as_object_mut(), props.as_object()) {
+                        item.extend(props.clone());
+                    }
+                    true
+                });
+                reply(if found == Some(true) { Ok(Value::Null) } else { Err(format!("Cannot find menu item with id {menu}")) });
+            }
+            "menus.remove" => {
+                let menu = arg(0);
+                self.ext(id, |e| e.menus.retain(|m| m["id"] != menu && m["parentId"] != menu));
+                reply(Ok(Value::Null));
+            }
+            "menus.removeAll" => {
+                self.ext(id, |e| e.menus.clear());
+                reply(Ok(Value::Null));
+            }
+
+            // -- alarms
+            "alarms.create" => {
+                let (name, info) = (arg(0).as_str().unwrap_or("").to_string(), arg(1));
+                let now = glib::real_time() as f64 / 1000.0;
+                let delay = info["when"].as_f64().map(|w| (w - now).max(0.0)).or_else(|| info["delayInMinutes"].as_f64().map(|m| m * 60000.0)).or_else(|| info["periodInMinutes"].as_f64().map(|m| m * 60000.0)).unwrap_or(0.0);
+                let period = info["periodInMinutes"].as_f64().map(|m| (m * 60000.0).max(30000.0));
+                self.ext_alarm(id, &name, delay.max(0.0), period);
+                reply(Ok(Value::Null));
+            }
+            "alarms.get" => reply(Ok(self.ext(id, |e| e.alarms.get(arg(0).as_str().unwrap_or("")).map(|a| a.0.clone())).flatten().unwrap_or(Value::Null))),
+            "alarms.getAll" => reply(Ok(Value::Array(self.ext(id, |e| e.alarms.values().map(|a| a.0.clone()).collect()).unwrap_or_default()))),
+            "alarms.clear" | "alarms.clearAll" => {
+                let name = arg(0).as_str().unwrap_or("").to_string();
+                let cleared = self.ext(id, |e| {
+                    let names: Vec<String> = if call == "alarms.clearAll" { e.alarms.keys().cloned().collect() } else { vec![name.clone()] };
+                    let mut any = false;
+                    for n in names {
+                        if let Some((_, source)) = e.alarms.remove(&n) {
+                            source.remove();
+                            any = true;
+                        }
+                    }
+                    any
+                });
+                reply(Ok(json!(cleared.unwrap_or(false))));
+            }
+
+            // -- notifications
+            "notifications.create" | "notifications.update" => {
+                let options = arg(1);
+                let nid = arg(0).as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(random_token);
+                let title = options["title"].as_str().filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| self.ext(id, |e| e.name.clone()).unwrap_or_default());
+                let body = [options["message"].as_str().unwrap_or(""), options["contextMessage"].as_str().unwrap_or("")].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n");
+                let notification = gio::Notification::new(&title);
+                notification.set_body(Some(&body));
+                notification.set_default_action_and_target_value("app.ext-notification", Some(&format!("{id}/{nid}/-1").to_variant()));
+                for (i, button) in options["buttons"].as_array().into_iter().flatten().enumerate().take(2) {
+                    notification.add_button_with_target_value(button["title"].as_str().unwrap_or(""), "app.ext-notification", Some(&format!("{id}/{nid}/{i}").to_variant()));
+                }
+                if let Some(file) = options["iconUrl"].as_str().and_then(|u| self.ext_file(id, u)) {
+                    notification.set_icon(&gio::FileIcon::new(&gio::File::for_path(file)));
+                }
+                if let Some(app) = self.window.application() {
+                    app.send_notification(Some(&format!("ext-{id}-{nid}")), &notification);
+                }
+                reply(Ok(if call == "notifications.update" { json!(true) } else { json!(nid) }));
+            }
+            "notifications.clear" => {
+                if let Some(app) = self.window.application() {
+                    app.withdraw_notification(&format!("ext-{id}-{}", arg(0).as_str().unwrap_or("")));
+                }
+                reply(Ok(json!(true)));
+            }
+            "notifications.getAll" => reply(Ok(json!({}))),
+
+            // -- permissions
+            "permissions.contains" => {
+                let wanted = arg(0);
+                let ok = self.ext(id, |e| {
+                    let hosts = host_patterns(&e.manifest);
+                    strings(&wanted["permissions"]).iter().all(|p| e.has(p))
+                        && strings(&wanted["origins"]).iter().all(|o| hosts.iter().any(|h| h == "<all_urls>" || h == o || matches(h, &o.replace('*', "x"))) || e.info.granted.contains(o))
+                });
+                reply(Ok(json!(ok.unwrap_or(false))));
+            }
+            "permissions.getAll" => reply(Ok(self.ext(id, |e| {
+                let mut perms = permissions(&e.manifest);
+                perms.extend(e.info.granted.iter().filter(|g| !g.contains("://")).cloned());
+                let mut origins = host_patterns(&e.manifest);
+                origins.extend(e.info.granted.iter().filter(|g| g.contains("://")).cloned());
+                json!({"permissions": perms, "origins": origins})
+            })
+            .unwrap_or(Value::Null))),
+            "permissions.request" => self.ext_ask_permissions(id, arg(0), reply),
+            "permissions.remove" => {
+                let wanted = arg(0);
+                let all: Vec<String> = strings(&wanted["permissions"]).into_iter().chain(strings(&wanted["origins"])).collect();
+                self.ext(id, |e| e.info.granted.retain(|g| !all.contains(g)));
+                self.ext_save_list();
+                reply(Ok(json!(true)));
+            }
+
+            // -- cookies
+            c if c.starts_with("cookies.") => self.ext_cookies(id, &c["cookies.".len()..], arg(0), reply),
+
+            // -- commands
+            "commands.getAll" => reply(Ok(Value::Array(
+                self.ext(id, |e| e.manifest["commands"].as_object().map(|c| c.iter().map(|(name, cmd)| json!({"name": name, "description": cmd["description"].as_str().map(|d| localize(d, &e.messages)).unwrap_or_default(), "shortcut": cmd["suggested_key"]["linux"].as_str().or(cmd["suggested_key"]["default"].as_str()).unwrap_or("")})).collect()).unwrap_or_default()).unwrap_or_default(),
+            ))),
+
+            // -- downloads, history, bookmarks, sessions, top sites
+            "downloads.download" => {
+                let url = arg(0)["url"].as_str().unwrap_or("").to_string();
+                match self.network.download_uri(&url) {
+                    Some(_) => reply(Ok(json!(self.downloads.borrow().len() + 1))),
+                    None => reply(Err("Download could not start".into())),
+                }
+            }
+            "downloads.search" => {
+                let query = arg(0);
+                let list: Vec<Value> = self.downloads.borrow().iter().enumerate().map(|(i, k)| json!({"id": i + 1, "url": k.url, "finalUrl": k.url, "filename": k.path, "state": "complete", "exists": Path::new(&k.path).exists(), "startTime": k.date, "danger": "safe", "mime": "", "paused": false, "canResume": false, "error": null, "bytesReceived": 0, "totalBytes": 0, "fileSize": 0, "incognito": false})).filter(|d| query["query"].as_array().is_none_or(|q| q.iter().filter_map(|w| w.as_str()).all(|w| d["filename"].as_str().unwrap_or("").contains(w)))).take(query["limit"].as_u64().unwrap_or(1000) as usize).collect();
+                reply(Ok(Value::Array(list)));
+            }
+            "downloads.open" => {
+                let path = arg(0).as_u64().and_then(|i| self.downloads.borrow().get((i as usize).saturating_sub(1)).map(|k| k.path.clone()));
+                if let Some(path) = path {
+                    self.open_file(&path);
+                }
+                reply(Ok(Value::Null));
+            }
+            "downloads.showDefaultFolder" => {
+                let folder = glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(|| glib::home_dir().join("Downloads"));
+                self.open_file(&folder.to_string_lossy());
+                reply(Ok(Value::Null));
+            }
+            "downloads.erase" => reply(Ok(json!([]))),
+            "history.search" => {
+                let query = arg(0);
+                let text = query["text"].as_str().unwrap_or("").to_lowercase();
+                let since = query["startTime"].as_f64().unwrap_or(0.0) / 1000.0;
+                let list: Vec<Value> = self.history.borrow().iter().filter(|v| v.last as f64 >= since).filter(|v| text.is_empty() || v.url.to_lowercase().contains(&text) || v.title.to_lowercase().contains(&text)).take(query["maxResults"].as_u64().unwrap_or(100) as usize).map(|v| json!({"id": v.url, "url": v.url, "title": v.title, "lastVisitTime": v.last as f64 * 1000.0, "visitCount": v.count, "typedCount": 0})).collect();
+                reply(Ok(Value::Array(list)));
+            }
+            "history.getVisits" => {
+                let url = arg(0)["url"].as_str().unwrap_or("").to_string();
+                let list: Vec<Value> = self.history.borrow().iter().filter(|v| v.url == url).map(|v| json!({"id": v.url, "visitId": v.url, "visitTime": v.last as f64 * 1000.0, "referringVisitId": "0", "transition": "link"})).collect();
+                reply(Ok(Value::Array(list)));
+            }
+            "history.addUrl" => {
+                let url = arg(0)["url"].as_str().unwrap_or("").to_string();
+                store::visit(&mut self.history.borrow_mut(), &url, "");
+                self.history_changed.set(true);
+                reply(Ok(Value::Null));
+            }
+            "history.deleteUrl" => {
+                let url = arg(0)["url"].as_str().unwrap_or("").to_string();
+                self.history.borrow_mut().retain(|v| v.url != url);
+                self.history_changed.set(true);
+                reply(Ok(Value::Null));
+            }
+            "history.deleteRange" | "history.deleteAll" => {
+                let (from, to) = (arg(0)["startTime"].as_f64().unwrap_or(0.0) / 1000.0, arg(0)["endTime"].as_f64().unwrap_or(f64::MAX) / 1000.0);
+                self.history.borrow_mut().retain(|v| call == "history.deleteRange" && !((v.last as f64) >= from && (v.last as f64) <= to));
+                self.history_changed.set(true);
+                reply(Ok(Value::Null));
+            }
+            c if c.starts_with("bookmarks.") => self.ext_bookmarks(&c["bookmarks.".len()..], &args, reply),
+            "topSites.get" => {
+                let mut sites: Vec<store::Visit> = self.history.borrow().clone();
+                sites.sort_by(|a, b| b.count.cmp(&a.count));
+                reply(Ok(Value::Array(sites.into_iter().take(10).map(|v| json!({"url": v.url, "title": v.title})).collect())));
+            }
+            "sessions.getRecentlyClosed" => reply(Ok(Value::Array(self.closed.borrow().iter().rev().take(25).map(|e| json!({"lastModified": store::now(), "tab": {"url": e.url, "title": e.title, "sessionId": e.url, "index": -1, "windowId": 1, "active": false, "pinned": false, "incognito": false, "highlighted": false, "selected": false, "discarded": true, "autoDiscardable": true, "groupId": -1}})).collect()))),
+            "sessions.restore" => {
+                let wanted = arg(0).as_str().map(String::from);
+                let entry = {
+                    let mut closed = self.closed.borrow_mut();
+                    let at = wanted.and_then(|w| closed.iter().rposition(|e| e.url == w)).or(closed.len().checked_sub(1));
+                    at.map(|i| closed.remove(i))
+                };
+                match entry {
+                    Some(entry) => {
+                        let page = self.new_tab(&entry.url, false);
+                        reply(Ok(json!({"tab": self.tab_info(&page)})))
+                    }
+                    None => reply(Err("No recently closed tab".into())),
+                }
+            }
+
+            // -- offscreen documents and the side panel
+            "offscreen.create" => {
+                if self.ext(id, |e| e.offscreen.is_some()).unwrap_or(false) {
+                    return reply(Err("Only a single offscreen document may be created.".into()));
+                }
+                let url = self.ext_resolve(id, arg(0)["url"].as_str().unwrap_or(""));
+                let view = self.ext_view(id, "offscreen");
+                view.load_uri(&url);
+                self.ext(id, |e| e.offscreen = Some(view));
+                reply(Ok(Value::Null));
+            }
+            "offscreen.close" => {
+                self.ext(id, |e| e.offscreen = None);
+                reply(Ok(Value::Null));
+            }
+            "offscreen.has" => reply(Ok(json!(self.ext(id, |e| e.offscreen.is_some()).unwrap_or(false)))),
+            "sidePanel.setOptions" => {
+                let options = arg(0);
+                self.ext(id, |e| {
+                    if let (Some(panel), Some(new)) = (e.side_panel.as_object_mut(), options.as_object()) {
+                        panel.extend(new.clone());
+                    } else {
+                        e.side_panel = options.clone();
+                    }
+                });
+                reply(Ok(Value::Null));
+            }
+            "sidePanel.getOptions" => reply(Ok(self.ext(id, |e| e.side_panel.clone()).unwrap_or(Value::Null))),
+            "sidePanel.setBehavior" => {
+                let open = arg(0)["openPanelOnActionClick"].as_bool();
+                self.ext(id, |e| {
+                    if let Some(open) = open {
+                        if !e.side_panel.is_object() {
+                            e.side_panel = json!({});
+                        }
+                        e.side_panel["openPanelOnActionClick"] = json!(open);
+                    }
+                });
+                reply(Ok(Value::Null));
+            }
+            "sidePanel.getBehavior" => reply(Ok(json!({"openPanelOnActionClick": self.ext(id, |e| e.side_panel["openPanelOnActionClick"] == true).unwrap_or(false)}))),
+            "sidePanel.open" => {
+                self.ext_side_panel(id, true);
+                reply(Ok(Value::Null));
+            }
+            "sidePanel.close" => {
+                self.ext_side_panel(id, false);
+                reply(Ok(Value::Null));
+            }
+
+            // -- identity
+            "identity.launchWebAuthFlow" => self.ext_auth_flow(id, arg(0), reply),
+            "identity.getAuthToken" => reply(Err("Search can't sign in to Google for an extension. The extension can sign in through its own page instead.".into())),
+
+            // -- the rest
+            "management.getSelf" | "management.get" | "management.getAll" => {
+                let info = |e: &Ext| json!({"id": e.info.id, "name": e.name, "shortName": e.manifest["short_name"], "description": e.manifest["description"], "version": e.version(), "enabled": e.info.enabled, "mayDisable": true, "type": "extension", "installType": if e.info.path.is_some() { "development" } else { "normal" }, "offlineEnabled": false, "optionsUrl": e.options_page().unwrap_or_default(), "permissions": permissions(&e.manifest), "hostPermissions": host_patterns(&e.manifest), "isApp": false});
+                let value = if call == "management.getAll" {
+                    Value::Array(self.exts.borrow().iter().map(info).collect())
+                } else {
+                    let wanted = if call == "management.get" { arg(0).as_str().unwrap_or(id).to_string() } else { id.to_string() };
+                    self.ext(&wanted, |e| info(e)).unwrap_or(Value::Null)
+                };
+                reply(Ok(value));
+            }
+            "management.uninstallSelf" => {
+                let (b, ext_id) = (self.clone(), id.to_string());
+                glib::idle_add_local_once(move || b.ext_remove(&ext_id));
+                reply(Ok(Value::Null));
+            }
+            "webNavigation.getFrame" | "webNavigation.getAllFrames" => {
+                let page = self.target_page(&arg(0)["tabId"]);
+                let frame = page.map(|p| json!({"frameId": 0, "parentFrameId": -1, "url": self.url(&p), "errorOccurred": false, "documentId": "", "documentLifecycle": "active", "frameType": "outermost_frame"}));
+                reply(Ok(match (call, frame) {
+                    ("webNavigation.getFrame", Ok(f)) => f,
+                    (_, Ok(f)) => json!([f]),
+                    _ => Value::Null,
+                }));
+            }
+            "privacy.get" => reply(Ok(json!({"value": arg(0) == "on", "levelOfControl": "not_controllable"}))),
+            c if c.starts_with("browsingData.") => {
+                if let Some(manager) = self.network.website_data_manager() {
+                    let since = arg(0)["since"].as_f64().unwrap_or(0.0);
+                    let span = if since > 0.0 { glib::TimeSpan::from_seconds(((glib::real_time() as f64 / 1e6) - since / 1000.0).max(0.0) as i64) } else { glib::TimeSpan::from_seconds(0) };
+                    let types = match c {
+                        "browsingData.removeCookies" => webkit::WebsiteDataTypes::COOKIES,
+                        "browsingData.removeCache" | "browsingData.removeCacheStorage" => webkit::WebsiteDataTypes::MEMORY_CACHE | webkit::WebsiteDataTypes::DISK_CACHE,
+                        "browsingData.removeLocalStorage" => webkit::WebsiteDataTypes::LOCAL_STORAGE,
+                        "browsingData.removeIndexedDB" => webkit::WebsiteDataTypes::INDEXEDDB_DATABASES,
+                        "browsingData.removeServiceWorkers" => webkit::WebsiteDataTypes::SERVICE_WORKER_REGISTRATIONS,
+                        "browsingData.removeHistory" => {
+                            self.history.borrow_mut().clear();
+                            self.history_changed.set(true);
+                            webkit::WebsiteDataTypes::empty()
+                        }
+                        _ => webkit::WebsiteDataTypes::ALL,
+                    };
+                    if !types.is_empty() {
+                        use glib::translate::{IntoGlib, ToGlibPtr};
+                        // Not in webkit6's bindings; nothing waits on it.
+                        unsafe { webkit::ffi::webkit_website_data_manager_clear(manager.to_glib_none().0, types.into_glib(), span.into_glib(), std::ptr::null_mut(), None, std::ptr::null_mut()) };
+                    }
+                }
+                reply(Ok(Value::Null));
+            }
+            "tts.speak" => {
+                let _ = gio::Subprocess::newv(&[std::ffi::OsStr::new("spd-say"), std::ffi::OsStr::new(arg(0).as_str().unwrap_or(""))], gio::SubprocessFlags::NONE);
+                reply(Ok(Value::Null));
+            }
+            "tts.stop" => {
+                let _ = gio::Subprocess::newv(&[std::ffi::OsStr::new("spd-say"), std::ffi::OsStr::new("-S")], gio::SubprocessFlags::NONE);
+                reply(Ok(Value::Null));
+            }
+            "fontSettings.getFontList" => {
+                let mut fonts: Vec<String> = self.window.pango_context().list_families().iter().map(|f| f.name().to_string()).collect();
+                fonts.sort();
+                reply(Ok(Value::Array(fonts.into_iter().map(|f| json!({"fontId": f, "displayName": f})).collect())));
+            }
+            "unsupported" => reply(Err(format!("chrome.{} is not available in Search", arg(0).as_str().unwrap_or("this API")))),
+            _ => reply(Err(format!("{call} is not available in Search"))),
+        }
+    }
+
+    /// An extension's relative address, made whole.
+    fn ext_resolve(&self, id: &str, url: &str) -> String {
+        if url.is_empty() || url.contains(':') {
+            url.to_string()
+        } else {
+            format!("{SCHEME}://{id}/{}", url.trim_start_matches('/'))
+        }
+    }
+
+    /// The file behind one of its addresses, or a relative path, when it is in the extension.
+    fn ext_file(&self, id: &str, url: &str) -> Option<PathBuf> {
+        let path = url.strip_prefix(&format!("{SCHEME}://{id}/")).unwrap_or(url);
+        if path.contains(':') {
+            return None;
+        }
+        self.ext(id, |e| e.dir.join(path.trim_start_matches('/'))).filter(|p| p.is_file())
+    }
+
+    fn ext_icon_from(&self, id: &str, details: &Value) -> Option<gdk::Texture> {
+        if let Some(data) = details["imageData"].as_object() {
+            let best = data.iter().max_by_key(|(k, _)| k.parse::<u32>().unwrap_or(0)).and_then(|(_, v)| v.as_str())?;
+            let encoded = best.split_once("base64,")?.1;
+            let bytes = glib::base64_decode(encoded);
+            return gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok();
+        }
+        let path = icon_path(&details["path"], 32)?;
+        self.ext_file(id, &path).and_then(|f| gdk::Texture::from_filename(f).ok())
+    }
+
+    /// Runs code where the extension's content scripts run on a tab (or in the page's own
+    /// world), with its chrome.* there first, and gives what the code ended with.
+    fn ext_run_code(&self, id: &str, page: &adw::TabPage, code: &str, world: Option<String>, done: impl FnOnce(Result<Value, String>) + 'static) {
+        let Some(view) = self.view(page) else { return done(Err("The tab has not loaded".into())) };
+        if PROTECTED.iter().any(|p| matches(p, &self.url(page))) {
+            return done(Err("The extensions gallery cannot be scripted.".into()));
+        }
+        let api = world.as_ref().filter(|w| w.starts_with("ext-")).and_then(|_| self.ext(id, |e| e.api("content", &format!("ext{id}"), ""))).unwrap_or_default();
+        let wrapped = format!("{api}\n;(async () => {{ const __r = await (async () => eval({}))(); return JSON.stringify(__r === undefined ? null : __r); }})()", json!(code));
+        view.call_async_javascript_function(&format!("return {wrapped};"), None, world.as_deref(), None, NO_CANCEL, move |result| match result {
+            Ok(value) => done(Ok(if value.is_string() { serde_json::from_str(&value.to_str()).unwrap_or(Value::Null) } else { Value::Null })),
+            Err(e) => done(Err(e.message().to_string())),
+        });
+    }
+
+    fn ext_alarm(self: &Rc<Self>, id: &str, name: &str, delay_ms: f64, period_ms: Option<f64>) {
+        let scheduled = glib::real_time() as f64 / 1000.0 + delay_ms;
+        let info = json!({"name": name, "scheduledTime": scheduled, "periodInMinutes": period_ms.map(|p| p / 60000.0)});
+        let (b, ext_id, alarm) = (self.clone(), id.to_string(), name.to_string());
+        let source = glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms as u64), move || {
+            let fired = b.ext(&ext_id, |e| e.alarms.remove(&alarm).map(|a| a.0)).flatten();
+            if let Some(info) = fired {
+                b.ext_emit(Some(&ext_id), "alarms.onAlarm", json!([info]), false);
+                if let Some(period) = period_ms {
+                    b.ext_alarm(&ext_id, &alarm, period, Some(period));
+                }
+            }
+        });
+        if let Some(Some((_, old))) = self.ext(id, |e| e.alarms.insert(name.to_string(), (info, source))) {
+            old.remove();
+        }
+    }
+
+    fn ext_storage(self: &Rc<Self>, id: &str, op: &str, args: &[Value], reply: Reply) {
+        let area = args.first().and_then(|a| a.as_str()).unwrap_or("local").to_string();
+        let keys = args.get(1).cloned().unwrap_or(Value::Null);
+        let mut changes = Map::new();
+        let result = self.ext(id, |e| {
+            let store: &mut Map<String, Value> = match area.as_str() {
+                "sync" => &mut e.kept.sync,
+                "session" => &mut e.session,
+                "managed" => return Ok(json!({})),
+                _ => &mut e.kept.local,
+            };
+            let names = |keys: &Value| -> Vec<String> {
+                match keys {
+                    Value::String(k) => vec![k.clone()],
+                    Value::Array(list) => list.iter().filter_map(|k| k.as_str().map(String::from)).collect(),
+                    Value::Object(map) => map.keys().cloned().collect(),
+                    _ => Vec::new(),
+                }
+            };
+            let value = match op {
+                "get" => match &keys {
+                    Value::Null => Value::Object(store.clone()),
+                    Value::Object(defaults) => Value::Object(defaults.iter().map(|(k, d)| (k.clone(), store.get(k).cloned().unwrap_or_else(|| d.clone()))).collect()),
+                    other => Value::Object(names(other).into_iter().filter_map(|k| store.get(&k).map(|v| (k, v.clone()))).collect()),
+                },
+                "getKeys" => json!(store.keys().collect::<Vec<_>>()),
+                "set" => {
+                    for (k, v) in keys.as_object().cloned().unwrap_or_default() {
+                        let old = store.insert(k.clone(), v.clone());
+                        if old.as_ref() != Some(&v) {
+                            let mut change = json!({"newValue": v});
+                            if let Some(old) = old {
+                                change["oldValue"] = old;
+                            }
+                            changes.insert(k, change);
+                        }
+                    }
+                    Value::Null
+                }
+                "remove" | "clear" => {
+                    let gone: Vec<String> = if op == "clear" { store.keys().cloned().collect() } else { names(&keys) };
+                    for k in gone {
+                        if let Some(old) = store.remove(&k) {
+                            changes.insert(k, json!({"oldValue": old}));
+                        }
+                    }
+                    Value::Null
+                }
+                "bytes" => {
+                    let wanted = names(&keys);
+                    let size: usize = store.iter().filter(|(k, _)| keys.is_null() || wanted.contains(k)).map(|(k, v)| k.len() + v.to_string().len()).sum();
+                    json!(size)
+                }
+                _ => return Err(format!("storage.{op} is not available")),
+            };
+            if !changes.is_empty() && area != "session" {
+                e.save();
+            }
+            Ok(value)
+        });
+        match result {
+            Some(result) => reply(result),
+            None => reply(Err("No such extension".into())),
+        }
+        if !changes.is_empty() {
+            let changes = Value::Object(changes);
+            self.ext_emit(Some(id), "storage.onChanged", json!([changes, area]), true);
+            self.ext_emit(Some(id), &format!("storage.{area}.onChanged"), json!([changes]), true);
+        }
+    }
+
+    fn ext_cookies(&self, _id: &str, op: &str, details: Value, reply: Reply) {
+        let Some(manager) = self.network.cookie_manager() else { return reply(Err("No cookies".into())) };
+        let describe = |c: &mut soup::Cookie| {
+            json!({
+                "name": c.name().map(|s| s.to_string()).unwrap_or_default(),
+                "value": c.value().map(|s| s.to_string()).unwrap_or_default(),
+                "domain": c.domain().map(|s| s.to_string()).unwrap_or_default(),
+                "path": c.path().map(|s| s.to_string()).unwrap_or_default(),
+                "secure": c.is_secure(),
+                "httpOnly": c.is_http_only(),
+                "hostOnly": !c.domain().is_some_and(|d| d.starts_with('.')),
+                "session": c.expires().is_none(),
+                "expirationDate": c.expires().map(|d| d.to_unix() as f64),
+                "sameSite": "unspecified",
+                "storeId": "0",
+            })
+        };
+        let url = details["url"].as_str().unwrap_or("").to_string();
+        let name = details["name"].as_str().map(String::from);
+        match op {
+            "get" | "getAll" => {
+                let domain = details["domain"].as_str().map(|d| d.trim_start_matches('.').to_string());
+                let path = details["path"].as_str().map(String::from);
+                let filter = move |mut cookies: Vec<soup::Cookie>| -> Vec<Value> {
+                    cookies
+                        .iter_mut()
+                        .map(describe)
+                        .filter(|c| name.as_ref().is_none_or(|n| c["name"] == *n.as_str()))
+                        .filter(|c| domain.as_ref().is_none_or(|d| c["domain"].as_str().unwrap_or("").trim_start_matches('.').ends_with(d.as_str())))
+                        .filter(|c| path.as_ref().is_none_or(|p| c["path"] == *p.as_str()))
+                        .collect()
+                };
+                let single = op == "get";
+                let finish = move |result: Result<Vec<soup::Cookie>, glib::Error>| match result {
+                    Ok(cookies) => {
+                        let found = filter(cookies);
+                        reply(Ok(if single { found.into_iter().next().unwrap_or(Value::Null) } else { Value::Array(found) }));
+                    }
+                    Err(e) => reply(Err(e.message().to_string())),
+                };
+                if url.is_empty() {
+                    manager.all_cookies(NO_CANCEL, finish);
+                } else {
+                    manager.cookies(&url, NO_CANCEL, finish);
+                }
+            }
+            "set" => {
+                let host = glib::Uri::parse(&url, glib::UriFlags::NONE).ok().and_then(|u| u.host()).map(String::from).unwrap_or_default();
+                let domain = details["domain"].as_str().map(String::from).unwrap_or(host);
+                let max_age = details["expirationDate"].as_f64().map_or(-1, |e| ((e - glib::real_time() as f64 / 1e6).max(0.0)) as i32);
+                let mut cookie = soup::Cookie::new(&name.unwrap_or_default(), details["value"].as_str().unwrap_or(""), &domain, details["path"].as_str().unwrap_or("/"), max_age);
+                cookie.set_secure(details["secure"] == true || url.starts_with("https"));
+                cookie.set_http_only(details["httpOnly"] == true);
+                let described = describe(&mut cookie);
+                manager.add_cookie(&cookie, NO_CANCEL, move |r| reply(r.map(|_| described).map_err(|e| e.message().to_string())));
+            }
+            "remove" => {
+                let manager2 = manager.clone();
+                manager.cookies(&url.clone(), NO_CANCEL, move |result| {
+                    let Ok(mut cookies) = result else { return reply(Ok(Value::Null)) };
+                    let mut removed = Value::Null;
+                    for c in cookies.iter_mut() {
+                        let cookie_name = c.name().map(|s| s.to_string()).unwrap_or_default();
+                        if name.as_ref().is_some_and(|n| *n != cookie_name) {
+                            continue;
+                        }
+                        removed = json!({"url": url, "name": cookie_name, "storeId": "0"});
+                        manager2.delete_cookie(c, NO_CANCEL, |_| {});
+                    }
+                    reply(Ok(removed));
+                });
+            }
+            _ => reply(Err(format!("cookies.{op} is not available"))),
+        }
+    }
+
+    fn ext_bookmarks(&self, op: &str, args: &[Value], reply: Reply) {
+        let node = |i: usize, b: &store::Bookmark| json!({"id": (i + 1).to_string(), "parentId": "1", "index": i, "title": b.title, "url": b.url, "dateAdded": 0, "syncing": false});
+        let all = || -> Vec<Value> { self.bookmarks.borrow().iter().enumerate().map(|(i, b)| node(i, b)).collect() };
+        match op {
+            "getTree" => reply(Ok(json!([{"id": "0", "title": "", "children": [{"id": "1", "parentId": "0", "index": 0, "title": "Bookmarks", "children": all()}]}]))),
+            "getChildren" => reply(Ok(if args.first().and_then(|a| a.as_str()) == Some("0") { json!([{"id": "1", "parentId": "0", "index": 0, "title": "Bookmarks"}]) } else { Value::Array(all()) })),
+            "getRecent" => reply(Ok(Value::Array(all().into_iter().take(args.first().and_then(|a| a.as_u64()).unwrap_or(10) as usize).collect()))),
+            "get" => {
+                let ids = strings(args.first().unwrap_or(&Value::Null));
+                reply(Ok(Value::Array(all().into_iter().filter(|b| ids.iter().any(|i| b["id"] == *i.as_str())).collect())))
+            }
+            "search" => {
+                let query = args.first().cloned().unwrap_or(Value::Null);
+                let text = query.as_str().or(query["query"].as_str()).unwrap_or("").to_lowercase();
+                let url = query["url"].as_str().map(String::from);
+                reply(Ok(Value::Array(all().into_iter().filter(|b| url.as_ref().is_none_or(|u| b["url"] == *u.as_str()) && (text.is_empty() || b["title"].as_str().unwrap_or("").to_lowercase().contains(&text) || b["url"].as_str().unwrap_or("").to_lowercase().contains(&text))).collect())))
+            }
+            "create" => {
+                let b = args.first().cloned().unwrap_or(Value::Null);
+                let bookmark = store::Bookmark { title: b["title"].as_str().unwrap_or("").to_string(), url: b["url"].as_str().unwrap_or("").to_string() };
+                if bookmark.url.is_empty() {
+                    return reply(Err("Search keeps bookmarks in one list, without folders".into()));
+                }
+                let made = node(0, &bookmark);
+                self.bookmarks.borrow_mut().insert(0, bookmark);
+                store::write("bookmarks.json", &*self.bookmarks.borrow());
+                reply(Ok(made));
+            }
+            "update" => {
+                let index = args.first().and_then(|a| a.as_str()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| i.checked_sub(1));
+                let changes = args.get(1).cloned().unwrap_or(Value::Null);
+                let updated = index.and_then(|i| {
+                    let mut list = self.bookmarks.borrow_mut();
+                    let b = list.get_mut(i)?;
+                    if let Some(t) = changes["title"].as_str() {
+                        b.title = t.into();
+                    }
+                    if let Some(u) = changes["url"].as_str() {
+                        b.url = u.into();
+                    }
+                    Some(node(i, b))
+                });
+                store::write("bookmarks.json", &*self.bookmarks.borrow());
+                reply(updated.ok_or_else(|| "Can't find bookmark for id.".into()));
+            }
+            "remove" => {
+                let index = args.first().and_then(|a| a.as_str()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| i.checked_sub(1));
+                if let Some(i) = index.filter(|i| *i < self.bookmarks.borrow().len()) {
+                    self.bookmarks.borrow_mut().remove(i);
+                    store::write("bookmarks.json", &*self.bookmarks.borrow());
+                }
+                reply(Ok(Value::Null));
+            }
+            _ => reply(Err(format!("bookmarks.{op} is not available: Search keeps bookmarks in one list"))),
+        }
+    }
+
+    fn ext_ask_permissions(self: &Rc<Self>, id: &str, wanted: Value, reply: Reply) {
+        let mut asked: Vec<String> = strings(&wanted["permissions"]);
+        asked.extend(strings(&wanted["origins"]));
+        let new: Vec<String> = self.ext(id, |e| asked.iter().filter(|p| !e.has(p) && !host_patterns(&e.manifest).contains(p) && !e.info.granted.contains(p)).cloned().collect()).unwrap_or_default();
+        if new.is_empty() {
+            return reply(Ok(json!(true)));
+        }
+        let name = self.ext(id, |e| e.name.clone()).unwrap_or_default();
+        let dialog = adw::AlertDialog::builder().heading(format!("Allow “{name}” more?")).body(format!("It asks to:\n\n{}", new.iter().map(|p| format!("• {}", describe_permission(p))).collect::<Vec<_>>().join("\n"))).build();
+        dialog.add_responses(&[("deny", "Deny"), ("allow", "Allow")]);
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("allow"));
+        dialog.set_close_response("deny");
+        let (b, ext_id) = (self.clone(), id.to_string());
+        let reply = RefCell::new(Some(reply));
+        dialog.connect_response(None, move |_, response| {
+            let Some(reply) = reply.borrow_mut().take() else { return };
+            if response == "allow" {
+                b.ext(&ext_id, |e| e.info.granted.extend(new.iter().cloned()));
+                b.ext_save_list();
+                b.ext_emit(Some(&ext_id), "permissions.onAdded", json!([wanted]), false);
+                reply(Ok(json!(true)));
+            } else {
+                reply(Ok(json!(false)));
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn ext_auth_flow(self: &Rc<Self>, id: &str, details: Value, reply: Reply) {
+        let Some(url) = details["url"].as_str().map(String::from) else { return reply(Err("No url".into())) };
+        if details["interactive"] == false {
+            return reply(Err("User interaction required.".into()));
+        }
+        let redirect = format!("https://{id}.chromiumapp.org/");
+        let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&self.web_settings).build();
+        let header = adw::HeaderBar::new();
+        let bars = adw::ToolbarView::new();
+        bars.add_top_bar(&header);
+        bars.set_content(Some(&view));
+        let name = self.ext(id, |e| e.name.clone()).unwrap_or_default();
+        let dialog = adw::Dialog::builder().title(format!("{name}: sign in")).content_width(520).content_height(680).child(&bars).build();
+        let reply = Rc::new(RefCell::new(Some(reply)));
+        let (r, d) = (reply.clone(), dialog.clone());
+        view.connect_decide_policy(move |_, decision, kind| {
+            if kind != webkit::PolicyDecisionType::NavigationAction {
+                return false;
+            }
+            let Some(uri) = decision.downcast_ref::<webkit::NavigationPolicyDecision>().and_then(|d| d.navigation_action()).and_then(|a| a.request()).and_then(|r| r.uri()) else { return false };
+            if uri.starts_with(&redirect) {
+                decision.ignore();
+                if let Some(reply) = r.borrow_mut().take() {
+                    reply(Ok(json!(uri.to_string())));
+                }
+                d.close();
+                return true;
+            }
+            false
+        });
+        let r = reply.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(reply) = r.borrow_mut().take() {
+                reply(Err("The user did not approve access.".into()));
+            }
+        });
+        view.load_uri(&url);
+        dialog.present(Some(&self.window));
+    }
+
+    // ---- Native messaging: the host programs Chrome's NativeMessagingHosts folders list
+
+    fn native_host(&self, id: &str, name: &str) -> Result<PathBuf, String> {
+        if !self.ext(id, |e| e.has("nativeMessaging")).unwrap_or(false) {
+            return Err("Access to native messaging requires the nativeMessaging permission".into());
+        }
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            return Err("Invalid native messaging host name specified.".into());
+        }
+        let config = glib::user_config_dir();
+        let folders = [
+            config.join("google-chrome/NativeMessagingHosts"),
+            config.join("chromium/NativeMessagingHosts"),
+            config.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+            config.join("microsoft-edge/NativeMessagingHosts"),
+            config.join("vivaldi/NativeMessagingHosts"),
+            PathBuf::from("/etc/opt/chrome/native-messaging-hosts"),
+            PathBuf::from("/etc/chromium/native-messaging-hosts"),
+        ];
+        let origin = format!("{SCHEME}://{id}/");
+        for folder in folders {
+            let Ok(text) = std::fs::read_to_string(folder.join(format!("{name}.json"))) else { continue };
+            let Ok(manifest) = serde_json::from_str::<Value>(&text) else { continue };
+            if !strings(&manifest["allowed_origins"]).contains(&origin) {
+                return Err("Access to the specified native messaging host is forbidden.".into());
+            }
+            let path = PathBuf::from(manifest["path"].as_str().unwrap_or(""));
+            return Ok(if path.is_absolute() { path } else { folder.join(path) });
+        }
+        Err("Specified native messaging host not found.".into())
+    }
+
+    fn native_spawn(&self, id: &str, name: &str) -> Result<gio::Subprocess, String> {
+        let host = self.native_host(id, name)?;
+        let origin = format!("{SCHEME}://{id}/");
+        gio::Subprocess::newv(&[host.as_os_str(), std::ffi::OsStr::new(&origin)], gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE).map_err(|e| e.message().to_string())
+    }
+
+    fn native_write(process: &gio::Subprocess, message: &Value) {
+        let Some(input) = process.stdin_pipe() else { return };
+        let body = message.to_string().into_bytes();
+        let mut framed = (body.len() as u32).to_ne_bytes().to_vec();
+        framed.extend(body);
+        input.write_all_async(framed, glib::Priority::DEFAULT, NO_CANCEL, |_| {});
+    }
+
+    /// Reads one framed message after another until the host ends.
+    fn native_read(process: &gio::Subprocess, each: Rc<dyn Fn(Option<Value>)>) {
+        let Some(output) = process.stdout_pipe() else { return each(None) };
+        let out = output.clone();
+        output.read_all_async(vec![0u8; 4], glib::Priority::DEFAULT, NO_CANCEL, move |head| {
+            let Ok((head, 4, _)) = head else { return each(None) };
+            let len = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            if len > 64 * 1024 * 1024 {
+                return each(None);
+            }
+            let out2 = out.clone();
+            out.read_all_async(vec![0u8; len], glib::Priority::DEFAULT, NO_CANCEL, move |body| {
+                let Ok((body, n, _)) = body else { return each(None) };
+                if n != len {
+                    return each(None);
+                }
+                each(Some(serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                let _ = out2;
+            });
+        });
+    }
+
+    fn ext_native_once(&self, id: &str, name: &str, message: Value, reply: Reply) {
+        let process = match self.native_spawn(id, name) {
+            Ok(p) => p,
+            Err(e) => return reply(Err(e)),
+        };
+        Self::native_write(&process, &message);
+        let reply = RefCell::new(Some(reply));
+        let p = process.clone();
+        Self::native_read(
+            &process,
+            Rc::new(move |answer| {
+                if let Some(reply) = reply.borrow_mut().take() {
+                    reply(answer.ok_or_else(|| "Native host has exited.".to_string()));
+                }
+                p.force_exit();
+            }),
+        );
+    }
+
+    fn ext_native_connect(self: &Rc<Self>, id: &str, port: &str, name: &str, reply: Reply) {
+        let process = match self.native_spawn(id, name) {
+            Ok(p) => p,
+            Err(e) => return reply(Err(e)),
+        };
+        self.native_ports.borrow_mut().insert(port.to_string(), (id.to_string(), process.clone()));
+        reply(Ok(Value::Null));
+        let (b, ext_id, port_id) = (self.clone(), id.to_string(), port.to_string());
+        let each: Rc<RefCell<Option<Rc<dyn Fn(Option<Value>)>>>> = Rc::default();
+        let again = Rc::downgrade(&each);
+        let p = process.clone();
+        *each.borrow_mut() = Some(Rc::new(move |message| match message {
+            Some(message) => {
+                b.ext_emit(Some(&ext_id), "port.message", json!([port_id, message]), true);
+                if let Some(each) = again.upgrade().and_then(|e| e.borrow().clone()) {
+                    Self::native_read(&p, each);
+                }
+            }
+            None => {
+                if b.native_ports.borrow_mut().remove(&port_id).is_some() {
+                    b.ext_emit(Some(&ext_id), "port.disconnect", json!([port_id]), true);
+                }
+            }
+        }));
+        let first = each.borrow().clone();
+        if let Some(first) = first {
+            Self::native_read(&process, first);
+        }
+        // The closure holds itself through `each` for as long as the host talks.
+        std::mem::forget(each);
+    }
+
+    /// A port that is a native host's: its message goes to the program.
+    fn ext_native_port(&self, port: &str, call: &str, message: &Value) -> bool {
+        let Some((_, process)) = self.native_ports.borrow().get(port).cloned() else { return false };
+        if call == "port.post" {
+            Self::native_write(&process, message);
+        } else {
+            self.native_ports.borrow_mut().remove(port);
+            process.force_exit();
+        }
+        true
+    }
+
+    // ---- Installing
+
+    pub fn ext_install_from_store(self: &Rc<Self>, id: &str) {
+        if self.ext(id, |_| ()).is_some() {
+            return self.toast("That extension is already added");
+        }
+        self.toast("Getting the extension from the Chrome Web Store…");
+        let session = soup::Session::new();
+        session.set_timeout(60);
+        let Ok(message) = soup::Message::new("GET", &crx::download_url(id)) else { return };
+        let (b, ext_id) = (self.clone(), id.to_string());
+        session.send_and_read_async(&message, glib::Priority::DEFAULT, NO_CANCEL, move |result| {
+            let data = match result {
+                Ok(data) if !data.is_empty() => data,
+                Ok(_) => return b.toast("The Chrome Web Store sent nothing for that extension"),
+                Err(e) => return b.toast(&format!("Couldn't get the extension: {}", e.message())),
+            };
+            let staging = ext_dir().join(format!(".staging-{ext_id}"));
+            let opened = crx::open(&data, Some(&ext_id)).and_then(|(_, zip)| crx::unzip(zip, &staging));
+            if let Err(trouble) = opened {
+                return b.toast(&format!("Couldn't add the extension: {trouble}"));
+            }
+            b.ext_confirm(&ext_id, staging, None);
+        });
+    }
+
+    /// Asks before an extension is added, with what it may do.
+    fn ext_confirm(self: &Rc<Self>, id: &str, staging: PathBuf, unpacked: Option<PathBuf>) {
+        let manifest = match read_manifest(&staging) {
+            Ok(m) => m,
+            Err(e) => return self.toast(&format!("Couldn't add the extension: {e}")),
+        };
+        if manifest.get("theme").is_some() {
+            if unpacked.is_none() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            return self.toast("That is a Chrome theme, which Search doesn't use");
+        }
+        let messages = read_messages(&staging, manifest["default_locale"].as_str());
+        let name = localize(manifest["name"].as_str().unwrap_or(id), &messages);
+        let mut asks: Vec<String> = permissions(&manifest).iter().map(|p| describe_permission(p)).filter(|d| !d.is_empty()).collect();
+        let hosts = host_patterns(&manifest);
+        let content_hosts: Vec<String> = manifest["content_scripts"].as_array().into_iter().flatten().flat_map(|s| strings(&s["matches"])).collect();
+        if hosts.iter().chain(content_hosts.iter()).any(|h| h == "<all_urls>" || h.starts_with("*://*/") || h == "http://*/*" || h == "https://*/*") {
+            asks.insert(0, "Read and change everything on the sites you visit".into());
+        } else {
+            let mut sites: Vec<String> = hosts.iter().chain(content_hosts.iter()).map(|h| h.split("://").nth(1).unwrap_or(h).split('/').next().unwrap_or("").to_string()).collect();
+            sites.sort();
+            sites.dedup();
+            if !sites.is_empty() {
+                asks.insert(0, format!("Read and change what is on {}", sites.join(", ")));
+            }
+        }
+        asks.dedup();
+        let body = if asks.is_empty() { "It asks for no special access.".to_string() } else { format!("It will be able to:\n\n{}", asks.iter().map(|a| format!("• {a}")).collect::<Vec<_>>().join("\n")) };
+        let dialog = adw::AlertDialog::builder().heading(format!("Add “{name}”?")).body(body).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("add", "Add Extension")]);
+        dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("add"));
+        dialog.set_close_response("cancel");
+        let (b, ext_id) = (self.clone(), id.to_string());
+        dialog.connect_response(None, move |_, response| {
+            if response != "add" {
+                if unpacked.is_none() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+                return;
+            }
+            let path = match &unpacked {
+                Some(dir) => Some(dir.to_string_lossy().to_string()),
+                None => {
+                    let target = ext_dir().join(&ext_id);
+                    let _ = std::fs::remove_dir_all(&target);
+                    if let Err(e) = std::fs::rename(&staging, &target) {
+                        return b.toast(&format!("Couldn't add the extension: {e}"));
+                    }
+                    None
+                }
+            };
+            let info = Installed { id: ext_id.clone(), path, enabled: true, pinned: false, seen: String::new(), granted: Vec::new() };
+            match Ext::open(info) {
+                Ok(ext) => {
+                    let name = ext.name.clone();
+                    b.exts.borrow_mut().push(ext);
+                    b.ext_save_list();
+                    b.ext_run(&ext_id);
+                    b.toast(&format!("Added {name}"));
+                }
+                Err(e) => b.toast(&format!("Couldn't add the extension: {e}")),
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    pub fn ext_load_unpacked(self: &Rc<Self>) {
+        let chooser = gtk::FileDialog::builder().title("Load Unpacked Extension").modal(true).build();
+        let b = self.clone();
+        chooser.select_folder(Some(&self.window), NO_CANCEL, move |chosen| {
+            let Some(dir) = chosen.ok().and_then(|f| f.path()) else { return };
+            let Ok(real) = dir.canonicalize() else { return };
+            if !real.join("manifest.json").is_file() {
+                return b.toast("That folder has no manifest.json");
+            }
+            let id = crx::id_of_key(real.to_string_lossy().as_bytes());
+            if b.ext(&id, |_| ()).is_some() {
+                b.ext_reload(&id);
+                return b.toast("Reloaded");
+            }
+            b.ext_confirm(&id, real.clone(), Some(real));
+        });
+    }
+
+    pub fn ext_reload(self: &Rc<Self>, id: &str) {
+        let Some(info) = self.ext(id, |e| e.info.clone()) else { return };
+        self.ext_stop(id);
+        match Ext::open(info) {
+            Ok(ext) => {
+                if let Some(slot) = self.exts.borrow_mut().iter_mut().find(|e| e.info.id == id) {
+                    *slot = ext;
+                }
+                if self.ext_enabled(id) {
+                    self.ext_run(id);
+                }
+            }
+            Err(e) => {
+                self.ext(id, |x| x.error = Some(e.clone()));
+                self.toast(&format!("Couldn't reload: {e}"));
+            }
+        }
+        self.ext_toolbar();
+    }
+
+    pub fn ext_set_enabled(self: &Rc<Self>, id: &str, on: bool) {
+        if self.ext(id, |e| std::mem::replace(&mut e.info.enabled, on)) == Some(on) {
+            return;
+        }
+        self.ext_save_list();
+        if on {
+            self.ext_run(id);
+        } else {
+            self.ext_stop(id);
+        }
+    }
+
+    pub fn ext_remove(self: &Rc<Self>, id: &str) {
+        self.ext_stop(id);
+        let removed = {
+            let mut exts = self.exts.borrow_mut();
+            exts.iter().position(|e| e.info.id == id).map(|i| exts.remove(i))
+        };
+        if let Some(ext) = removed {
+            if ext.info.path.is_none() {
+                let _ = std::fs::remove_dir_all(&ext.dir);
+            }
+            let _ = std::fs::remove_file(ext_dir().join(format!("{id}.json")));
+        }
+        self.ext_save_list();
+        self.ext_toolbar();
+    }
+
+    pub fn ext_check_updates(self: &Rc<Self>) {
+        let store_ones: Vec<(String, String)> = self.exts.borrow().iter().filter(|e| e.info.path.is_none()).map(|e| (e.info.id.clone(), e.version())).collect();
+        for (id, version) in store_ones {
+            let session = soup::Session::new();
+            let Ok(message) = soup::Message::new("GET", &crx::update_url(&id, &version)) else { continue };
+            if let Some(headers) = message.request_headers() {
+                headers.append("X-Goog-Update-Interactivity", "bg");
+                headers.append("X-Goog-Update-AppId", &id);
+                headers.append("X-Goog-Update-Updater", &format!("chromecrx-{}", crx::CHROME_VERSION));
+            }
+            let b = self.clone();
+            session.send_and_read_async(&message, glib::Priority::LOW, NO_CANCEL, move |result| {
+                let Ok(data) = result else { return };
+                let Some(newer) = crx::offered_version(&String::from_utf8_lossy(&data)).filter(|v| *v != version) else { return };
+                b.ext_update(&id, &newer);
+            });
+        }
+    }
+
+    /// A newer version from the Web Store goes in at once, unless it asks for more.
+    fn ext_update(self: &Rc<Self>, id: &str, version: &str) {
+        let session = soup::Session::new();
+        session.set_timeout(60);
+        let Ok(message) = soup::Message::new("GET", &crx::download_url(id)) else { return };
+        let (b, ext_id, version) = (self.clone(), id.to_string(), version.to_string());
+        session.send_and_read_async(&message, glib::Priority::LOW, NO_CANCEL, move |result| {
+            let Ok(data) = result else { return };
+            let staging = ext_dir().join(format!(".staging-{ext_id}"));
+            if crx::open(&data, Some(&ext_id)).and_then(|(_, zip)| crx::unzip(zip, &staging)).is_err() {
+                return;
+            }
+            let Ok(manifest) = read_manifest(&staging) else { return };
+            let more = b.ext(&ext_id, |e| {
+                let had: HashSet<String> = permissions(&e.manifest).into_iter().chain(host_patterns(&e.manifest)).collect();
+                permissions(&manifest).into_iter().chain(host_patterns(&manifest)).any(|p| !had.contains(&p))
+            });
+            if more != Some(false) {
+                let _ = std::fs::remove_dir_all(&staging);
+                eprintln!("search: {ext_id} {version} asks for more access; it waits for Load Unpacked or a new install");
+                return;
+            }
+            let target = ext_dir().join(&ext_id);
+            let _ = std::fs::remove_dir_all(&target);
+            if std::fs::rename(&staging, &target).is_ok() {
+                b.ext_reload(&ext_id);
+            }
+        });
+    }
+
+    // ---- The toolbar: pinned extensions beside the puzzle, the puzzle's list, popups
+
+    pub fn ext_toolbar(self: &Rc<Self>) {
+        while let Some(child) = self.ext_box.first_child() {
+            self.ext_box.remove(&child);
+        }
+        let list: Vec<(String, String, Option<gdk::Texture>, String, bool, bool)> = self
+            .exts
+            .borrow()
+            .iter()
+            .filter(|e| e.info.enabled)
+            .map(|e| {
+                let tab = self.current().and_then(|p| self.tab(&p, |t| t.id));
+                let over = tab.and_then(|t| e.action.tab.get(&t));
+                let badge = over.and_then(|o| o.get("badge")).and_then(|b| b.as_str()).map(String::from).unwrap_or_else(|| e.action.badge.clone());
+                let title = over.and_then(|o| o.get("title")).and_then(|b| b.as_str()).map(String::from).or(e.action.title.clone()).unwrap_or_else(|| e.name.clone());
+                (e.info.id.clone(), title, e.action.icon.clone(), badge, e.info.pinned, e.action.disabled)
+            })
+            .collect();
+        for (id, title, icon, badge, pinned, disabled) in list.iter().filter(|e| e.4) {
+            let button = self.ext_button(id, title, icon.as_ref(), badge, *disabled);
+            self.ext_box.append(&button);
+            let _ = pinned;
+        }
+        // The puzzle: every running extension, with a pin, and the ways to add more.
+        let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        for (id, title, icon, badge, pinned, _) in &list {
+            let row = adw::ActionRow::builder().title(title).activatable(true).use_markup(false).build();
+            let image = match icon {
+                Some(texture) => gtk::Image::from_paintable(Some(texture)),
+                None => gtk::Image::from_icon_name("application-x-addon-symbolic"),
+            };
+            image.set_pixel_size(16);
+            row.add_prefix(&image);
+            if !badge.is_empty() {
+                row.add_suffix(&gtk::Label::builder().label(badge).css_classes(["caption", "accent"]).build());
+            }
+            let pin = gtk::ToggleButton::builder().icon_name("view-pin-symbolic").active(*pinned).tooltip_text(if *pinned { "Unpin from Toolbar" } else { "Pin to Toolbar" }).valign(gtk::Align::Center).css_classes(["flat"]).build();
+            let (b, ext_id) = (self.clone(), id.clone());
+            pin.connect_toggled(move |pin| {
+                let on = pin.is_active();
+                b.ext(&ext_id, |e| e.info.pinned = on);
+                b.ext_save_list();
+                let b = b.clone();
+                glib::idle_add_local_once(move || b.ext_toolbar());
+            });
+            row.add_suffix(&pin);
+            let (b, ext_id) = (self.clone(), id.clone());
+            row.connect_activated(move |_| {
+                b.ext_puzzle.popdown();
+                b.ext_click(&ext_id, None);
+            });
+            rows.append(&row);
+        }
+        let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).width_request(280).build();
+        if list.is_empty() {
+            content.append(&gtk::Label::builder().label("No extensions yet").css_classes(["dim-label"]).build());
+        } else {
+            content.append(&rows);
+        }
+        let footer = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+        for (label, action) in [("Chrome Web Store…", "win.web-store"), ("Load Unpacked…", "win.load-unpacked"), ("Manage Extensions…", "win.extensions")] {
+            let button = gtk::Button::builder().label(label).action_name(action).css_classes(["flat"]).build();
+            if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+            }
+            footer.append(&button);
+        }
+        content.append(&footer);
+        let popover = gtk::Popover::builder().child(&content).build();
+        self.ext_puzzle.set_popover(Some(&popover));
+        self.ext_box.append(&self.ext_puzzle);
+    }
+
+    fn ext_button(self: &Rc<Self>, id: &str, title: &str, icon: Option<&gdk::Texture>, badge: &str, disabled: bool) -> gtk::Widget {
+        let image = match icon {
+            Some(texture) => gtk::Image::from_paintable(Some(texture)),
+            None => gtk::Image::from_icon_name("application-x-addon-symbolic"),
+        };
+        image.set_pixel_size(16);
+        let overlay = gtk::Overlay::builder().child(&image).build();
+        if !badge.is_empty() {
+            let label = gtk::Label::builder().label(badge).css_classes(["search-badge"]).halign(gtk::Align::End).valign(gtk::Align::End).build();
+            overlay.add_overlay(&label);
+        }
+        let button = gtk::Button::builder().child(&overlay).tooltip_text(title).sensitive(!disabled).css_classes(["flat"]).build();
+        let (b, ext_id) = (self.clone(), id.to_string());
+        button.connect_clicked(move |button| b.ext_click(&ext_id, Some(button.upcast_ref())));
+        // Right-click: what to do with the extension.
+        let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let (b, ext_id, w) = (self.clone(), id.to_string(), button.downgrade());
+        menu.connect_pressed(move |_, _, _, _| {
+            if let Some(button) = w.upgrade() {
+                b.ext_menu(&ext_id, button.upcast_ref());
+            }
+        });
+        button.add_controller(menu);
+        button.upcast()
+    }
+
+    fn ext_menu(self: &Rc<Self>, id: &str, anchor: &gtk::Widget) {
+        let menu = gio::Menu::new();
+        let section = gio::Menu::new();
+        section.append(Some("Unpin from Toolbar"), Some(&format!("win.ext-do(\"pin/{id}\")")));
+        if self.ext(id, |e| e.options_page().is_some()).unwrap_or(false) {
+            section.append(Some("Options…"), Some(&format!("win.ext-do(\"options/{id}\")")));
+        }
+        section.append(Some("Reload"), Some(&format!("win.ext-do(\"reload/{id}\")")));
+        menu.append_section(None, &section);
+        let remove = gio::Menu::new();
+        let name = self.ext(id, |e| e.name.clone()).unwrap_or_default();
+        remove.append(Some(&format!("Remove “{name}”…")), Some(&format!("win.ext-do(\"remove/{id}\")")));
+        menu.append_section(None, &remove);
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(anchor);
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
+    }
+
+    pub fn ext_do(self: &Rc<Self>, target: &str) {
+        let Some((what, id)) = target.split_once('/') else { return };
+        match what {
+            "pin" => {
+                self.ext(id, |e| e.info.pinned = !e.info.pinned);
+                self.ext_save_list();
+                self.ext_toolbar();
+            }
+            "options" => {
+                if let Some(url) = self.ext(id, |e| e.options_page()).flatten() {
+                    self.new_tab(&url, false);
+                }
+            }
+            "reload" => self.ext_reload(id),
+            "remove" => self.ext_ask_remove(id),
+            _ => {}
+        }
+    }
+
+    fn ext_ask_remove(self: &Rc<Self>, id: &str) {
+        let name = self.ext(id, |e| e.name.clone()).unwrap_or_default();
+        let dialog = adw::AlertDialog::builder().heading(format!("Remove “{name}”?")).body("Its settings and data go with it.").build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let (b, ext_id) = (self.clone(), id.to_string());
+        dialog.connect_response(Some("remove"), move |_, _| b.ext_remove(&ext_id));
+        dialog.present(Some(&self.window));
+    }
+
+    /// The toolbar button: its popup, or its onClicked, or its side panel.
+    pub fn ext_click(self: &Rc<Self>, id: &str, anchor: Option<&gtk::Widget>) {
+        let tab = self.current().and_then(|p| self.tab(&p, |t| t.id));
+        let Some((popup, side)) = self.ext(id, |e| {
+            let over = tab.and_then(|t| e.action.tab.get(&t)).and_then(|o| o.get("popup")).map(|p| p.as_str().map(String::from));
+            (over.unwrap_or(e.action.popup.clone()).filter(|p| !p.is_empty()), e.side_panel["openPanelOnActionClick"] == true)
+        }) else {
+            return;
+        };
+        if side {
+            return self.ext_side_panel(id, true);
+        }
+        match popup {
+            Some(popup) => self.ext_popup(id, &popup, anchor.cloned().unwrap_or_else(|| self.ext_puzzle.clone().upcast())),
+            None => {
+                let tab = self.current().map(|p| self.tab_info(&p));
+                self.ext_emit(Some(id), "action.onClicked", json!([tab]), false);
+            }
+        }
+    }
+
+    fn ext_popup(self: &Rc<Self>, id: &str, popup: &str, anchor: gtk::Widget) {
+        let view = self.ext_view(id, "popup");
+        view.set_size_request(25, 25);
+        let popover = gtk::Popover::builder().child(&view).has_arrow(true).build();
+        popover.set_parent(&anchor);
+        let w = view.downgrade();
+        popover.connect_closed(move |p| {
+            if let Some(view) = w.upgrade() {
+                view.try_close();
+            }
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        let p = popover.downgrade();
+        view.connect_close(move |_| {
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
+        });
+        // Sized to its page, as Chrome sizes popups: 25 to 800 wide, up to 600 tall.
+        view.connect_load_changed(|view, event| {
+            if event != webkit::LoadEvent::Finished {
+                return;
+            }
+            let measure = |view: &webkit::WebView| {
+                let v = view.clone();
+                view.evaluate_javascript("JSON.stringify([Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0), Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)])", None, None, NO_CANCEL, move |size| {
+                    let Ok(size) = size else { return };
+                    let Ok([w, h]) = serde_json::from_str::<[f64; 2]>(&size.to_str()) else { return };
+                    v.set_size_request((w as i32).clamp(25, 800), (h as i32).clamp(25, 600));
+                });
+            };
+            measure(view);
+            let v = view.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || measure(&v));
+        });
+        view.load_uri(&format!("{SCHEME}://{id}/{}", popup.trim_start_matches('/')));
+        popover.popup();
+    }
+
+    /// A side panel beside the page.
+    pub fn ext_side_panel(self: &Rc<Self>, id: &str, open: bool) {
+        if !open {
+            self.side_panel.set_visible(false);
+            self.side_panel.set_child(gtk::Widget::NONE);
+            return;
+        }
+        let Some(path) = self.ext(id, |e| e.side_panel["default_path"].as_str().or(e.side_panel["path"].as_str()).map(String::from)).flatten() else { return };
+        let view = self.ext_view(id, "side");
+        view.set_size_request(320, -1);
+        view.load_uri(&self.ext_resolve(id, &path));
+        let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close Side Panel").css_classes(["flat"]).build();
+        let b = self.clone();
+        close.connect_clicked(move |_| {
+            b.side_panel.set_visible(false);
+            b.side_panel.set_child(gtk::Widget::NONE);
+        });
+        let header = adw::HeaderBar::builder().show_end_title_buttons(false).show_start_title_buttons(false).title_widget(&gtk::Label::builder().label(self.ext(id, |e| e.name.clone()).unwrap_or_default()).css_classes(["heading"]).build()).build();
+        header.pack_end(&close);
+        let bars = adw::ToolbarView::new();
+        bars.add_top_bar(&header);
+        bars.set_content(Some(&view));
+        self.side_panel.set_child(Some(&bars));
+        self.side_panel.set_visible(true);
+    }
+
+    // ---- The context menu's extension items
+
+    pub fn ext_context_menu(self: &Rc<Self>, view: &webkit::WebView, menu: &webkit::ContextMenu, hit: &webkit::HitTestResult) {
+        let mut contexts = vec!["all"];
+        if hit.context_is_link() {
+            contexts.push("link");
+        }
+        if hit.context_is_image() {
+            contexts.push("image");
+        }
+        if hit.context_is_media() {
+            contexts.extend(["video", "audio"]);
+        }
+        if hit.context_is_editable() {
+            contexts.push("editable");
+        }
+        if hit.context_is_selection() {
+            contexts.push("selection");
+        }
+        if !hit.context_is_link() && !hit.context_is_image() && !hit.context_is_media() && !hit.context_is_editable() && !hit.context_is_selection() {
+            contexts.push("page");
+        }
+        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        let info = json!({
+            "pageUrl": url,
+            "linkUrl": hit.link_uri().map(|u| u.to_string()),
+            "srcUrl": hit.image_uri().or(hit.media_uri()).map(|u| u.to_string()),
+            "mediaType": if hit.context_is_image() { json!("image") } else if hit.context_is_media() { json!("video") } else { Value::Null },
+            "editable": hit.context_is_editable(),
+            "frameId": 0,
+        });
+        let Some(action) = self.window.lookup_action("ext-menu") else { return };
+        let groups: Vec<(String, String, Vec<Value>)> = self.exts.borrow().iter().filter(|e| e.info.enabled && !e.menus.is_empty()).map(|e| (e.info.id.clone(), e.name.clone(), e.menus.clone())).collect();
+        let mut first = true;
+        for (id, name, items) in groups {
+            let shown = |item: &Value| {
+                let wanted = strings(&item["contexts"]);
+                let wanted: Vec<String> = if wanted.is_empty() { vec!["page".into()] } else { wanted };
+                let patterns = strings(&item["documentUrlPatterns"]);
+                item["visible"] != false && wanted.iter().any(|c| contexts.contains(&c.as_str())) && (patterns.is_empty() || patterns.iter().any(|p| matches(p, &url)))
+            };
+            let make = |item: &Value| -> webkit::ContextMenuItem {
+                if item["type"] == "separator" {
+                    return webkit::ContextMenuItem::new_separator();
+                }
+                let selection_title = item["title"].as_str().unwrap_or("").replace("%s", "…");
+                let target = json!({"id": id, "item": item["id"], "info": info, "checked": item["checked"]}).to_string();
+                let entry = webkit::ContextMenuItem::from_gaction(&action, &selection_title, Some(&target.to_variant()));
+                entry
+            };
+            let top: Vec<&Value> = items.iter().filter(|i| i["parentId"].is_null() && shown(i)).collect();
+            if top.is_empty() {
+                continue;
+            }
+            if first {
+                menu.append(&webkit::ContextMenuItem::new_separator());
+                first = false;
+            }
+            let children_of = |parent: &Value| -> Vec<&Value> { items.iter().filter(|i| i["parentId"] == *parent && shown(i)).collect() };
+            let build = |item: &Value| -> webkit::ContextMenuItem {
+                let children = children_of(&item["id"]);
+                if children.is_empty() {
+                    return make(item);
+                }
+                let sub = webkit::ContextMenu::new();
+                for child in children {
+                    sub.append(&make(child));
+                }
+                webkit::ContextMenuItem::with_submenu(item["title"].as_str().unwrap_or(""), &sub)
+            };
+            if top.len() == 1 {
+                menu.append(&build(top[0]));
+            } else {
+                // More than one: under the extension's name, as Chrome groups them.
+                let sub = webkit::ContextMenu::new();
+                for item in top {
+                    sub.append(&build(item));
+                }
+                menu.append(&webkit::ContextMenuItem::with_submenu(&name, &sub));
+            }
+        }
+    }
+
+    pub fn ext_menu_clicked(self: &Rc<Self>, target: &str) {
+        let Ok(said) = serde_json::from_str::<Value>(target) else { return };
+        let id = said["id"].as_str().unwrap_or("").to_string();
+        let mut info = said["info"].clone();
+        info["menuItemId"] = said["item"].clone();
+        let item_id = said["item"].clone();
+        if let Some(checked) = said["checked"].as_bool() {
+            info["wasChecked"] = json!(checked);
+            info["checked"] = json!(!checked);
+            self.ext(&id, |e| {
+                if let Some(item) = e.menus.iter_mut().find(|m| m["id"] == item_id) {
+                    item["checked"] = json!(!checked);
+                }
+            });
+        }
+        let tab = self.current().map(|p| self.tab_info(&p));
+        let Some(view) = self.current_view() else {
+            return self.ext_emit(Some(&id), "contextMenus.onClicked", json!([info, tab]), false);
+        };
+        // The selection is read from the page when the item is chosen.
+        let b = self.clone();
+        view.evaluate_javascript("String(window.getSelection())", None, None, NO_CANCEL, move |text| {
+            if let Ok(text) = text {
+                let text = text.to_str().to_string();
+                if !text.is_empty() {
+                    info["selectionText"] = json!(text);
+                }
+            }
+            b.ext_emit(Some(&id), "contextMenus.onClicked", json!([info, tab]), false);
+        });
+    }
+
+    pub fn ext_notification(self: &Rc<Self>, target: &str) {
+        let mut parts = target.splitn(3, '/');
+        let (Some(id), Some(nid), Some(button)) = (parts.next(), parts.next(), parts.next()) else { return };
+        match button.parse::<i32>() {
+            Ok(i) if i >= 0 => self.ext_emit(Some(id), "notifications.onButtonClicked", json!([nid, i]), false),
+            _ => self.ext_emit(Some(id), "notifications.onClicked", json!([nid]), false),
+        }
+        self.window.present();
+    }
+
+    // ---- Events from the tabs
+
+    pub fn ext_tab_event(&self, page: &adw::TabPage, event: &str, extra: Value) {
+        if self.exts.borrow().iter().all(|e| !e.info.enabled) {
+            return;
+        }
+        let Some((id, private)) = self.tab(page, |t| (t.id, t.private)) else { return };
+        if private {
+            return;
+        }
+        let tab = self.tab_info(page);
+        let args = match event {
+            "tabs.onUpdated" => json!([id, extra, tab]),
+            "tabs.onActivated" => json!([{"tabId": id, "windowId": 1}]),
+            "tabs.onRemoved" => json!([id, {"windowId": 1, "isWindowClosing": false}]),
+            "tabs.onCreated" => json!([tab]),
+            _ => {
+                // webNavigation: what happened to the tab's page, with the extension's details.
+                let mut details = json!({"tabId": id, "url": tab["url"], "frameId": 0, "parentFrameId": -1, "timeStamp": glib::real_time() as f64 / 1000.0, "processId": 0, "documentLifecycle": "active", "frameType": "outermost_frame"});
+                if let Some(extra) = extra.as_object() {
+                    if let Some(d) = details.as_object_mut() {
+                        d.extend(extra.clone());
+                    }
+                }
+                json!([details])
+            }
+        };
+        self.ext_emit(None, event, args, false);
+    }
+
+    /// A tab's page loading, as tabs.onUpdated and webNavigation tell it.
+    pub fn ext_load_event(&self, page: &adw::TabPage, view: &webkit::WebView, event: webkit::LoadEvent) {
+        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        match event {
+            webkit::LoadEvent::Started => self.ext_tab_event(page, "webNavigation.onBeforeNavigate", json!({"url": url})),
+            webkit::LoadEvent::Committed => {
+                self.ext_tab_event(page, "webNavigation.onCommitted", json!({"url": url, "transitionType": "link", "transitionQualifiers": []}));
+                self.ext_tab_event(page, "tabs.onUpdated", json!({"status": "loading", "url": url}));
+            }
+            webkit::LoadEvent::Finished => {
+                self.ext_tab_event(page, "webNavigation.onDOMContentLoaded", json!({"url": url}));
+                self.ext_tab_event(page, "webNavigation.onCompleted", json!({"url": url}));
+                self.ext_tab_event(page, "tabs.onUpdated", json!({"status": "complete"}));
+                if self.current().as_ref() == Some(page) {
+                    self.ext_store_page();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A tab closed: its state is already gone, so only its id is told.
+    pub fn ext_tab_removed(&self, id: u32, content: Option<webkit::UserContentManager>) {
+        if let Some(content) = content {
+            self.ext_forget(&content);
+        }
+        for e in self.exts.borrow_mut().iter_mut() {
+            e.action.tab.remove(&id);
+        }
+        self.ext_emit(None, "tabs.onRemoved", json!([id, {"windowId": 1, "isWindowClosing": false}]), false);
+    }
+
+    /// The tab in front changed: its badges, and whether it is a Web Store page.
+    pub fn ext_tab_selected(self: &Rc<Self>, page: &adw::TabPage) {
+        if !self.exts.borrow().is_empty() {
+            self.ext_tab_event(page, "tabs.onActivated", Value::Null);
+            self.ext_toolbar();
+        }
+        self.ext_store_page();
+    }
+
+    /// The Web Store's page for an extension says Add to Search.
+    pub fn ext_store_page(&self) {
+        let url = self.current_url();
+        let on_store = url.starts_with("https://chromewebstore.google.com/detail/") || url.starts_with("https://chrome.google.com/webstore/detail/");
+        let id = crx::store_id(&url).filter(|_| on_store);
+        let added = id.as_ref().is_some_and(|id| self.ext(id, |_| ()).is_some());
+        self.store_banner.set_revealed(id.is_some() && !added);
+    }
+
+    // ---- Manage Extensions
+
+    pub fn ext_manage(self: &Rc<Self>) {
+        let page = adw::PreferencesPage::new();
+        let add = adw::PreferencesGroup::builder().title("Add from the Chrome Web Store").description("Paste an extension's page from the Chrome Web Store, or its id.").build();
+        let entry = adw::EntryRow::builder().title("Chrome Web Store link or id").show_apply_button(true).build();
+        let b = self.clone();
+        entry.connect_apply(move |entry| match crx::store_id(&entry.text()) {
+            Some(id) => {
+                entry.set_text("");
+                b.ext_install_from_store(&id);
+            }
+            None => b.toast("That is not a Chrome Web Store extension link"),
+        });
+        add.add(&entry);
+        let store = adw::ActionRow::builder().title("Open the Chrome Web Store").activatable(true).build();
+        store.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
+        store.set_action_name(Some("win.web-store"));
+        add.add(&store);
+        let unpacked = adw::ActionRow::builder().title("Load Unpacked…").subtitle("An extension's folder, as Chrome's developer mode loads it").activatable(true).build();
+        unpacked.set_action_name(Some("win.load-unpacked"));
+        add.add(&unpacked);
+        page.add(&add);
+
+        let installed = adw::PreferencesGroup::builder().title("Installed").build();
+        let list: Vec<(String, String, String, bool, bool, bool, Option<gdk::Texture>, Option<String>)> = self.exts.borrow().iter().map(|e| (e.info.id.clone(), e.name.clone(), e.version(), e.info.enabled, e.info.path.is_some(), e.options_page().is_some(), e.action.icon.clone(), e.error.clone())).collect();
+        if list.is_empty() {
+            installed.add(&adw::ActionRow::builder().title("No extensions yet").build());
+        }
+        for (id, name, version, enabled, unpacked, options, icon, error) in list {
+            let subtitle = match (&error, unpacked) {
+                (Some(e), _) => format!("{version} · {e}"),
+                (None, true) => format!("{version} · Unpacked"),
+                (None, false) => version,
+            };
+            let row = adw::ActionRow::builder().title(&name).subtitle(&subtitle).use_markup(false).build();
+            let image = match &icon {
+                Some(t) => gtk::Image::from_paintable(Some(t)),
+                None => gtk::Image::from_icon_name("application-x-addon-symbolic"),
+            };
+            image.set_pixel_size(32);
+            row.add_prefix(&image);
+            let small = |icon: &str, tip: &str| gtk::Button::builder().icon_name(icon).tooltip_text(tip).valign(gtk::Align::Center).css_classes(["flat"]).build();
+            if options {
+                let button = small("emblem-system-symbolic", "Options");
+                button.set_action_name(Some("win.ext-do"));
+                button.set_action_target_value(Some(&format!("options/{id}").to_variant()));
+                row.add_suffix(&button);
+            }
+            if unpacked {
+                let button = small("view-refresh-symbolic", "Reload");
+                button.set_action_name(Some("win.ext-do"));
+                button.set_action_target_value(Some(&format!("reload/{id}").to_variant()));
+                row.add_suffix(&button);
+            }
+            let remove = small("user-trash-symbolic", "Remove");
+            remove.set_action_name(Some("win.ext-do"));
+            remove.set_action_target_value(Some(&format!("remove/{id}").to_variant()));
+            row.add_suffix(&remove);
+            let switch = gtk::Switch::builder().active(enabled).valign(gtk::Align::Center).tooltip_text("On").build();
+            let (b, ext_id) = (self.clone(), id.clone());
+            switch.connect_active_notify(move |s| b.ext_set_enabled(&ext_id, s.is_active()));
+            row.add_suffix(&switch);
+            installed.add(&row);
+        }
+        page.add(&installed);
+        let dialog = adw::PreferencesDialog::builder().title("Extensions").build();
+        dialog.add(&page);
+        dialog.present(Some(&self.window));
+    }
+
+    pub fn ext_open_store(self: &Rc<Self>) {
+        self.open(WEB_STORE);
+    }
+}
+
+/// Page code that adds a stylesheet, or takes the one with the same text away.
+fn css_code(css: &str, insert: bool) -> String {
+    let css = json!(css);
+    if insert {
+        format!("(()=>{{const s=document.createElement('style');s.dataset.searchExt={css};s.textContent={css};(document.head||document.documentElement).append(s)}})()")
+    } else {
+        format!("document.querySelectorAll('style').forEach(s=>{{if(s.dataset.searchExt==={css})s.remove()}})")
+    }
+}
+
+fn color_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(rgba) if rgba.len() >= 3 => Some(format!("rgba({},{},{},{})", rgba[0], rgba[1], rgba[2], rgba.get(3).and_then(|a| a.as_f64()).map_or(1.0, |a| a / 255.0))),
+        _ => None,
+    }
+}
+
+/// What a permission lets an extension do, in words; empty for what needs no asking.
+pub fn describe_permission(permission: &str) -> String {
+    match permission {
+        "tabs" | "webNavigation" => "Read your browsing history".into(),
+        "history" | "topSites" => "Read and change your browsing history".into(),
+        "bookmarks" => "Read and change your bookmarks".into(),
+        "downloads" => "Manage your downloads".into(),
+        "cookies" => "Read and change cookies".into(),
+        "nativeMessaging" => "Talk to programs on this computer".into(),
+        "notifications" => "Show notifications".into(),
+        "clipboardRead" => "Read what you copy".into(),
+        "clipboardWrite" => "Change what you copy".into(),
+        "management" => "Manage your other extensions".into(),
+        "privacy" => "Change privacy settings".into(),
+        "proxy" => "Change proxy settings".into(),
+        "browsingData" => "Clear your browsing data".into(),
+        "declarativeNetRequest" | "declarativeNetRequestWithHostAccess" => "Block content on any page".into(),
+        "webRequest" | "webRequestBlocking" => "Watch your requests to sites".into(),
+        "userScripts" => "Run user scripts on pages".into(),
+        "geolocation" => "Know your location".into(),
+        "tts" | "ttsEngine" => "Read text aloud".into(),
+        "contentSettings" => "Change site settings".into(),
+        "debugger" => "Debug pages (not available in Search)".into(),
+        p if p.contains("://") || p == "<all_urls>" => format!("Reach {p}"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_patterns() {
+        assert!(matches("<all_urls>", "https://example.com/x"));
+        assert!(matches("*://*.example.com/*", "https://a.example.com/x"));
+        assert!(matches("*://*.example.com/*", "http://example.com/"));
+        assert!(!matches("*://*.example.com/*", "https://badexample.com/"));
+        assert!(matches("https://example.com/a/*", "https://example.com/a/b"));
+        assert!(!matches("https://example.com/a/*", "https://example.com/b"));
+        assert!(!matches("*://*/*", "file:///etc/passwd"));
+        assert!(matches("file:///*", "file:///etc/passwd"));
+    }
+
+    #[test]
+    fn comments_in_manifests() {
+        let text = "{\n // a comment\n \"name\": \"a // not a comment\", /* block */ \"v\": 1 }";
+        let value: Value = serde_json::from_str(&strip_comments(text)).unwrap();
+        assert_eq!(value["name"], "a // not a comment");
+        assert_eq!(value["v"], 1);
+    }
+
+    #[test]
+    fn accelerators() {
+        assert_eq!(accelerator("Ctrl+Shift+Y").as_deref(), Some("<Control><Shift>y"));
+        assert_eq!(accelerator("Alt+Comma").as_deref(), Some("<Alt>comma"));
+        assert_eq!(accelerator("MacCtrl+F2").as_deref(), Some("<Control>F2"));
+        assert_eq!(accelerator("Ctrl+Nope"), None);
+    }
+
+    #[test]
+    fn rules_become_content_blockers() {
+        let rules = vec![
+            json!({"id": 1, "priority": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.example.com^", "resourceTypes": ["script", "image"]}}),
+            json!({"id": 2, "priority": 2, "action": {"type": "allow"}, "condition": {"urlFilter": "||ads.example.com/ok", "initiatorDomains": ["good.com"]}}),
+            json!({"id": 3, "action": {"type": "redirect"}, "condition": {"urlFilter": "x"}}),
+            json!({"id": 4, "action": {"type": "block"}, "condition": {"regexFilter": "a|b"}}),
+            json!({"id": 5, "action": {"type": "upgradeScheme"}, "condition": {"requestDomains": ["plain.com"]}}),
+        ];
+        let out = content_rules(&rules);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["action"]["type"], "block");
+        assert_eq!(out[0]["trigger"]["resource-type"], json!(["image", "script"]));
+        let filter = out[0]["trigger"]["url-filter"].as_str().unwrap();
+        assert!(filter.contains("ads\\.example\\.com"));
+        assert_eq!(out[1]["action"]["type"], "make-https");
+        assert_eq!(out[2]["action"]["type"], "ignore-previous-rules");
+        assert_eq!(out[2]["trigger"]["if-domain"], json!(["*good.com"]));
+    }
+
+    #[test]
+    fn html_gets_the_api_first() {
+        assert_eq!(with_api("<!DOCTYPE html><p>x"), "<!DOCTYPE html><script src=\"/_search/api.js\"></script><p>x");
+        assert_eq!(with_api("<p>x"), "<script src=\"/_search/api.js\"></script><p>x");
+    }
+
+    #[test]
+    fn icons_by_size() {
+        let icons = json!({"16": "a.png", "48": "b.png", "128": "c.png"});
+        assert_eq!(icon_path(&icons, 32).as_deref(), Some("b.png"));
+        assert_eq!(icon_path(&icons, 256).as_deref(), Some("c.png"));
+        assert_eq!(icon_path(&json!("x.png"), 16).as_deref(), Some("x.png"));
+    }
+}

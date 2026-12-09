@@ -9,9 +9,15 @@ description = "Search for Linux: a small, quiet WebKit browser"
 # Feature levels are what Ubuntu 24.04 ships (GTK 4.14, libadwaita 1.5).
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
-webkit = { package = "webkit6", version = "0.6" }
+webkit = { package = "webkit6", version = "0.6", features = ["v2_42"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Chrome extensions: the Web Store's packages, unpacked and their signatures checked.
+soup = { package = "soup3", version = "0.9" }
+javascriptcore = { package = "javascriptcore6", version = "0.6" }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "s"

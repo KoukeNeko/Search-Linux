@@ -2,7 +2,7 @@ name: Linux
 
 # Builds Linux/ and keeps one rolling prerelease, linux-continuous, whose
 # .deb always has the same name:
-# https://github.com/KoukeNeko/Search/releases/download/linux-continuous/search-browser_amd64.deb
+# https://github.com/KoukeNeko/Search-Linux/releases/download/linux-continuous/search-browser_amd64.deb
 
 on:
   push:

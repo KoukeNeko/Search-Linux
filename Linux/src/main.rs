@@ -2,6 +2,8 @@
 //! A GTK 4 / libadwaita window around WebKitGTK, after the Mac app.
 
 mod address;
+mod crx;
+mod extensions;
 mod shield;
 mod store;
 
@@ -22,6 +24,8 @@ const READER: &str = include_str!("reader.js");
 const NO_CANCEL: Option<&gio::Cancellable> = None;
 
 struct Tab {
+    /// What extensions call the tab.
+    id: u32,
     holder: adw::Bin,
     /// None until the tab is first looked at: a tab not yet clicked costs nothing.
     view: Option<webkit::WebView>,
@@ -29,6 +33,8 @@ struct Tab {
     private: bool,
     /// Whether the block list is on this tab's pages right now.
     shielded: bool,
+    /// Renamed by hand: the page's own title no longer replaces the name.
+    named: bool,
 }
 
 /// A line in a panel: what it says, and what it stands for.
@@ -55,6 +61,8 @@ struct Browser {
     find_status: gtk::Label,
     hide_banner: adw::Banner,
     toasts: adw::ToastOverlay,
+    /// Where a link the pointer is on goes, in the page's corner.
+    status: gtk::Label,
 
     network: webkit::NetworkSession,
     context: webkit::WebContext,
@@ -80,6 +88,17 @@ struct Browser {
     closing: Cell<bool>,
     saving: Cell<bool>,
     history_changed: Cell<bool>,
+    next_tab: Cell<u32>,
+
+    // Chrome extensions (extensions.rs).
+    exts: RefCell<Vec<extensions::Ext>>,
+    /// The message handlers each tab's content manager has, so none is registered twice.
+    ext_wired: RefCell<HashMap<webkit::UserContentManager, std::collections::HashSet<String>>>,
+    native_ports: RefCell<HashMap<String, (String, gio::Subprocess)>>,
+    ext_box: gtk::Box,
+    ext_puzzle: gtk::MenuButton,
+    side_panel: adw::Bin,
+    store_banner: adw::Banner,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -132,7 +151,7 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("About Search", "win.about")]));
+        menu.append_section(None, &menu_of(&[("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("About Search", "app.about")]));
 
         let header = adw::HeaderBar::new();
         header.pack_start(&icon_button("sidebar-show-symbolic", "Hide Sidebar", "win.fold"));
@@ -140,10 +159,17 @@ impl Browser {
         header.pack_start(&icon_button("go-next-symbolic", "Forward", "win.forward"));
         header.pack_start(&icon_button("view-refresh-symbolic", "Reload Page", "win.reload"));
         header.set_title_widget(Some(&adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field).build()));
-        header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Main Menu").primary(true).menu_model(&menu).build());
+        // Where the desktop has a menu bar of its own, the menus are there and not in the window.
+        if !global_menu_bar() {
+            header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Main Menu").primary(true).menu_model(&menu).build());
+        }
+        // Extensions pinned to the toolbar, then the puzzle with all of them.
+        let ext_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let ext_puzzle = gtk::MenuButton::builder().icon_name("application-x-addon-symbolic").tooltip_text("Extensions").build();
+        header.pack_end(&ext_box);
 
         let tab_menu = gio::Menu::new();
-        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Duplicate Tab", "win.menu-duplicate")]));
+        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep")]));
         tab_menu.append_section(None, &menu_of(&[("Close Tab", "win.menu-close")]));
         let tabs = adw::TabView::builder().menu_model(&tab_menu).build();
         let tab_bar = adw::TabBar::builder().view(&tabs).autohide(false).build();
@@ -161,15 +187,25 @@ impl Browser {
         find_bar.connect_entry(&find_entry);
 
         let hide_banner = adw::Banner::builder().title("Click what you want to hide. It stays hidden on this site.").button_label("Done").build();
+        let store_banner = adw::Banner::builder().title("This extension can be added to Search.").button_label("Add to Search").build();
 
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&tabs));
+        let status = gtk::Label::builder().visible(false).halign(gtk::Align::Start).valign(gtk::Align::End).margin_start(6).margin_bottom(6).ellipsize(pango::EllipsizeMode::Middle).max_width_chars(80).css_classes(["osd", "toolbar", "caption"]).can_target(false).build();
+        let page_area = gtk::Overlay::builder().child(&toasts).hexpand(true).build();
+        page_area.add_overlay(&status);
+        // An extension's side panel, beside the page.
+        let side_panel = adw::Bin::builder().visible(false).build();
+        let beside = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        beside.append(&page_area);
+        beside.append(&side_panel);
         let bars = adw::ToolbarView::new();
         bars.add_top_bar(&header);
         bars.add_top_bar(&tab_bar);
         bars.add_top_bar(&find_bar);
         bars.add_top_bar(&hide_banner);
-        bars.set_content(Some(&toasts));
+        bars.add_top_bar(&store_banner);
+        bars.set_content(Some(&beside));
 
         // Tabs down the left.
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["navigation-sidebar"]).build();
@@ -229,6 +265,7 @@ impl Browser {
             find_status,
             hide_banner,
             toasts,
+            status,
             network,
             context,
             web_settings,
@@ -250,13 +287,26 @@ impl Browser {
             closing: Cell::new(false),
             saving: Cell::new(false),
             history_changed: Cell::new(false),
+            next_tab: Cell::new(1),
+            exts: RefCell::default(),
+            ext_wired: RefCell::default(),
+            native_ports: RefCell::default(),
+            ext_box,
+            ext_puzzle,
+            side_panel,
+            store_banner,
         });
         browser.connect();
         browser.actions(app);
+        app.set_menubar(Some(&menubar(app)));
         browser.layout();
         browser.watch_downloads(&browser.network, false);
         browser.prepare_shield();
+        // Before the first page: the extensions' scheme must be known to the context first.
+        browser.ext_start();
         browser.restore(opening);
+        let b = browser.clone();
+        glib::timeout_add_seconds_local_once(30, move || b.ext_check_updates());
         browser
     }
 
@@ -312,7 +362,9 @@ impl Browser {
         if private {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
-        self.state.borrow_mut().insert(page.clone(), Tab { holder, view: None, url: url.into(), private, shielded: false });
+        let id = self.next_tab.replace(self.next_tab.get() + 1);
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false });
+        self.ext_tab_event(&page, "tabs.onCreated", serde_json::Value::Null);
         page
     }
 
@@ -381,14 +433,31 @@ impl Browser {
             None => builder.network_session(&self.network).build(),
         };
         content.register_script_message_handler(WORLD, Some(WORLD));
+        self.ext_attach(&content, page, private);
         self.style(&content);
+        let b = self.clone();
+        view.connect_mouse_target_changed(move |_, hit, _| {
+            let link = hit.link_uri().filter(|_| hit.context_is_link());
+            b.status.set_visible(link.is_some());
+            if let Some(link) = link {
+                b.status.set_label(&link);
+            }
+        });
+        let b = self.clone();
+        view.connect_context_menu(move |view, menu, hit| {
+            b.ext_context_menu(view, menu, hit);
+            false
+        });
 
         let (b, p) = (self.clone(), page.clone());
         content.connect_script_message_received(Some(WORLD), move |_, value| b.page_said(&p, &value.to_str()));
-        let p = page.clone();
+        let (b, p) = (self.clone(), page.clone());
         view.connect_title_notify(move |view| {
             if let Some(title) = view.title().filter(|t| !t.is_empty()) {
-                p.set_title(&title);
+                if b.tab(&p, |t| t.named) != Some(true) {
+                    p.set_title(&title);
+                }
+                b.ext_tab_event(&p, "tabs.onUpdated", serde_json::json!({"title": title.to_string()}));
             }
         });
         let (b, p) = (self.clone(), page.clone());
@@ -416,6 +485,7 @@ impl Browser {
         }
         let (b, p) = (self.clone(), page.clone());
         view.connect_load_changed(move |view, event| {
+            b.ext_load_event(&p, view, event);
             if event == webkit::LoadEvent::Finished {
                 let (url, title) = (view.uri().unwrap_or_default(), view.title().unwrap_or_default());
                 if !private && url.starts_with("http") {
@@ -469,6 +539,13 @@ impl Browser {
             }
             false
         });
+        // A page whose process went away comes back rather than staying blank.
+        let b = self.clone();
+        view.connect_web_process_terminated(move |view, reason| {
+            eprintln!("search: a page's process ended ({reason:?}): {}", view.uri().unwrap_or_default());
+            b.toast("The page stopped working and was loaded again");
+            view.reload();
+        });
         // A video gone full screen takes the whole window.
         let b = self.clone();
         view.connect_enter_fullscreen(move |_| {
@@ -506,6 +583,7 @@ impl Browser {
         }
         self.show_address(true);
         self.sync();
+        self.ext_tab_selected(&page);
         match self.view(&page) {
             Some(view) => drop(view.grab_focus()),
             None => drop(self.field.grab_focus()),
@@ -515,6 +593,48 @@ impl Browser {
 
     fn close(&self, page: &adw::TabPage) {
         self.tabs.close_page(page);
+    }
+
+    /// Every tab but the one in front, or only those after it; pinned tabs stay.
+    fn close_tabs(&self, below: bool) {
+        let Some(front) = self.current() else { return };
+        let at = self.tabs.page_position(&front);
+        for page in self.pages().into_iter().enumerate().filter(|(i, p)| p != &front && !p.is_pinned() && (!below || *i as i32 > at)).map(|(_, p)| p) {
+            self.close(&page);
+        }
+    }
+
+    /// A name of the user's own for the tab; empty gives the page's title back.
+    fn rename_tab(self: &Rc<Self>, page: &adw::TabPage) {
+        let entry = gtk::Entry::builder().text(page.title()).activates_default(true).build();
+        let dialog = adw::AlertDialog::builder().heading("Rename Tab").extra_child(&entry).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("rename", "Rename")]);
+        dialog.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("rename"));
+        dialog.set_close_response("cancel");
+        let (b, p) = (self.clone(), page.clone());
+        dialog.connect_response(Some("rename"), move |_, _| {
+            let name = entry.text().trim().to_string();
+            b.tab(&p, |t| t.named = !name.is_empty());
+            let title = if name.is_empty() { b.view(&p).and_then(|v| v.title()).map(String::from).unwrap_or_else(|| address::pretty(&b.url(&p))) } else { name };
+            p.set_title(&title);
+            b.save_soon();
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Its page and process go; the tab stays, and loads again when looked at.
+    fn sleep_tab(&self, page: &adw::TabPage) {
+        if self.current().as_ref() == Some(page) {
+            return self.toast("The tab in front can't sleep");
+        }
+        let Some((holder, Some(view))) = self.tab(page, |t| (t.holder.clone(), t.view.take())) else { return };
+        if let Some(content) = view.user_content_manager() {
+            self.ext_forget(&content);
+        }
+        self.tab(page, |t| t.shielded = false);
+        holder.set_child(gtk::Widget::NONE);
+        page.set_loading(false);
     }
 
     fn duplicate(self: &Rc<Self>, page: &adw::TabPage) {
@@ -728,6 +848,7 @@ impl Browser {
             let allow = [format!("*://{site}/*"), format!("*://*.{site}/*")];
             content.add_style_sheet(&webkit::UserStyleSheet::new(&css, webkit::UserContentInjectedFrames::TopFrame, webkit::UserStyleLevel::User, &[&allow[0], &allow[1]], &[]));
         }
+        self.ext_styles(content);
     }
 
     fn hidden_changed(&self) {
@@ -1162,6 +1283,7 @@ impl Browser {
             // Taken out of its holder, the page and its process are really gone.
             let tab = b.state.borrow_mut().remove(page);
             if let Some(tab) = tab {
+                b.ext_tab_removed(tab.id, tab.view.as_ref().and_then(|v| v.user_content_manager()));
                 tab.holder.set_child(gtk::Widget::NONE);
                 // Checked in development builds: nothing may still hold it a moment later.
                 if let Some(view) = tab.view.as_ref().filter(|_| cfg!(debug_assertions)).map(|view| view.downgrade()) {
@@ -1319,6 +1441,13 @@ impl Browser {
 
         let b = self.clone();
         self.hide_banner.connect_button_clicked(move |_| b.stop_picking());
+        let b = self.clone();
+        self.store_banner.connect_button_clicked(move |banner| {
+            if let Some(id) = crx::store_id(&b.current_url()) {
+                banner.set_revealed(false);
+                b.ext_install_from_store(&id);
+            }
+        });
 
         let b = self.clone();
         self.window.connect_close_request(move |window| {
@@ -1491,19 +1620,157 @@ impl Browser {
                 inspector.show();
             }
         });
-        action!("about", none, |b| {
+        action!("quit", ["<Ctrl>q"], |b| b.window.close());
+        action!("close-window", ["<Ctrl><Shift>w"], |b| b.window.close());
+        action!("fullscreen", ["F11"], |b| b.window.set_fullscreened(!b.window.is_fullscreen()));
+        action!("open-file", ["<Ctrl>o"], |b| {
+            let b = b.clone();
+            gtk::FileDialog::builder().title("Open File").modal(true).build().open(Some(&b.window.clone()), NO_CANCEL, move |file| {
+                if let Ok(file) = file {
+                    b.open(&file.uri());
+                }
+            });
+        });
+        action!("save-page", none, |b| {
+            let Some(view) = b.current_view() else { return };
+            let name = format!("{}.mhtml", b.current().map(|p| p.title().replace('/', "-")).unwrap_or_else(|| "Page".into()));
+            let window = b.window.clone();
+            gtk::FileDialog::builder().title("Save Page As").initial_name(name).modal(true).build().save(Some(&window), NO_CANCEL, move |file| {
+                if let Ok(file) = file {
+                    view.save_to_file(&file, webkit::SaveMode::Mhtml, NO_CANCEL, |_| {});
+                }
+            });
+        });
+        action!("copy-markdown", none, |b| {
+            let Some(page) = b.current().filter(|p| !b.url(p).is_empty()) else { return };
+            b.window.clipboard().set_text(&format!("[{}]({})", page.title().replace(['[', ']'], ""), b.url(&page)));
+            b.toast("Link copied");
+        });
+        action!("pin-tab", none, |b| {
+            if let Some(page) = b.current() {
+                b.tabs.set_page_pinned(&page, !page.is_pinned());
+                b.save_soon();
+            }
+        });
+        action!("rename-tab", none, |b| {
+            if let Some(page) = b.current() {
+                b.rename_tab(&page);
+            }
+        });
+        action!("menu-rename", none, |b| {
+            let page = b.menu_page.borrow().clone();
+            if let Some(page) = page {
+                b.rename_tab(&page);
+            }
+        });
+        action!("menu-sleep", none, |b| {
+            let page = b.menu_page.borrow().clone();
+            if let Some(page) = page {
+                b.sleep_tab(&page);
+            }
+        });
+        action!("clear-data", ["<Ctrl><Shift>Delete"], |b| {
+            let dialog = adw::AlertDialog::builder().heading("Clear Browsing Data?").body("History, cookies, site data and the cache are all removed. You will be signed out of websites. Bookmarks and open tabs stay.").build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("clear", "Clear")]);
+            dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+            dialog.set_close_response("cancel");
+            let b2 = b.clone();
+            dialog.connect_response(Some("clear"), move |_, _| {
+                b2.history.borrow_mut().clear();
+                store::write("history.json", &*b2.history.borrow());
+                b2.closed.borrow_mut().clear();
+                if let Some(manager) = b2.network.website_data_manager() {
+                    use glib::translate::{IntoGlib, ToGlibPtr};
+                    // Not in webkit6's bindings; a time span of 0 is everything.
+                    unsafe { webkit::ffi::webkit_website_data_manager_clear(manager.to_glib_none().0, webkit::WebsiteDataTypes::ALL.into_glib(), 0, std::ptr::null_mut(), None, std::ptr::null_mut()) };
+                }
+                b2.toast("Browsing data cleared");
+            });
+            dialog.present(Some(&b.window));
+        });
+        action!("close-others", none, |b| b.close_tabs(false));
+        action!("close-below", none, |b| b.close_tabs(true));
+        action!("mute", ["<Ctrl><Shift>m"], |b| {
+            if let Some(view) = b.current_view() {
+                view.set_is_muted(!view.is_muted());
+            }
+        });
+        action!("clear-history", none, |b| {
+            let dialog = adw::AlertDialog::builder().heading("Clear History?").body("Every page you have been to is forgotten. Bookmarks and open tabs stay.").build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("clear", "Clear History")]);
+            dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+            dialog.set_close_response("cancel");
+            let b2 = b.clone();
+            dialog.connect_response(Some("clear"), move |_, _| {
+                b2.history.borrow_mut().clear();
+                store::write("history.json", &*b2.history.borrow());
+            });
+            dialog.present(Some(&b.window));
+        });
+
+        // Edit: on the field when it has the cursor, on the page otherwise.
+        for (name, text_action, page_command) in [
+            ("undo", "text.undo", webkit::EDITING_COMMAND_UNDO),
+            ("redo", "text.redo", webkit::EDITING_COMMAND_REDO),
+            ("cut", "clipboard.cut", webkit::EDITING_COMMAND_CUT),
+            ("copy", "clipboard.copy", webkit::EDITING_COMMAND_COPY),
+            ("paste", "clipboard.paste", webkit::EDITING_COMMAND_PASTE),
+            ("paste-plain", "clipboard.paste", webkit::EDITING_COMMAND_PASTE_AS_PLAIN_TEXT),
+            ("select-all", "selection.select-all", webkit::EDITING_COMMAND_SELECT_ALL),
+        ] {
+            // No shortcut: the keys already do this where the cursor is.
+            add(name, &none, None, Box::new(move |b| match gtk::prelude::GtkWindowExt::focus(&b.window).filter(|w| w.is::<gtk::Text>()) {
+                Some(text) => drop(text.activate_action(text_action, None)),
+                None => {
+                    if let Some(view) = b.current_view() {
+                        view.execute_editing_command(page_command);
+                    }
+                }
+            }));
+        }
+
+        action!("extensions", none, |b| b.ext_manage());
+        action!("web-store", none, |b| b.ext_open_store());
+        action!("load-unpacked", none, |b| b.ext_load_unpacked());
+        for (name, run) in [
+            ("ext-command", Browser::ext_command as fn(&Rc<Browser>, &str)),
+            ("ext-do", Browser::ext_do),
+            ("ext-menu", Browser::ext_menu_clicked),
+        ] {
+            let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            let b = self.clone();
+            action.connect_activate(move |_, target| {
+                if let Some(target) = target.and_then(|t| t.get::<String>()) {
+                    run(&b, &target);
+                }
+            });
+            self.window.add_action(&action);
+        }
+        // A notification's buttons reach the program, not a window.
+        let notified = gio::SimpleAction::new("ext-notification", Some(glib::VariantTy::STRING));
+        let b = self.clone();
+        notified.connect_activate(move |_, target| {
+            if let Some(target) = target.and_then(|t| t.get::<String>()) {
+                b.ext_notification(&target);
+            }
+        });
+        app.add_action(&notified);
+        // The menu bar's program menu shows About for this.
+        let about = gio::SimpleAction::new("about", None);
+        let b = self.clone();
+        about.connect_activate(move |_, _| {
             adw::AboutDialog::builder()
                 .application_name("Search")
                 .application_icon(APP_ID)
                 .version(env!("CARGO_PKG_VERSION"))
                 .developer_name("Office Commun")
                 .comments("A small, fast, quiet web browser. This is the unofficial Linux port, on WebKitGTK.")
-                .website("https://github.com/KoukeNeko/Search")
+                .website("https://github.com/KoukeNeko/Search-Linux")
                 .license_type(gtk::License::MitX11)
                 .build()
                 .present(Some(&b.window));
         });
-        action!("quit", ["<Ctrl>q"], |b| b.window.close());
+        app.add_action(&about);
 
         // The tab a menu was opened on, rather than the one in front.
         action!("menu-pin", none, false, |b| {
@@ -1555,8 +1822,80 @@ impl Browser {
     }
 }
 
+/// Whether the desktop shows programs' menus in a menu bar of its own, as Nekoland does.
+fn global_menu_bar() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("nekoland")))
+}
+
+/// The menus, as the Mac app's menu bar has them. Each item shows its shortcut.
+fn menubar(app: &adw::Application) -> gio::Menu {
+    let menu = |sections: &[&[(&str, &str)]]| {
+        let menu = gio::Menu::new();
+        for section in sections {
+            let part = gio::Menu::new();
+            for (label, action) in *section {
+                let item = gio::MenuItem::new(Some(label), Some(action));
+                if let Some(accel) = app.accels_for_action(action).first() {
+                    item.set_attribute_value("accel", Some(&accel.to_variant()));
+                }
+                part.append_item(&item);
+            }
+            menu.append_section(None, &part);
+        }
+        menu
+    };
+    let bar = gio::Menu::new();
+    bar.append_submenu(
+        Some("File"),
+        &menu(&[
+            &[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
+            &[("Open Address…", "win.address"), ("Open File…", "win.open-file")],
+            &[("Close Tab", "win.close-tab"), ("Close Window", "win.close-window")],
+            &[("Save Page As…", "win.save-page"), ("Print…", "win.print")],
+        ]),
+    );
+    bar.append_submenu(
+        Some("Edit"),
+        &menu(&[
+            &[("Undo", "win.undo"), ("Redo", "win.redo")],
+            &[("Cut", "win.cut"), ("Copy", "win.copy"), ("Paste", "win.paste"), ("Paste and Match Style", "win.paste-plain"), ("Select All", "win.select-all")],
+            &[("Copy Address", "win.copy-address"), ("Copy as Markdown Link", "win.copy-markdown")],
+            &[("Find…", "win.find"), ("Find Next", "win.find-next"), ("Find Previous", "win.find-previous")],
+        ]),
+    );
+    let view = menu(&[
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")],
+        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader")],
+        &[("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
+        &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],
+    ]);
+    let engines = gio::Menu::new();
+    for (id, name, _) in address::ENGINES {
+        engines.append(Some(name), Some(&format!("win.engine::{id}")));
+    }
+    let more = gio::Menu::new();
+    more.append_submenu(Some("Search Engine"), &engines);
+    view.append_section(None, &more);
+    view.append_section(None, &menu(&[&[("Web Inspector", "win.inspector")], &[("Full Screen", "win.fullscreen")]]));
+    bar.append_submenu(Some("View"), &view);
+    bar.append_submenu(
+        Some("Tabs"),
+        &menu(&[
+            &[("Back", "win.back"), ("Forward", "win.forward")],
+            &[("Show Next Tab", "win.next-tab"), ("Show Previous Tab", "win.previous-tab"), ("Search Tabs…", "win.switch-tab")],
+            &[("Pin Tab", "win.pin-tab"), ("Rename Tab…", "win.rename-tab"), ("Duplicate Tab", "win.duplicate-tab"), ("Paste and Go", "win.paste-go")],
+            &[("Close Other Tabs", "win.close-others"), ("Close Tabs Below", "win.close-below"), ("Mute Tab", "win.mute")],
+        ]),
+    );
+    bar.append_submenu(Some("Bookmarks"), &menu(&[&[("Add This Page", "win.bookmark"), ("Show Bookmarks…", "win.bookmarks")]]));
+    bar.append_submenu(Some("History"), &menu(&[&[("Show History…", "win.history"), ("Downloads…", "win.downloads")], &[("Clear History…", "win.clear-history"), ("Clear Browsing Data…", "win.clear-data")]]));
+    bar.append_submenu(Some("Extensions"), &menu(&[&[("Manage Extensions…", "win.extensions")], &[("Chrome Web Store", "win.web-store"), ("Load Unpacked…", "win.load-unpacked")]]));
+    bar
+}
+
 fn main() -> glib::ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::HANDLES_OPEN).build();
+    // --gapplication-app-id runs a second Search beside the first, as for trying a build.
+    let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::CAN_OVERRIDE_APP_ID).build();
     let browser: Rc<RefCell<Option<Rc<Browser>>>> = Rc::default();
     let window = move |app: &adw::Application, opening: bool| -> Rc<Browser> {
         let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening)).clone();

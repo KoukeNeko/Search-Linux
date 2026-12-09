@@ -22,7 +22,7 @@ Maintainer: KoukeNeko <KoukeNeko@users.noreply.github.com>
 Depends: libwebkitgtk-6.0-4, libadwaita-1-0 (>= 1.5), libgtk-4-1 (>= 4.12)
 Section: web
 Priority: optional
-Homepage: https://github.com/KoukeNeko/Search
+Homepage: https://github.com/KoukeNeko/Search-Linux
 Description: Search, a small, fast, quiet web browser
  One field, tabs down the left, nothing in the way. The unofficial Linux
  port of Search by Office Commun, on WebKitGTK.

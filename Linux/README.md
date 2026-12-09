@@ -9,7 +9,7 @@ This is an unofficial port. It is not made or supported by Office Commun, who ma
 On amd64. It is built and tested on Ubuntu 26.04. It uses nothing newer than GTK 4.12, libadwaita 1.5 and WebKitGTK 6.0, so Ubuntu 24.04 and Debian 13 should run it too, but nobody has tried.
 
 ```sh
-curl -LO https://github.com/KoukeNeko/Search/releases/download/linux-continuous/search-browser_amd64.deb
+curl -LO https://github.com/KoukeNeko/Search-Linux/releases/download/linux-continuous/search-browser_amd64.deb
 sudo apt install ./search-browser_amd64.deb
 ```
 
@@ -18,14 +18,17 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 ## What it does
 
 - **One field.** Type an address and you go there; type words and you search. It finishes addresses from your own history and bookmarks, and nothing you type is sent anywhere until you press Return.
-- **Tabs down the left, or across the top.** `Ctrl+Shift+S` switches, `Ctrl+S` folds them away. Right-click a tab to pin it, duplicate it or close it; a pinned tab stays put until it is unpinned or closed from that menu. `Ctrl+K` lists your open tabs by name.
+- **Chrome extensions.** Add one from the Chrome Web Store: open its page and press Add to Search, or paste its link in Extensions. Search downloads the package, checks the developer's signature against the extension's id, and asks before adding it, with what it will be able to do. Load Unpacked runs an extension from its folder, as Chrome's developer mode does. Extensions get their toolbar button and popup, pinned beside the field or in the puzzle menu, their options page, background page or service worker, content scripts and styles, context-menu items, keyboard commands, notifications, storage, messages and ports, alarms, cookies, tabs, scripting and user scripts, side panels, offscreen documents, native messaging hosts installed for Chrome or Chromium, and `declarativeNetRequest`, whose block, allow and upgrade rules become WebKit content blockers. Web Store extensions are kept up to date. What WebKit can't give an extension it is told plainly: `webRequest` sees no requests, redirect and header rules are skipped, and messages reach content scripts in a tab's top frame only.
+- **A menu bar.** On a desktop with a global menu bar, as Nekoland, the menus are there and not in the window: File, Edit, View, Tabs, Bookmarks, History and Extensions, each item with its shortcut, as the Mac app's. Elsewhere they stay in the window's menu.
+- **Tabs down the left, or across the top.** `Ctrl+Shift+S` switches, `Ctrl+S` folds them away. Right-click a tab to pin, rename, duplicate, put to sleep or close it; a pinned tab stays put until it is unpinned or closed from that menu. `Ctrl+K` lists your open tabs by name. Close Other Tabs and Close Tabs Below are in the Tabs menu, and `Ctrl+Shift+M` mutes a tab.
 - **Last session's tabs come back, and cost nothing until you click them.** A tab you have not looked at yet has no web view and no process, and a tab you close gives its process back at once. The same goes for a link you middle-click or Ctrl-click: it waits in a tab of its own and loads when you go to it.
 - **Private tabs.** `Ctrl+Shift+N`. Each has its own cookie jar, is left out of the history and the session, and leaves nothing behind when it closes; what you hide on a page there is not remembered either.
 - **An ad blocker that runs before the page.** The Mac app's list of trackers and ad networks, compiled once by WebKit and enforced in its networking. On by default; switch it off for a site in the menu, under Block Ads on This Site.
 - **Reading mode.** `Ctrl+Shift+R` strips a page down to the article; again brings the page back.
 - **Hide anything, for good.** `Ctrl+Shift+H`, then click a cookie banner or an overlay. It is still gone on that site next time, before the page draws. `Ctrl+Shift+U` lists what is hidden on the site and brings things back.
 - **Find on page.** `Ctrl+F`.
-- **Bookmarks, history, downloads.** Each a searchable panel. Downloads go to your Downloads folder.
+- **Bookmarks, history, downloads.** Each a searchable panel. Downloads go to your Downloads folder. Clear History and Clear Browsing Data (`Ctrl+Shift+Delete`) are in the History menu.
+- **Where a link goes,** in the page's corner while the pointer is on it. Save Page As keeps a page as one `.mhtml` file; Open File (`Ctrl+O`) opens one from disk; Copy as Markdown Link copies `[title](address)`.
 - **Light or dark,** following the system; pages follow too.
 
 ## Keyboard
@@ -38,6 +41,7 @@ The Mac app's shortcuts, with Ctrl where it has ⌘.
 | `Ctrl+Shift+S` tabs down the left or across the top · `Ctrl+S` fold the tabs away · `Ctrl+Shift+N` private tab | `Ctrl+Shift+R` reading mode · `Ctrl+Shift+H` hide something · `Ctrl+Shift+U` what is hidden here |
 | `Ctrl+F` find · `Ctrl+D` duplicate tab · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+B` bookmark this page · `Ctrl+Shift+O` bookmarks · `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
 | `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin · `Ctrl++` `Ctrl+-` `Ctrl+0` zoom | `Ctrl+P` print · `Ctrl+Shift+I` WebKit's Web Inspector · `Ctrl+Q` quit |
+| `Ctrl+O` open file · `Ctrl+Shift+W` close window · `F11` full screen | `Ctrl+Shift+M` mute tab · `Ctrl+Shift+Delete` clear browsing data |
 
 `Esc` in the field puts the page's address back.
 
@@ -47,7 +51,7 @@ Left out of this port, on purpose or for now:
 
 - Sync with iCloud, and Handoff.
 - Passwords: no keychain, no passkeys, no import from other browsers.
-- Chrome extensions.
+- Chrome themes, and the parts of extensions WebKit has no hook for (see above).
 - The Mac app's own DevTools. WebKit's Web Inspector is there instead.
 - Self-update. The package manager, or downloading the `.deb` again, updates it.
 - The AI engine, page summaries and questions.
@@ -64,7 +68,8 @@ Bookmarks here are a flat list, not folders. Reading mode is a small article fin
 |---|---|
 | Open tabs, history, bookmarks, hidden elements, downloads, settings | Small JSON files in `~/.local/share/search/`: `session.json`, `history.json`, `bookmarks.json`, `hidden.json`, `downloads.json`, `settings.json` |
 | Cookies and site data | WebKit's own store, in `~/.local/share/search/webkit/` |
-| The compiled block list | `~/.local/share/search/filters/` |
+| Extensions | From the Web Store in `~/.local/share/search/Extensions/`, what they keep in `~/.local/share/search/extensions/`, the list in `extensions.json` |
+| The compiled block lists | `~/.local/share/search/filters/` |
 | Cache | `~/.cache/search/` |
 | Anything else | Nowhere. There is no server, no account and no telemetry. |
 
@@ -92,6 +97,9 @@ Rust with the `gtk4`, `libadwaita` and `webkit6` crates, and `serde` for the JSO
 - `src/address.rs`: whether what you typed is a place or words (the Mac app's `Address.swift`).
 - `src/shield.rs`: the block list, as WebKit content-blocker rules (the Mac app's `Shield.swift`).
 - `src/store.rs`: the JSON files.
+- `src/extensions.rs`: the extension host: `chrome-extension://`, background pages, content scripts, the chrome.* calls, the toolbar and the Extensions window.
+- `src/ext_api.js`: chrome.* as extensions call it, run in each of an extension's pages and content-script worlds.
+- `src/crx.rs`: the Web Store's CRX3 packages, their signatures checked before anything is unpacked (the Mac app's `Crx.swift`).
 - `src/pick.js`, `src/reader.js`: hiding an element, and reading mode. Both run in a script world of their own, out of the page's reach.
 
 ## License
