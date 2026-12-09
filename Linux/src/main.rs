@@ -220,6 +220,7 @@ impl Browser {
         }
         let space_items = menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space")]);
         space_items.append_submenu(Some("Colour"), &colours);
+        space_items.append_item(&gio::MenuItem::new(Some("Sites for This Space…"), Some("win.space-sites")));
         space_items.append_item(&gio::MenuItem::new(Some("Delete Space…"), Some("win.delete-space")));
         spaces_all.append_section(None, &space_items);
         menu.insert_submenu(1, Some("Spaces"), &spaces_all);
@@ -658,7 +659,15 @@ impl Browser {
         });
         // A page asking for a new window gets a tab beside it, in the same session.
         let (b, p) = (self.clone(), page.clone());
-        view.connect_create(move |opener, _| {
+        view.connect_create(move |opener, action| {
+            // A link clicked into a new tab may belong to another space; a window a script opens
+            // ("Sign in with…") needs its opener and stays.
+            let url = action.request().and_then(|r| r.uri()).filter(|_| action.navigation_type() == webkit::NavigationType::LinkClicked);
+            if let Some(url) = url.filter(|u| !private && b.routed(u).is_some()) {
+                let b = b.clone();
+                glib::idle_add_local_once(move || b.open_routed(&url));
+                return None;
+            }
             let page = b.add_page("", None, private, Some(&p));
             let view = b.make_view(&page, private, Some(opener));
             let holder = b.tab(&page, |t| {
@@ -702,9 +711,14 @@ impl Browser {
                     return true;
                 }
                 if let Some(url) = action.request().and_then(|r| r.uri()).filter(|_| link && (control || action.mouse_button() == 2)) {
+                    decision.ignore();
+                    if !private && b.routed(&url).is_some() {
+                        let b = b.clone();
+                        glib::idle_add_local_once(move || b.open_routed(&url));
+                        return true;
+                    }
                     b.add_page(&url, None, private, Some(&p));
                     b.save_soon();
-                    decision.ignore();
                     return true;
                 }
             }
@@ -1899,6 +1913,7 @@ impl Browser {
         });
         action!("new-space", none, |b| b.new_space());
         action!("rename-space", none, |b| b.rename_space());
+        action!("space-sites", none, |b| b.edit_space_sites());
         action!("delete-space", none, |b| b.delete_space());
         action!("new-profile", none, |b| b.new_profile());
         let here = match store::profile() {
@@ -2372,7 +2387,7 @@ fn main() -> glib::ExitCode {
     app.connect_open(move |app, files, _| {
         let b = window(app, true);
         for file in files {
-            b.open(&file.uri());
+            b.open_routed(&file.uri());
         }
     });
     app.run_with_args(&args)

@@ -356,6 +356,9 @@ pub struct Space {
     /// Which of spaces::COLOURS washes its window; 0 none.
     #[serde(default)]
     pub colour: usize,
+    /// Sites whose links open in this space (spaces.rs), "notion.so".
+    #[serde(default)]
+    pub sites: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]

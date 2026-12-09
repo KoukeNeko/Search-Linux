@@ -23,7 +23,79 @@ fn wash_css() -> String {
     css
 }
 
+/// What was typed as a site a space keeps (the Mac's SpaceRoutes): "https://www.Notion.so/x",
+/// "notion.so" and "*.notion.so" are all notion.so; None for anything that isn't a host.
+pub fn site(typed: &str) -> Option<String> {
+    let text = typed.trim().to_lowercase();
+    let text = text.strip_prefix("*.").unwrap_or(&text);
+    if text.is_empty() {
+        return None;
+    }
+    let text = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    clean(&gtk::glib::Uri::parse(&text, gtk::glib::UriFlags::NONE).ok()?.host()?)
+}
+
+fn clean(host: &str) -> Option<String> {
+    let host = host.to_lowercase();
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    let host = host.strip_prefix("www.").filter(|h| h.contains('.')).unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_alphanumeric() || "-.:".contains(c)) {
+        return None;
+    }
+    // An IPv6 address as it is; a name has no empty label, and one with no dot is only localhost.
+    (host.contains(':') || (host.split('.').all(|l| !l.is_empty()) && (host.contains('.') || host == "localhost"))).then(|| host.to_string())
+}
+
+/// The space an http(s) address goes to: the one whose site is its host or a domain of it,
+/// the longest such site when more than one is.
+pub fn space_for(url: &str, spaces: &[store::Space]) -> Option<usize> {
+    let uri = gtk::glib::Uri::parse(url, gtk::glib::UriFlags::NONE).ok()?;
+    if !matches!(uri.scheme().as_str(), "http" | "https") {
+        return None;
+    }
+    let host = clean(&uri.host()?)?;
+    let sites = spaces.iter().enumerate().flat_map(|(i, s)| s.sites.iter().map(move |site| (i, site)));
+    sites.filter(|(_, site)| host == **site || (!host.contains(':') && host.ends_with(&format!(".{site}")))).max_by_key(|(_, site)| site.len()).map(|(i, _)| i)
+}
+
 impl Browser {
+    /// Another space whose sites name this link, which it should open in; None to stay.
+    pub fn routed(&self, url: &str) -> Option<usize> {
+        let spaces = self.spaces.borrow();
+        space_for(url, &spaces.list).filter(|&to| to != spaces.current)
+    }
+
+    /// A link opened in its space, the window switched to it (the Mac's SpaceRoutes); here if no
+    /// space names it. Called after a page's own callbacks, since switching closes this space's tabs.
+    pub fn open_routed(self: &Rc<Self>, url: &str) {
+        if let Some(to) = self.routed(url) {
+            self.switch_space(to);
+        }
+        self.open(url);
+    }
+
+    /// The sites whose links come to this space.
+    pub fn edit_space_sites(self: &Rc<Self>) {
+        let text = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| s.sites.join("\n")).unwrap_or_default();
+        self.text_dialog("Sites for This Space", "Links to these sites and their subdomains open in this space: from other programs, and the links a page opens in a new tab. One a line, such as notion.so.", &text, |b, text| {
+            let mut sites: Vec<String> = text.lines().filter_map(site).collect();
+            sites.dedup();
+            {
+                let mut spaces = b.spaces.borrow_mut();
+                let current = spaces.current;
+                // A site goes to one space: taken from any other that had it.
+                for (i, space) in spaces.list.iter_mut().enumerate() {
+                    if i == current {
+                        space.sites = sites.clone();
+                    } else {
+                        space.sites.retain(|s| !sites.contains(s));
+                    }
+                }
+            }
+            b.spaces_changed();
+        });
+    }
+
     /// The space's colour on the window, as it is now and in the desktop's light or dark.
     pub fn wash(&self) {
         WASH.with(|wash| {
@@ -229,5 +301,26 @@ impl Browser {
             b.spaces_changed();
         });
         dialog.present(Some(&self.window));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes() {
+        assert_eq!(site("https://www.Notion.so/x").as_deref(), Some("notion.so"));
+        assert_eq!(site("*.notion.so").as_deref(), Some("notion.so"));
+        assert_eq!(site("localhost:8765").as_deref(), Some("localhost"));
+        assert_eq!(site("intranet"), None);
+        assert_eq!(site("a b"), None);
+        let space = |sites: &[&str]| store::Space { sites: sites.iter().map(|s| s.to_string()).collect(), ..store::Space::default() };
+        let list = [space(&[]), space(&["github.com"]), space(&["gist.github.com"])];
+        assert_eq!(space_for("https://github.com/rust-lang", &list), Some(1));
+        assert_eq!(space_for("https://api.github.com/", &list), Some(1));
+        assert_eq!(space_for("https://gist.github.com/x", &list), Some(2));
+        assert_eq!(space_for("https://notgithub.com/", &list), None);
+        assert_eq!(space_for("file:///github.com", &list), None);
     }
 }
