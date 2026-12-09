@@ -126,6 +126,9 @@ pub struct Entry {
     /// When the tab was last looked at (seconds), so time left alone goes on counting while Search is quit.
     #[serde(default)]
     pub touched: u64,
+    /// The folder a pinned tab is in, among the pinned rows (the Mac's PinFolders).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -226,6 +229,8 @@ pub struct Settings {
     pub privacy_signal: bool,
     /// Keys you chose for a command: (action, keys), "" for none.
     pub shortcuts: Vec<(String, String)>,
+    /// Folders of pinned tabs drawn folded in the sidebar.
+    pub folded_folders: Vec<String>,
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -270,6 +275,7 @@ impl Default for Settings {
             home_theme: String::new(),
             privacy_signal: true,
             shortcuts: vec![],
+            folded_folders: vec![],
         }
     }
 }

@@ -1,0 +1,199 @@
+//! Folders among the pinned tabs (the Mac's PinFolders, as Arc's pinned list has them): a
+//! pinned tab may be in a named folder, drawn in the sidebar under the folder's line, which a
+//! click folds and opens. Which folder is the tab's own, kept with it in session.json; which
+//! folders are folded, in settings.json. A folder's tabs stay side by side in the row.
+//! shortcut: one level of folders, and no dragging into one; nested and dropped-in folders when asked.
+
+use crate::Browser;
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+thread_local! {
+    /// The tab line of a row showing its folded folder's line instead.
+    static ASIDE: RefCell<HashMap<gtk::ListBoxRow, gtk::Widget>> = RefCell::default();
+}
+
+impl Browser {
+    fn folder_at(&self, index: i32) -> String {
+        let page = u32::try_from(index).ok().and_then(|i| self.tabs.pages().item(i)).and_downcast::<adw::TabPage>();
+        page.filter(adw::TabPage::is_pinned).and_then(|p| self.tab(&p, |t| t.folder.clone())).unwrap_or_default()
+    }
+
+    fn is_front(&self, index: i32) -> bool {
+        self.tabs.selected_page().is_some_and(|p| self.tabs.page_position(&p) == index)
+    }
+
+    fn folded(&self, folder: &str) -> bool {
+        self.settings.borrow().folded_folders.iter().any(|f| f == folder)
+    }
+
+    /// The sidebar's folder lines, and its folded tabs hidden but for the one in front.
+    pub fn folders_setup(self: &Rc<Self>) {
+        let b = self.clone();
+        self.list.set_header_func(move |row, before| {
+            let folder = b.folder_at(row.index());
+            let was = before.map(|r| b.folder_at(r.index())).unwrap_or_default();
+            // Folded, a folder's first row holds the folder's line in place of its tab, kept aside
+            // until the folder opens; the others are filtered out.
+            let head = !folder.is_empty() && folder != was && b.folded(&folder) && !b.is_front(row.index());
+            row.set_activatable(!head);
+            row.set_selectable(!head);
+            if head {
+                if let Some(tab) = row.child().filter(|c| !c.has_css_class("folder-line")) {
+                    ASIDE.with_borrow_mut(|aside| aside.insert(row.clone(), tab));
+                }
+                row.set_child(Some(&b.folder_line(&folder)));
+                return row.set_header(gtk::Widget::NONE);
+            }
+            if let Some(tab) = ASIDE.with_borrow_mut(|aside| aside.remove(row)) {
+                row.set_child(Some(&tab));
+            }
+            // A folder's tabs sit in from its line; a line under the last of them.
+            if let Some(line) = row.child() {
+                line.set_margin_start(if folder.is_empty() { 0 } else { 18 });
+            }
+            row.set_header(match (folder.is_empty(), folder == was) {
+                (false, false) => Some(b.folder_line(&folder)),
+                (true, false) => Some(gtk::Separator::builder().margin_start(10).margin_end(10).margin_top(4).margin_bottom(4).build().upcast()),
+                _ => None,
+            }.as_ref());
+        });
+        let b = self.clone();
+        self.list.set_filter_func(move |row| {
+            let folder = b.folder_at(row.index());
+            folder.is_empty() || !b.folded(&folder) || b.is_front(row.index()) || b.folder_at(row.index() - 1) != folder
+        });
+        let b = self.clone();
+        self.tabs.connect_selected_page_notify(move |_| b.folders_changed());
+        let b = self.clone();
+        self.tabs.pages().connect_items_changed(move |_, _, _, _| b.folders_changed());
+    }
+
+    pub fn folders_changed(&self) {
+        self.list.invalidate_headers();
+        self.list.invalidate_filter();
+    }
+
+    /// A folder's line: a click folds it or opens it; a right-click renames or removes it.
+    fn folder_line(self: &Rc<Self>, folder: &str) -> gtk::Widget {
+        let folded = self.folded(folder);
+        let line = gtk::Box::builder().spacing(8).margin_start(10).margin_end(10).margin_top(6).margin_bottom(2).build();
+        line.append(&gtk::Image::from_icon_name(if folded { "pan-end-symbolic" } else { "pan-down-symbolic" }));
+        line.append(&gtk::Image::from_icon_name("folder-symbolic"));
+        line.append(&gtk::Label::builder().label(folder).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["heading"]).build());
+        // Focus going into a row picks that row's tab: a click on the line keeps it where it is.
+        let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line"]).focus_on_click(false).tooltip_text(if folded { "Open folder" } else { "Fold folder" }).build();
+        let (b, name) = (self.clone(), folder.to_string());
+        button.connect_clicked(move |_| {
+            {
+                let mut s = b.settings.borrow_mut();
+                if s.folded_folders.contains(&name) {
+                    s.folded_folders.retain(|f| *f != name);
+                } else {
+                    s.folded_folders.push(name.clone());
+                }
+            }
+            b.save_settings();
+            // Once the click is over: the row it was on is a tab again after, and the list
+            // would take the rest of this click as picking it.
+            let b = b.clone();
+            glib::idle_add_local_once(move || b.folders_changed());
+        });
+        let menu = gio::Menu::new();
+        for (label, action) in [("Rename Folder…", "win.rename-folder"), ("Remove Folder", "win.remove-folder")] {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some(action), Some(&folder.to_variant()));
+            menu.append_item(&item);
+        }
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let b2 = button.clone();
+        click.connect_pressed(move |gesture, _, x, y| {
+            // Not the tab menu of the row the line sits in when folded.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            let popover = gtk::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&b2);
+            popover.set_has_arrow(false);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.connect_closed(|p| {
+                let p = p.clone();
+                glib::idle_add_local_once(move || p.unparent());
+            });
+            popover.popup();
+        });
+        button.add_controller(click);
+        button.upcast()
+    }
+
+    /// Puts a tab in a folder, pinned, beside the folder's other tabs; empty takes it out.
+    pub fn put_in_folder(self: &Rc<Self>, page: &adw::TabPage, folder: &str) {
+        let folder = folder.trim().to_string();
+        if !folder.is_empty() && !page.is_pinned() {
+            self.tabs.set_page_pinned(page, true);
+        }
+        self.tab(page, |t| t.folder.clone_from(&folder));
+        let last = self.pages().iter().filter(|p| *p != page && p.is_pinned() && self.tab(p, |t| t.folder == folder).unwrap_or(false)).map(|p| self.tabs.page_position(p)).max();
+        if let (false, Some(last)) = (folder.is_empty(), last) {
+            let at = self.tabs.page_position(page);
+            self.tabs.reorder_page(page, if at < last { last } else { last + 1 });
+        }
+        self.folders_changed();
+        self.save_soon();
+    }
+
+    /// The tab a menu was opened on, into a folder named in a dialog (an existing one's name puts it there).
+    pub fn ask_folder(self: &Rc<Self>, page: adw::TabPage) {
+        let now = self.tab(&page, |t| t.folder.clone()).filter(|_| page.is_pinned()).unwrap_or_default();
+        let mut names: Vec<String> = self.pages().iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(p, |t| t.folder.clone())).filter(|f| !f.is_empty()).collect();
+        names.dedup();
+        let body = if names.is_empty() { "The tab is pinned, in a folder of that name. Leave it empty to take it out of one.".to_string() } else { format!("Folders: {}. Leave it empty to take it out of one.", names.join(", ")) };
+        let entry = gtk::Entry::builder().text(&now).activates_default(true).build();
+        let dialog = adw::AlertDialog::builder().heading("Move to Folder").body(body).extra_child(&entry).focus_widget(&entry).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "Move")]);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("ok"));
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("ok"), move |_, _| b.put_in_folder(&page, &entry.text()));
+        dialog.present(Some(&self.window));
+    }
+
+    pub fn rename_folder(self: &Rc<Self>, old: String) {
+        let entry = gtk::Entry::builder().text(&old).activates_default(true).build();
+        let dialog = adw::AlertDialog::builder().heading("Rename Folder").extra_child(&entry).focus_widget(&entry).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "Rename")]);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("ok"));
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("ok"), move |_, _| {
+            let new = entry.text().trim().to_string();
+            if !new.is_empty() {
+                b.refolder(&old, &new);
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Every tab of folder `old` into `new`; empty: out of folders, still pinned.
+    pub fn refolder(&self, old: &str, new: &str) {
+        for page in self.pages() {
+            self.tab(&page, |t| {
+                if t.folder == old {
+                    t.folder = new.to_string();
+                }
+            });
+        }
+        {
+            let mut s = self.settings.borrow_mut();
+            let was = s.folded_folders.contains(&old.to_string());
+            s.folded_folders.retain(|f| f != old);
+            if was && !new.is_empty() {
+                s.folded_folders.push(new.to_string());
+            }
+        }
+        self.save_settings();
+        self.folders_changed();
+        self.save();
+    }
+}

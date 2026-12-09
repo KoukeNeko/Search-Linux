@@ -7,6 +7,7 @@ mod crx;
 mod extensions;
 mod extras;
 mod filters;
+mod folders;
 mod fuzzy;
 mod home;
 mod omni;
@@ -65,6 +66,8 @@ struct Tab {
     named: bool,
     /// When it was last in front, for sleeping when idle (extras.rs).
     seen: u64,
+    /// The folder a pinned tab is in (folders.rs); empty for none.
+    folder: String,
 }
 
 /// A line in a panel: what it says, and what it stands for.
@@ -230,7 +233,7 @@ impl Browser {
         header.pack_end(&ext_box);
 
         let tab_menu = gio::Menu::new();
-        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep"), ("Show Beside This Tab", "win.menu-split")]));
+        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep"), ("Show Beside This Tab", "win.menu-split"), ("Move to Folder…", "win.menu-folder")]));
         tab_menu.append_section(None, &menu_of(&[("Close Tab", "win.menu-close")]));
         let tabs = adw::TabView::builder().menu_model(&tab_menu).build();
         let tab_bar = adw::TabBar::builder().view(&tabs).autohide(false).build();
@@ -466,7 +469,7 @@ impl Browser {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
         let id = self.next_tab.replace(self.next_tab.get() + 1);
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now() });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new() });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -1450,7 +1453,7 @@ impl Browser {
         let mut session = store::Session { tabs: Vec::new(), active: -1 };
         let front = self.current();
         for page in self.pages() {
-            let Some((url, private, touched)) = self.tab(&page, |t| (t.url.clone(), t.private, t.seen)) else { continue };
+            let Some((url, private, touched, folder)) = self.tab(&page, |t| (t.url.clone(), t.private, t.seen, t.folder.clone())) else { continue };
             // Private tabs are never written down.
             if private || url.is_empty() {
                 continue;
@@ -1462,7 +1465,8 @@ impl Browser {
             }
             let title = page.title().to_string();
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
-            session.tabs.push(store::Entry { url, title, pin, touched });
+            let folder = if pin.is_some() { folder } else { String::new() };
+            session.tabs.push(store::Entry { url, title, pin, touched, folder });
         }
         session
     }
@@ -1510,6 +1514,9 @@ impl Browser {
                 if entry.touched > 0 {
                     self.tab(&page, |t| t.seen = entry.touched);
                 }
+                if entry.pin.is_some() && !entry.folder.is_empty() {
+                    self.tab(&page, |t| t.folder.clone_from(&entry.folder));
+                }
                 page
             })
             .collect();
@@ -1531,7 +1538,7 @@ impl Browser {
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0 });
+                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0, folder: String::new() });
             }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop
@@ -1572,6 +1579,7 @@ impl Browser {
 
         // The row of tabs down the left is the same row, drawn as a list; a tab dragged from it onto the page splits.
         self.split_on_drop(&self.tabs);
+        self.folders_setup();
         let b = self.clone();
         self.list.bind_model(Some(&self.tabs.pages()), move |object| {
             let page = object.downcast_ref::<adw::TabPage>().expect("a tab").clone();
@@ -2110,6 +2118,25 @@ impl Browser {
                 b.save_soon();
             }
         });
+        action!("menu-folder", none, |b| {
+            let page = b.menu_page.borrow().clone();
+            if let Some(page) = page {
+                b.ask_folder(page);
+            }
+        });
+        for (name, remove) in [("rename-folder", false), ("remove-folder", true)] {
+            let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            let b = self.clone();
+            action.connect_activate(move |_, folder| {
+                let Some(folder) = folder.and_then(|f| f.get::<String>()) else { return };
+                if remove {
+                    b.refolder(&folder, "");
+                } else {
+                    b.rename_folder(folder);
+                }
+            });
+            self.window.add_action(&action);
+        }
         action!("menu-duplicate", none, |b| {
             let page = b.menu_page.borrow().clone();
             if let Some(page) = page {
