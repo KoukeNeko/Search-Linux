@@ -108,6 +108,33 @@ impl Browser {
         });
     }
 
+    /// Your details for forms, as Contacts' "My Card" gives them on the Mac.
+    fn edit_me_card(self: &Rc<Self>) {
+        let mut card = self.settings.borrow().me_card.clone();
+        card.street = card.street.replace('\n', ", ");
+        let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
+        let rows: Vec<adw::EntryRow> = [("Name", &card.name), ("Company", &card.organization), ("Email", &card.email), ("Phone", &card.tel), ("Street", &card.street), ("City", &card.city), ("State or region", &card.region), ("Postal code", &card.postal), ("Country", &card.country)]
+            .into_iter()
+            .map(|(title, value)| {
+                let row = adw::EntryRow::builder().title(title).text(value.as_str()).build();
+                list.append(&row);
+                row
+            })
+            .collect();
+        let dialog = adw::AlertDialog::builder().heading("Your Card").body("Offered under a form's boxes, and put in only when you pick it. A second street line goes after a comma.").extra_child(&list).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        let b = self.clone();
+        dialog.connect_response(Some("save"), move |_, _| {
+            let text: Vec<String> = rows.iter().map(|r| r.text().trim().to_string()).collect();
+            // "1 Main St, Apt 2" is two lines of the street.
+            let street = text[4].split(',').map(str::trim).collect::<Vec<_>>().join("\n");
+            b.settings.borrow_mut().me_card = crate::store::MeCard { name: text[0].clone(), organization: text[1].clone(), email: text[2].clone(), tel: text[3].clone(), street, city: text[5].clone(), region: text[6].clone(), postal: text[7].clone(), country: text[8].clone() };
+            b.save_settings();
+        });
+        dialog.present(Some(&self.window));
+    }
+
     fn edit_keywords(self: &Rc<Self>) {
         let text: String = self.settings.borrow().keywords.iter().map(|(k, t)| format!("{k} {t}\n")).collect();
         self.text_dialog("Keywords", "A word, a space, and an address with %s where the rest goes. \"yt cats\" then searches YouTube:\nyt https://www.youtube.com/results?search_query=%s", &text, |b, text| {
@@ -282,7 +309,8 @@ impl Browser {
         let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
         privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
-        privacy.add(&group("Passwords", &[offer.upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
+        let card = self.open_row("Your card…", "Offered under a form's name, email, phone and address boxes", |b| b.edit_me_card());
+        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(),Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
         let agents = self.switch("Let coding agents use Search", "Each asks you first, then works only in tabs of its own. search-mcp connects them", s.agents, |b, on| {
             b.settings.borrow_mut().agents = on;
             b.agents_listen(on);

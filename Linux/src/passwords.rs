@@ -30,14 +30,23 @@ impl Browser {
 
     /// What logins.js says: a page with a password field, a sign-in sent, or the caret in a sign-in box.
     pub fn login_said(self: &Rc<Self>, page: &adw::TabPage, said: &serde_json::Value) {
-        // An agent's tab is never offered your logins, nor offers to keep one.
-        if !self.settings.borrow().offer_passwords || self.tab(page, |t| t.private) != Some(false) || crate::agent::is_agents(page) {
+        // An agent's tab is never offered your logins or your card, nor offers to keep a login.
+        if self.tab(page, |t| t.private) != Some(false) || crate::agent::is_agents(page) {
             return;
         }
         let Some(view) = self.view(page) else { return };
+        if let Some(spot) = said.get("card") {
+            return self.card_under(&view, spot);
+        }
+        if said.get("accounts").is_some_and(|s| s.is_null()) {
+            if let Some((old, _)) = ACCOUNTS.take() {
+                old.popdown();
+            }
+            return;
+        }
         // Where the page is now, not where the message said it was.
         let Some(site) = view.uri().and_then(|u| secrets::origin(&u)) else { return };
-        if let Some(spot) = said.get("accounts") {
+        if let Some(spot) = said.get("accounts").filter(|_| self.settings.borrow().offer_passwords) {
             return self.accounts(&view, site, spot);
         }
         if let Some(at) = said["accounts_pick"].as_i64() {
@@ -48,6 +57,9 @@ impl Browser {
                     row.activate();
                 }
             }
+            return;
+        }
+        if !self.settings.borrow().offer_passwords {
             return;
         }
         if said["wants_login"] == true {
@@ -76,56 +88,87 @@ impl Browser {
     /// only then is that one password read, unlocking the keyring if it has to.
     /// ↓ ↑ in the box pick a line, Return fills it (logins.js), the caret staying in the box.
     fn accounts(self: &Rc<Self>, view: &webkit::WebView, site: String, spot: &serde_json::Value) {
-        if let Some((old, _)) = ACCOUNTS.take() {
-            old.popdown();
-        }
-        let asked = ASKED.get().wrapping_add(1);
-        ASKED.set(asked);
-        let zoom = view.zoom_level();
-        let at = |key: &str| (spot[key].as_f64().unwrap_or(0.0) * zoom).round() as i32;
-        if !spot.is_object() || at("w") < 1 {
-            return;
-        }
-        let rect = gdk::Rectangle::new(at("x"), at("y"), at("w"), at("h"));
-        let (b, view) = (self.clone(), view.clone());
+        let asked = Self::asked_anew();
+        let (b, view, spot) = (self.clone(), view.clone(), spot.clone());
         secrets::list(move |logins| {
             let mine: Vec<_> = logins.into_iter().filter(|l| l.site == site).collect();
             // Still on the site, and nothing else asked for since.
-            if mine.is_empty() || view.uri().and_then(|u| secrets::origin(&u)).as_deref() != Some(site.as_str()) || ASKED.get() != asked {
+            if view.uri().and_then(|u| secrets::origin(&u)).as_deref() != Some(site.as_str()) || ASKED.get() != asked {
                 return;
             }
             let host = site.split("://").nth(1).unwrap_or(&site).to_string();
-            let mine_count = mine.len();
-            let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
-            for login in &mine {
-                let line = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_top(2).margin_bottom(2).build();
-                line.append(&gtk::Label::builder().label(if login.user.is_empty() { "No user name" } else { &login.user }).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build());
-                line.append(&gtk::Label::builder().label(&host).xalign(0.0).css_classes(["caption", "dim-label"]).build());
-                list.append(&line);
-            }
-            let scroll = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(240).build();
-            let popover = gtk::Popover::builder().child(&scroll).autohide(false).has_arrow(false).position(gtk::PositionType::Bottom).pointing_to(&rect).build();
-            popover.set_size_request(rect.width().clamp(220, 360), -1);
-            popover.set_parent(&view);
-            popover.connect_closed(|p| {
-                let p = p.clone();
-                glib::idle_add_local_once(move || p.unparent());
-            });
-            let (p, view2) = (popover.clone(), view.clone());
-            list.connect_row_activated(move |_, row| {
-                p.popdown();
-                ACCOUNTS.take();
-                let Some(login) = mine.get(row.index() as usize) else { return };
+            let rows: Vec<_> = mine.iter().map(|l| (if l.user.is_empty() { "No user name".to_string() } else { l.user.clone() }, host.clone())).collect();
+            let view2 = view.clone();
+            Self::hang(&view, &spot, &rows, move |i| {
+                let Some(login) = mine.get(i) else { return };
                 let (b, view, user) = (b.clone(), view2.clone(), login.user.clone());
                 secrets::password(&login.item, move |password| match password {
                     Some(password) => Self::fill_login(&view, &user, &password),
                     None => b.toast("The keyring stayed locked"),
                 });
             });
-            popover.popup();
-            view.evaluate_javascript(&format!("window.__searchAccounts && window.__searchAccounts({})", mine_count), Some(WORLD), None, NO_CANCEL, |_| {});
-            ACCOUNTS.set(Some((popover, list)));
         });
+    }
+
+    /// Whatever hangs under a box goes; what comes next is the newest asked for.
+    fn asked_anew() -> u32 {
+        if let Some((old, _)) = ACCOUNTS.take() {
+            old.popdown();
+        }
+        let asked = ASKED.get().wrapping_add(1);
+        ASKED.set(asked);
+        asked
+    }
+
+    /// Your card under a box a form asks your details in (the Mac's MeCard): what the box takes
+    /// on the line, with the rest beside it; picked, the form's empty boxes that take a part of it
+    /// get it. Nothing of it goes into the page before that.
+    fn card_under(&self, view: &webkit::WebView, spot: &serde_json::Value) {
+        Self::asked_anew();
+        let fields = self.settings.borrow().me_card.fields();
+        let kind = spot["kind"].as_str().unwrap_or("");
+        let shown = |k: &str| fields.get(k).and_then(|v| v.as_str()).map(|v| v.replace('\n', ", "));
+        let Some(title) = shown(if kind == "country" { "country-name" } else { kind }) else { return };
+        let detail = [shown("name"), shown("email")].into_iter().flatten().find(|d| *d != title).unwrap_or_else(|| "Your card".into());
+        let (view2, fill) = (view.clone(), serde_json::Value::Object(fields).to_string());
+        Self::hang(view, spot, &[(title, detail)], move |_| {
+            view2.evaluate_javascript(&format!("window.__searchCardFill && window.__searchCardFill({fill})"), Some(WORLD), None, NO_CANCEL, |_| {});
+        });
+    }
+
+    /// A list under the box at `spot` (the page's CSS pixels): a line and a dimmer one under it
+    /// for each row; a click on one, or ↓ ↑ and Return in the box (logins.js), picks it.
+    fn hang(view: &webkit::WebView, spot: &serde_json::Value, rows: &[(String, String)], pick: impl Fn(usize) + 'static) {
+        let zoom = view.zoom_level();
+        let at = |key: &str| (spot[key].as_f64().unwrap_or(0.0) * zoom).round() as i32;
+        if rows.is_empty() || !spot.is_object() || at("w") < 1 {
+            return;
+        }
+        let rect = gdk::Rectangle::new(at("x"), at("y"), at("w"), at("h"));
+        let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
+        for (title, detail) in rows {
+            let line = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_top(2).margin_bottom(2).build();
+            line.append(&gtk::Label::builder().label(title).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build());
+            line.append(&gtk::Label::builder().label(detail).xalign(0.0).ellipsize(pango::EllipsizeMode::End).css_classes(["caption", "dim-label"]).build());
+            list.append(&line);
+        }
+        let scroll = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(240).build();
+        let popover = gtk::Popover::builder().child(&scroll).autohide(false).has_arrow(false).position(gtk::PositionType::Bottom).pointing_to(&rect).build();
+        popover.set_size_request(rect.width().clamp(220, 360), -1);
+        popover.set_parent(view);
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        let p = popover.clone();
+        list.connect_row_activated(move |_, row| {
+            p.popdown();
+            ACCOUNTS.take();
+            pick(row.index() as usize);
+        });
+        popover.popup();
+        view.evaluate_javascript(&format!("window.__searchAccounts && window.__searchAccounts({})", rows.len()), Some(WORLD), None, NO_CANCEL, |_| {});
+        ACCOUNTS.set(Some((popover, list)));
     }
 
     fn offer_to_save(self: &Rc<Self>,site: String, user: String, password: String) {

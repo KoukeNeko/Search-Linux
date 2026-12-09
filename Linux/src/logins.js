@@ -45,12 +45,53 @@
   // another kind takes them away.
   // ↓ ↑ pick a line of them and Return fills it, the caret staying in the box: how many lines
   // there are is told back by Search (__searchAccounts), never what they say.
-  let shown = false, lines = 0, at = -1;
+  // A box of a form your card fills (name, email, phone, address) has your card under it the same
+  // way (the Mac's MeCard): what kind of box it is, by its autocomplete or what it is called.
+  let shown = false, lines = 0, at = -1, box = null;
   const signIn = (el) => el instanceof HTMLInputElement && (el.type === "password" || passwords().some((p) => userFor(p) === el));
-  const hide = () => { lines = 0; at = -1; if (shown) { shown = false; post({ accounts: null }); } };
+  const KINDS = [["email", /e-?mail/], ["tel", /phone|^tel|mobile/], ["given-name", /(first|given|fore).?name|fname/],
+    ["family-name", /(last|family|sur).?name|lname/], ["organization", /company|organi[sz]ation|business/],
+    ["address-line2", /address.?(line)?.?2|apt|suite|unit/], ["address-line1", /street|address/],
+    ["address-level2", /city|town|locality|suburb/], ["address-level1", /state|province|region|county|prefecture/],
+    ["postal-code", /zip|postal|postcode/], ["country", /country/], ["name", /name/]];
+  const CARD = new Set(KINDS.map((k) => k[0]).concat(["additional-name", "street-address", "country-name", "tel-national"]));
+  const kind = (el) => {
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) || el.disabled || el.readOnly) return null;
+    if (/^(password|hidden|search|checkbox|radio|submit|button|reset|image|file|range|color|date|number)$/.test(el.type)) return null;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter((w) => !/^(section-|shipping|billing|home|work|mobile|fax|pager)/.test(w)).pop();
+    if (ac === "off" || ac === "username" || /^(cc-|one-time|new-password|current-password)/.test(ac || "")) return null;
+    if (ac && CARD.has(ac)) return ac;
+    if (el.type === "email") return "email";
+    if (el.type === "tel") return "tel";
+    const said = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.labels && el.labels[0] ? el.labels[0].innerText : ""].join(" ").toLowerCase();
+    if (/zip|postal|postcode/.test(said)) return "postal-code"; // before "code", which is a coupon's or a check's
+    if (/user|login|search|captcha|code|coupon/.test(said)) return null;
+    const found = KINDS.find((k) => k[1].test(said));
+    return found ? found[0] : null;
+  };
+  const hide = () => { lines = 0; at = -1; box = null; if (shown) { shown = false; post({ accounts: null }); } };
   window.__searchAccounts = (n) => { lines = n; at = -1; };
+  // Your card's lines put into the visible, empty boxes of that box's form that take them.
+  window.__searchCardFill = (fields) => {
+    const root = (box && box.form) || document;
+    for (const el of root.querySelectorAll("input, select, textarea")) {
+      const k = kind(el), v = k && (k === "country" && el.tagName !== "SELECT" ? fields["country-name"] || fields.country : fields[k]);
+      const r = el.getBoundingClientRect();
+      if (!v || (el.value && el !== box) || !(r.width || r.height)) continue;
+      if (el.tagName === "SELECT") {
+        const want = [v, fields["country-name"] || ""].map((w) => w.toLowerCase());
+        const opt = [...el.options].find((o) => want.includes(o.value.toLowerCase()) || want.includes(o.label.trim().toLowerCase()));
+        if (!opt) continue;
+        el.value = opt.value;
+      } else {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, k === "street-address" || el.tagName === "TEXTAREA" ? v : v.replace(/\n/g, ", "));
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  };
   document.addEventListener("keydown", (e) => {
-    if (!shown || !lines || !signIn(e.target) || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!shown || !lines || e.target !== box || e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") at = (at + (e.key === "ArrowDown" ? 1 : lines - 1) + (at < 0 && e.key === "ArrowUp" ? 1 : 0)) % lines;
     else if (e.key === "Escape") return hide();
     else if (!(e.key === "Enter" && at >= 0)) return;
@@ -59,12 +100,16 @@
     post({ accounts_pick: at, fill: e.key === "Enter" });
   }, true);
   document.addEventListener("focusin", (e) => {
-    if (!signIn(e.target)) return hide();
+    const login = signIn(e.target), k = login ? null : kind(e.target);
+    if (!login && !k) return hide();
     const r = e.target.getBoundingClientRect();
     shown = true;
-    post({ accounts: { x: r.left, y: r.top, w: r.width, h: r.height } });
+    lines = 0;
+    box = e.target;
+    const spot = { x: r.left, y: r.top, w: r.width, h: r.height };
+    post(login ? { accounts: spot } : { card: Object.assign(spot, { kind: k }) });
   }, true);
-  document.addEventListener("input", (e) => { if (signIn(e.target)) hide(); }, true);
+  document.addEventListener("input", (e) => { if (e.target === box) hide(); }, true);
   addEventListener("scroll", hide, true);
   addEventListener("pagehide", hide);
   const ask = () => passwords().length > 0 && (post({ wants_login: true }), true);

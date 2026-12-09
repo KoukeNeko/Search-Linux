@@ -85,10 +85,10 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 
 | Mac | Linux |
 |---|---|
-| `Forms`, `Vault`, `Passwords`, `Accounts`, `TypedPassword` | Here: offer to save on sign-in, fill next time, list, copy and remove, in the desktop's keyring through the Secret Service (`secrets.rs`, `passwords.rs`, `logins.js`). The caret in a sign-in box hangs the site's accounts under it, name and site, drawn by Search so the names never enter the page; a click, or ↓ ↑ and Return from the box itself, fills the form, reading only that password. Passkeys and your contact card: not yet. |
+| `Forms`, `Vault`, `Passwords`, `Accounts`, `TypedPassword` | Here: offer to save on sign-in, fill next time, list, copy and remove, in the desktop's keyring through the Secret Service (`secrets.rs`, `passwords.rs`, `logins.js`). The caret in a sign-in box hangs the site's accounts under it, name and site, drawn by Search so the names never enter the page; a click, or ↓ ↑ and Return from the box itself, fills the form, reading only that password. A box of an address form hangs your card under it the same way (below). Passkeys: not yet. |
 | `ApplePasswords`, `ApplePasswordsOffer`, `ApplePasswordsProtocol`, `ApplePasswordsSettings`, `AppleKeeper` | Not possible: Apple's Passwords app. |
 | `Passkeys` | Not possible in WebKitGTK 2.42. |
-| `Cards`, `CardsUI`, `MeCard`, `EmailTypo` | Not yet. |
+| `Cards`, `CardsUI`, `MeCard`, `EmailTypo` | `MeCard` here: Linux has no Contacts card, so "Your card…" in Settings › Privacy keeps name, company, email, phone, address and country (`store::MeCard`). The caret in a box that takes one (by its autocomplete, or what it is called) hangs the card under it, drawn by Search; a click or ↓ and Return fills every empty, visible box of that form, selects too (`logins.js`, `passwords.rs`). Not in private or agent tabs. `EmailTypo` only checks the Mac app's own newsletter field: not applicable. Payment cards (`Cards`, `CardsUI`): not yet. |
 
 ## Extensions
 

@@ -238,6 +238,46 @@ pub struct Settings {
     pub home_solid: String,
     pub home_picture: String,
     pub home_intensity: f64,
+    /// Your own details, offered under a form's boxes (passwords.rs); empty, never offered.
+    pub me_card: MeCard,
+}
+
+/// What Contacts' "My Card" gives the Mac app, kept here as you write it.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct MeCard {
+    pub name: String,
+    pub organization: String,
+    pub email: String,
+    pub tel: String,
+    pub street: String,
+    pub city: String,
+    pub region: String,
+    pub postal: String,
+    pub country: String,
+}
+
+impl MeCard {
+    /// Everything for a form, by kind as autocomplete names it.
+    pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let name = self.name.trim();
+        let (given, family) = name.rsplit_once(' ').map_or((name, ""), |(g, f)| (g.trim(), f.trim()));
+        let lines: Vec<&str> = self.street.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        // The number without its country's code, for a box that asks for it so.
+        let national = self.tel.trim().strip_prefix('+').and_then(|t| t.split_once([' ', '-', '.'])).map_or(self.tel.trim(), |(_, rest)| rest.trim());
+        let line2 = lines.get(1..).map(|l| l.join(", ")).unwrap_or_default();
+        [
+            ("name", name), ("given-name", given), ("family-name", family), ("organization", self.organization.trim()),
+            ("email", self.email.trim()), ("tel", self.tel.trim()), ("tel-national", national),
+            ("street-address", lines.join("\n").as_str()), ("address-line1", lines.first().copied().unwrap_or("")), ("address-line2", line2.as_str()),
+            ("address-level2", self.city.trim()), ("address-level1", self.region.trim()), ("postal-code", self.postal.trim()),
+            ("country", self.country.trim()), ("country-name", self.country.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.to_string(), v.into()))
+        .collect()
+    }
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -287,6 +327,7 @@ impl Default for Settings {
             home_solid: "#E8DFD0".into(),
             home_picture: String::new(),
             home_intensity: 1.0,
+            me_card: MeCard::default(),
         }
     }
 }
