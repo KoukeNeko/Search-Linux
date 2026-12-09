@@ -87,6 +87,48 @@
   }
   const event = (name) => events.get(name) || new Event(name);
 
+  // ---- An extension's own fetch to a site it may reach goes through Search, which sends the
+  // site's cookies with it as Chrome does (WebKit counts it cross-site). Search answers "pass"
+  // for anything else, and WebKit's fetch runs. The body comes in pieces, so a stream stays one.
+  if (!content && typeof globalThis.fetch === "function") {
+    const own = globalThis.fetch.bind(globalThis);
+    let fetches = 0;
+    const toBase64 = (bytes) => {
+      let text = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      return btoa(text);
+    };
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (!/^https?:/.test(request.url) || request.credentials === "omit") return own(input, init);
+      const name = `fetch:${++fetches}`;
+      const body = /^(GET|HEAD)$/.test(request.method) ? null : toBase64(new Uint8Array(await request.clone().arrayBuffer()));
+      let pipe;
+      const stream = new ReadableStream({ start: (c) => (pipe = c) });
+      const heard = (kind, data) => {
+        if (kind === "chunk") return pipe.enqueue(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)));
+        events.delete(name);
+        kind === "end" ? pipe.close() : pipe.error(new TypeError(data));
+      };
+      event(name).addListener(heard);
+      let head;
+      try {
+        head = await send("net.fetch", [{ n: name, url: request.url, method: request.method, headers: [...request.headers], body }]);
+      } catch (error) {
+        events.delete(name);
+        throw new TypeError(`Failed to fetch: ${error.message}`);
+      }
+      if (head.pass) {
+        events.delete(name);
+        return own(input, init);
+      }
+      const bodiless = request.method === "HEAD" || [204, 205, 304].includes(head.status);
+      const response = new Response(bodiless ? null : stream, { status: head.status, statusText: head.statusText, headers: head.headers });
+      Object.defineProperty(response, "url", { value: head.url });
+      return response;
+    };
+  }
+
   // ---- Messages and ports
 
   const ports = new Map();

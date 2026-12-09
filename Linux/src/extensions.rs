@@ -1185,6 +1185,90 @@ impl Browser {
         self.ext_ask(self.ext_places(&id, false), message, move |reply| answer(Ok(reply.unwrap_or(Value::Null))));
     }
 
+    /// An extension's own fetch to a site it may reach, sent with the site's cookies, Lax and Strict
+    /// alike, as Chrome sends them for a granted host (the Mac's ExtensionFetch): WebKit counts it
+    /// cross-site and leaves them out, so a signed-in site answers "Log in". The answer's head is the
+    /// reply, its body follows in pieces as it arrives, so a stream of server-sent events stays one.
+    /// {pass: true} for anything else, and WebKit's own fetch runs.
+    // shortcut: no Origin header is sent, and an abort stops the reading page, not the request.
+    fn ext_fetch(self: &Rc<Self>, id: &str, ctx: &Ctx, ask: &Value, reply: Reply) {
+        let pass = || json!({"pass": true});
+        let allowed: Rc<Vec<String>> = Rc::new(self.ext(id, |e| host_patterns(&e.manifest).into_iter().chain(e.info.granted.iter().cloned()).collect()).unwrap_or_default());
+        let reaches = {
+            let allowed = allowed.clone();
+            move |u: &str| (u.starts_with("https://") || u.starts_with("http://")) && allowed.iter().any(|p| matches(p, u))
+        };
+        let (url, name) = (ask["url"].as_str().unwrap_or(""), ask["n"].as_str().unwrap_or(""));
+        let Some((view, world)) = self.view_of_ctx(id, ctx).filter(|_| reaches(url) && name.starts_with("fetch:")) else { return reply(Ok(pass())) };
+        let (Ok(message), Some(cookies)) = (soup::Message::new(ask["method"].as_str().unwrap_or("GET"), url), self.network.cookie_manager()) else { return reply(Ok(pass())) };
+        let Some(headers) = message.request_headers() else { return reply(Ok(pass())) };
+        for pair in ask["headers"].as_array().into_iter().flatten() {
+            if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
+                if !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("host") {
+                    headers.append(k, v);
+                }
+            }
+        }
+        if let Some(agent) = WebViewExt::settings(&view).and_then(|s| s.user_agent()) {
+            headers.replace("User-Agent", &agent);
+        }
+        if let Some(body) = ask["body"].as_str() {
+            message.set_request_body_from_bytes(None, Some(&glib::Bytes::from_owned(glib::base64_decode(body))));
+        }
+        // Every hop of a redirect must be one it may reach, or the fetch fails.
+        let cancel = gio::Cancellable::new();
+        message.connect_restarted(glib::clone!(#[strong] cancel, move |m| {
+            if !m.uri().is_some_and(|u| reaches(&u.to_string())) {
+                cancel.cancel();
+            }
+        }));
+        let (b, name) = (self.clone(), name.to_string());
+        cookies.clone().cookies(url, NO_CANCEL, move |found| {
+            let sent: Vec<String> = found.unwrap_or_default().iter_mut().filter_map(|c| Some(format!("{}={}", c.name()?, c.value()?))).collect();
+            if !sent.is_empty() {
+                headers.replace("Cookie", &sent.join("; "));
+            }
+            let session = crate::proxy::session();
+            session.clone().send_async(&message.clone(), glib::Priority::DEFAULT, Some(&cancel), move |result| {
+                let _session = session;
+                let stream = match result {
+                    Ok(stream) => stream,
+                    Err(e) => return reply(Err(e.message().to_string())),
+                };
+                let mut head = vec![];
+                if let Some(answer) = message.response_headers() {
+                    answer.foreach(|k, v| {
+                        head.push(json!([k, v]));
+                        if k.eq_ignore_ascii_case("set-cookie") {
+                            if let Some(mut cookie) = message.uri().and_then(|u| soup::Cookie::parse(v, Some(&u))) {
+                                cookies.add_cookie(&mut cookie, NO_CANCEL, |_| {});
+                            }
+                        }
+                    });
+                }
+                let url = message.uri().map(|u| u.to_string()).unwrap_or_default();
+                reply(Ok(json!({"status": glib::translate::IntoGlib::into_glib(message.status()), "statusText": message.reason_phrase().unwrap_or_default().as_str(),"headers": head, "url": url})));
+                b.ext_fetch_body(stream, (view, world), name);
+            });
+        });
+    }
+
+    /// A fetch's body, a piece at a time, to the page that asked: "chunk", then "end" or "error".
+    fn ext_fetch_body(self: &Rc<Self>, stream: gio::InputStream, place: (webkit::WebView, Option<String>), name: String) {
+        let b = self.clone();
+        stream.clone().read_bytes_async(64 << 10, glib::Priority::DEFAULT, NO_CANCEL, move |read| {
+            let (kind, data) = match &read {
+                Ok(bytes) if !bytes.is_empty() => ("chunk", glib::base64_encode(bytes).to_string()),
+                Ok(_) => ("end", String::new()),
+                Err(e) => ("error", e.message().to_string()),
+            };
+            b.ext_ask(vec![place.clone()], json!({"event": name, "args": [kind, data]}), |_| {});
+            if kind == "chunk" {
+                b.ext_fetch_body(stream, place, name);
+            }
+        });
+    }
+
     /// Everything of an extension's that hears its events: background and pages, and
     /// with `content`, its content scripts on every tab.
     fn ext_places(&self, id: &str, content: bool) -> Vec<(webkit::WebView, Option<String>)> {
@@ -2051,6 +2135,7 @@ impl Browser {
                     _ => Value::Null,
                 }));
             }
+            "net.fetch" => self.ext_fetch(id, &ctx, &arg(0), reply),
             c if c.starts_with("proxy.") && !self.ext(id, |e| e.has("proxy")).unwrap_or(false) => reply(Err(format!("{c} needs the \"proxy\" permission"))),
             "proxy.get" => reply(Ok(crate::proxy::extension_get(id))),
             "proxy.set" => reply(crate::proxy::extension_set(id, &arg(0)["value"]).map(|()| Value::Null)),
