@@ -10,7 +10,7 @@ const LOGINS: &str = include_str!("logins.js");
 
 thread_local! {
     /// The list of accounts hanging from a sign-in box, while it shows.
-    static ACCOUNTS: RefCell<Option<gtk::Popover>> = RefCell::default();
+    static ACCOUNTS: RefCell<Option<(gtk::Popover, gtk::ListBox)>> = RefCell::default();
     /// Each time the caret moves, so a list read for a box the caret has left is never shown.
     static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -40,6 +40,16 @@ impl Browser {
         if let Some(spot) = said.get("accounts") {
             return self.accounts(&view, site, spot);
         }
+        if let Some(at) = said["accounts_pick"].as_i64() {
+            let list = ACCOUNTS.with_borrow(|a| a.as_ref().map(|(_, list)| list.clone()));
+            if let Some((list, row)) = list.and_then(|l| l.row_at_index(at as i32).map(|r| (l, r))) {
+                list.select_row(Some(&row));
+                if said["fill"] == true {
+                    row.activate();
+                }
+            }
+            return;
+        }
         if said["wants_login"] == true {
             secrets::find_unlocked(&site.clone(), move |found| {
                 // Still on the site it was asked for.
@@ -64,9 +74,9 @@ impl Browser {
     /// The accounts kept for the site, under the box at `spot` (the page's CSS pixels; null: none),
     /// one line each, the name and the site under it (the Mac's AccountList). A click fills the form;
     /// only then is that one password read, unlocking the keyring if it has to.
-    /// shortcut: no ↓ ↑ Return from the keyboard; the field keeps the caret and Ctrl+Shift+L still fills.
+    /// ↓ ↑ in the box pick a line, Return fills it (logins.js), the caret staying in the box.
     fn accounts(self: &Rc<Self>, view: &webkit::WebView, site: String, spot: &serde_json::Value) {
-        if let Some(old) = ACCOUNTS.take() {
+        if let Some((old, _)) = ACCOUNTS.take() {
             old.popdown();
         }
         let asked = ASKED.get().wrapping_add(1);
@@ -85,6 +95,7 @@ impl Browser {
                 return;
             }
             let host = site.split("://").nth(1).unwrap_or(&site).to_string();
+            let mine_count = mine.len();
             let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
             for login in &mine {
                 let line = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_top(2).margin_bottom(2).build();
@@ -112,7 +123,8 @@ impl Browser {
                 });
             });
             popover.popup();
-            ACCOUNTS.set(Some(popover));
+            view.evaluate_javascript(&format!("window.__searchAccounts && window.__searchAccounts({})", mine_count), Some(WORLD), None, NO_CANCEL, |_| {});
+            ACCOUNTS.set(Some((popover, list)));
         });
     }
 

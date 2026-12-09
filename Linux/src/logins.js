@@ -43,9 +43,21 @@
   // The accounts kept for the site hang under the sign-in box the caret is in: Search draws them,
   // so their names never enter the page. Told where the box is; typing, scrolling or a box of
   // another kind takes them away.
-  let shown = false;
+  // ↓ ↑ pick a line of them and Return fills it, the caret staying in the box: how many lines
+  // there are is told back by Search (__searchAccounts), never what they say.
+  let shown = false, lines = 0, at = -1;
   const signIn = (el) => el instanceof HTMLInputElement && (el.type === "password" || passwords().some((p) => userFor(p) === el));
-  const hide = () => { if (shown) { shown = false; post({ accounts: null }); } };
+  const hide = () => { lines = 0; at = -1; if (shown) { shown = false; post({ accounts: null }); } };
+  window.__searchAccounts = (n) => { lines = n; at = -1; };
+  document.addEventListener("keydown", (e) => {
+    if (!shown || !lines || !signIn(e.target) || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") at = (at + (e.key === "ArrowDown" ? 1 : lines - 1) + (at < 0 && e.key === "ArrowUp" ? 1 : 0)) % lines;
+    else if (e.key === "Escape") return hide();
+    else if (!(e.key === "Enter" && at >= 0)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    post({ accounts_pick: at, fill: e.key === "Enter" });
+  }, true);
   document.addEventListener("focusin", (e) => {
     if (!signIn(e.target)) return hide();
     const r = e.target.getBoundingClientRect();

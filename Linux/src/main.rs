@@ -1083,7 +1083,7 @@ impl Browser {
     fn page_said(self: &Rc<Self>, page: &adw::TabPage, text: &str) {
         let Ok(said) = serde_json::from_str::<serde_json::Value>(text) else { return };
         // logins.js.
-        if said.get("login").is_some() || said.get("wants_login").is_some() || said.get("accounts").is_some() {
+        if said.get("login").is_some() || said.get("wants_login").is_some() || said.get("accounts").is_some() || said.get("accounts_pick").is_some() {
             return self.login_said(page, &said);
         }
         // keys.js.
