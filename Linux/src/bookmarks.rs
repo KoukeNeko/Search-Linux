@@ -116,13 +116,17 @@ impl Browser {
             let b = b.clone();
             file.load_contents_async(NO_CANCEL, move |loaded| {
                 let Ok((bytes, _)) = loaded else { return b.toast("The file couldn't be read") };
-                b.add_bookmarks(import(&String::from_utf8_lossy(&bytes)), vec![], "the file");
+                b.add_bookmarks(import(&String::from_utf8_lossy(&bytes)), vec![], &[], "the file");
             });
         });
     }
 
-    /// What isn't here yet goes in, said in a toast; pages already in history are visited more.
-    fn add_bookmarks(&self, found: Vec<Bookmark>, visits: Vec<store::Visit>, from: &str) {
+    /// What isn't here yet goes in, said in a toast; pages already in history are visited more, and
+    /// another browser's open tabs come asleep at the end of this space, as on the Mac.
+    fn add_bookmarks(&self, found: Vec<Bookmark>, visits: Vec<store::Visit>, tabs: &[(String, String)], from: &str) {
+        for (url, title) in tabs {
+            self.add_page(url, Some(title), false, None);
+        }
         let pages = store::merge_history(&mut self.history.borrow_mut(), visits);
         if pages > 0 {
             self.history_changed.set(true);
@@ -139,12 +143,16 @@ impl Browser {
             marks.len() - before
         };
         self.bookmarks_changed();
-        self.toast(&match (added, pages) {
-            (0, 0) => format!("Nothing new in {from}"),
-            (1, 0) => "1 bookmark imported".to_string(),
-            (n, 0) => format!("{n} bookmarks imported"),
-            (0, p) => format!("{p} pages of history imported"),
-            (n, p) => format!("{n} bookmarks and {p} pages of history imported"),
+        let count = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let parts: Vec<String> = [count(added, "bookmark", "bookmarks"), count(pages, "page of history", "pages of history"), count(tabs.len(), "open tab", "open tabs")].into_iter().flatten().collect();
+        self.toast(&match parts.split_last() {
+            None => format!("Nothing new in {from}"),
+            Some((last, [])) => format!("{last} imported"),
+            Some((last, rest)) => format!("{} and {last} imported", rest.join(", ")),
         });
     }
 
@@ -155,25 +163,31 @@ impl Browser {
             return self.toast("No other browser's bookmarks or history were found");
         }
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let dialog = adw::AlertDialog::builder().heading("Import").body("Bookmarks and history from another browser on this computer, all its profiles. What is here already isn't added twice.").extra_child(&list).build();
+        let dialog = adw::AlertDialog::builder().heading("Import").body("Bookmarks, history and open tabs from another browser on this computer, all its profiles. What is here already isn't added twice; the tabs come asleep at the end of this space.").extra_child(&list).build();
         dialog.add_response("cancel", "Cancel");
-        for (name, marks, files) in found {
-            let count = match marks.len() {
-                0 => String::new(),
-                1 => "1 bookmark".to_string(),
-                n => format!("{n} bookmarks"),
-            };
-            let what = match (count.is_empty(), files.is_empty()) {
-                (_, true) => count,
-                (true, false) => "History".to_string(),
-                (false, false) => format!("{count} and history"),
-            };
-            let row = adw::ActionRow::builder().title(name.as_str()).subtitle(what).activatable(true).build();
+        for found in found {
+            let mut what: Vec<String> = vec![];
+            match found.marks.len() {
+                0 => {}
+                1 => what.push("1 bookmark".into()),
+                n => what.push(format!("{n} bookmarks")),
+            }
+            if !found.files.is_empty() {
+                what.push("history".into());
+            }
+            match found.tabs.len() {
+                0 => {}
+                1 => what.push("1 open tab".into()),
+                n => what.push(format!("{n} open tabs")),
+            }
+            let what = what.join(", ");
+            let what = what[..1].to_uppercase() + &what[1..];
+            let row = adw::ActionRow::builder().title(found.name.as_str()).subtitle(what).activatable(true).build();
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let (b, d) = (self.clone(), dialog.clone());
             row.connect_activated(move |_| {
                 d.close();
-                b.add_bookmarks(marks.clone(), files.iter().flat_map(|f| visits(f)).collect(), &name);
+                b.add_bookmarks(found.marks.clone(), found.files.iter().flat_map(|f| visits(f)).collect(), &found.tabs, &found.name);
             });
             list.append(&row);
         }
@@ -231,26 +245,38 @@ pub fn export(bookmarks: &[Bookmark]) -> String {
 
 /// Other browsers' bookmarks where they keep them (the Mac's Import.swift): a Chromium one keeps a
 /// JSON file a profile, a Firefox one an LZ4-packed JSON copy a day. Every profile run together,
-/// with the history file each profile has, read when it's imported.
-pub fn other_browsers() -> Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)> {
+/// with the history file each profile has, read when it's imported, and a Firefox's open tabs.
+pub struct Found {
+    pub name: String,
+    pub marks: Vec<Bookmark>,
+    /// History files, read when imported.
+    pub files: Vec<std::path::PathBuf>,
+    /// Open tabs, (address, title).
+    // shortcut: a Gecko browser's only; Chromium keeps its open tabs in binary SNSS session files Search has no reader for.
+    pub tabs: Vec<(String, String)>,
+}
+
+pub fn other_browsers() -> Vec<Found> {
     let (home, config) = (gtk::glib::home_dir(), gtk::glib::user_config_dir());
     const CHROMIUM: [(&str, &str, &str); 7] = [
         ("Chrome", "google-chrome", "com.google.Chrome"), ("Chrome Beta", "google-chrome-beta", ""), ("Chromium", "chromium", "org.chromium.Chromium"),
         ("Brave", "BraveSoftware/Brave-Browser", "com.brave.Browser"), ("Edge", "microsoft-edge", "com.microsoft.Edge"), ("Vivaldi", "vivaldi", "com.vivaldi.Vivaldi"), ("Opera", "opera", "com.opera.Opera"),
     ];
     const GECKO: [(&str, &str); 6] = [("Firefox", ".mozilla/firefox"), ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"), ("LibreWolf", ".librewolf"), ("Zen", ".zen"), ("Floorp", ".floorp")];
-    let mut out: Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)> = vec![];
-    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>| {
-        let i = out.iter().position(|(n, ..)| n == name).unwrap_or_else(|| {
-            out.push((name.to_string(), vec![], vec![]));
+    let mut out: Vec<Found> = vec![];
+    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>, tabs: Vec<(String, String)>| {
+        let i = out.iter().position(|f| f.name == name).unwrap_or_else(|| {
+            out.push(Found { name: name.to_string(), marks: vec![], files: vec![], tabs: vec![] });
             out.len() - 1
         });
         for mark in marks {
-            if !out[i].1.iter().any(|k| k.url == mark.url) {
-                out[i].1.push(mark);
+            if !out[i].marks.iter().any(|k| k.url == mark.url) {
+                out[i].marks.push(mark);
             }
         }
-        out[i].2.extend(files);
+        out[i].files.extend(files);
+        out[i].tabs.extend(tabs);
+        out[i].tabs.truncate(500);
     };
     let found = |profiles: &[std::path::PathBuf], name: &str| profiles.iter().map(|p| p.join(name)).filter(|f| f.is_file()).collect::<Vec<_>>();
     for (name, dir, flatpak) in CHROMIUM {
@@ -263,7 +289,7 @@ pub fn other_browsers() -> Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)>
         }
         let all: Vec<_> = roots.iter().flat_map(|r| profiles(r)).collect();
         let marks = all.iter().filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
-        add(name, marks, found(&all, "History"));
+        add(name, marks, found(&all, "History"), vec![]);
     }
     for (name, dir) in GECKO {
         let all = profiles(&home.join(dir));
@@ -273,9 +299,35 @@ pub fn other_browsers() -> Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)>
             .filter_map(|f| mozlz4(&small_file(&f)?))
             .flat_map(|t| gecko_marks(&String::from_utf8_lossy(&t)))
             .collect();
-        add(name, marks, found(&all, "places.sqlite"));
+        // Its session store: the copy kept while it runs, or the one written as it quit, the newer.
+        let tabs = all
+            .iter()
+            .filter_map(|p| [p.join("sessionstore-backups/recovery.jsonlz4"), p.join("sessionstore.jsonlz4")].into_iter().filter(|f| f.is_file()).max_by_key(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()))
+            .filter_map(|f| mozlz4(&small_file(&f)?))
+            .flat_map(|t| gecko_tabs(&String::from_utf8_lossy(&t)))
+            .collect();
+        add(name, marks, found(&all, "places.sqlite"), tabs);
     }
-    out.retain(|(_, marks, files)| !marks.is_empty() || !files.is_empty());
+    out.retain(|f| !f.marks.is_empty() || !f.files.is_empty() || !f.tabs.is_empty());
+    out
+}
+
+/// A Gecko session store's open tabs, every ordinary window's in order (ImportGeckoTabs.swift):
+/// each tab's page the entry it was on, web pages only. With no window open, the last one closed.
+fn gecko_tabs(text: &str) -> Vec<(String, String)> {
+    let Ok(top) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    let ordinary = |w: &&serde_json::Value| w["isPrivate"] != true && w["isPopup"] != true;
+    let mut windows: Vec<&serde_json::Value> = top["windows"].as_array().into_iter().flatten().filter(ordinary).collect();
+    if !windows.iter().any(|w| w["tabs"].as_array().is_some_and(|t| !t.is_empty())) {
+        windows = top["_closedWindows"].as_array().into_iter().flatten().filter(ordinary).take(1).collect();
+    }
+    let mut out = vec![];
+    for tab in windows.iter().flat_map(|w| w["tabs"].as_array().into_iter().flatten()) {
+        let Some(entries) = tab["entries"].as_array().filter(|e| !e.is_empty()) else { continue };
+        let at = tab["index"].as_u64().map_or(entries.len(), |i| (i as usize).clamp(1, entries.len())) - 1;
+        let Some(url) = entries[at]["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) else { continue };
+        out.push((url.to_string(), entries[at]["title"].as_str().unwrap_or("").to_string()));
+    }
     out
 }
 
@@ -498,6 +550,11 @@ mod tests {
         let firefox = r#"{"children":[{"root":"toolbarFolder","children":[{"type":"text/x-moz-place","title":"T","uri":"https://t.example/"}]},{"root":"bookmarksMenuFolder","children":[{"type":"text/x-moz-place-container","title":"Work","children":[{"type":"text/x-moz-place","title":"W","uri":"https://w.example/"}]},{"type":"text/x-moz-place-separator"}]}]}"#;
         let got: Vec<_> = gecko_marks(firefox).into_iter().map(|m| (m.title, m.folder)).collect();
         assert_eq!(got, [("T".to_string(), "".to_string()), ("W".into(), "Menu / Work".into())]);
+
+        let session = r#"{"windows":[{"tabs":[{"entries":[{"url":"https://a.example/","title":"A"},{"url":"https://b.example/","title":"B"}],"index":1},{"entries":[{"url":"about:blank"}],"index":1},{"entries":[{"url":"https://c.example/","title":"C"}]}]},{"isPrivate":true,"tabs":[{"entries":[{"url":"https://secret.example/"}],"index":1}]}]}"#;
+        assert_eq!(gecko_tabs(session), [("https://a.example/".to_string(), "A".to_string()), ("https://c.example/".into(), "C".into())]);
+        let closed = r#"{"windows":[{"tabs":[]}],"_closedWindows":[{"tabs":[{"entries":[{"url":"https://d.example/","title":"D"}],"index":9}]}]}"#;
+        assert_eq!(gecko_tabs(closed), [("https://d.example/".to_string(), "D".to_string())]);
 
         let row = |u: &str, t: &str| [u, "T", "2", t].map(String::from);
         // 2026-01-01 00:00:00 UTC, as Chromium and Firefox write it.

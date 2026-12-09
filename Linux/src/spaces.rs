@@ -108,11 +108,20 @@ impl Stroke {
 }
 
 impl Browser {
-    /// The space before or after this one, if there is one.
+    /// The space before or after this one. Past the last, a new one is made in place, as on the
+    /// Mac, unless the last is still empty: a wheel spun on doesn't make a row of empty spaces.
     fn step_space(self: &Rc<Self>, by: i32) {
         let (now, count) = (self.spaces.borrow().current as i32, self.spaces.borrow().list.len() as i32);
         if (0..count).contains(&(now + by)) {
             self.switch_space((now + by) as usize);
+        } else if now + by == count && self.state.borrow().values().any(|t| !t.url.is_empty()) {
+            let at = {
+                let mut spaces = self.spaces.borrow_mut();
+                let name = format!("Space {}", spaces.list.len() + 1);
+                spaces.list.push(store::Space { name, ..store::Space::default() });
+                spaces.list.len() - 1
+            };
+            self.switch_space(at);
         }
     }
 
