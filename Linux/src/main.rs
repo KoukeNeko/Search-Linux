@@ -2216,7 +2216,7 @@ impl Browser {
             action.connect_activate(move |_, folder| {
                 let Some(folder) = folder.and_then(|f| f.get::<String>()) else { return };
                 if remove {
-                    b.refolder(&folder, "");
+                    b.refolder(&folder, folders::parent(&folder));
                 } else {
                     b.rename_folder(folder);
                 }

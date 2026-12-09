@@ -2,7 +2,7 @@
 //! pinned tab may be in a named folder, drawn in the sidebar under the folder's line, which a
 //! click folds and opens. Which folder is the tab's own, kept with it in session.json; which
 //! folders are folded, in settings.json. A folder's tabs stay side by side in the row.
-//! shortcut: one level of folders; nested folders when asked.
+//! A folder in a folder is named by its path, `Work/Docs`, as the Mac's PinFolders nest them.
 
 use crate::Browser;
 use adw::prelude::*;
@@ -62,6 +62,43 @@ fn lightness(bgra: &[u8]) -> Option<f64> {
     (opaque.len() * 10 >= bgra.len() / 4 && !opaque.is_empty()).then(|| opaque.iter().sum::<f64>() / opaque.len() as f64)
 }
 
+/// A folder's path and the paths of the folders it is in, outermost first: `A/B` gives `A`, `A/B`.
+fn prefixes(path: &str) -> Vec<&str> {
+    path.match_indices('/').map(|(i, _)| &path[..i]).chain((!path.is_empty()).then_some(path)).collect()
+}
+
+/// Whether a tab of folder `path` is in `folder`, or in a folder inside it.
+fn within(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `path` with folder `old` become `new`, if it is in `old`.
+fn moved(path: &str, old: &str, new: &str) -> Option<String> {
+    within(path, old).then(|| [new, path[old.len()..].trim_start_matches('/')].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"))
+}
+
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(up, _)| up)
+}
+
+/// A typed folder path, its parts trimmed and empty ones gone.
+fn tidy(path: &str) -> String {
+    path.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+#[test]
+fn folder_paths() {
+    assert_eq!(prefixes("A/B/C"), ["A", "A/B", "A/B/C"]);
+    assert!(prefixes("").is_empty());
+    assert!(within("A/B", "A") && within("A", "A") && !within("AB", "A"));
+    assert_eq!(moved("A/B", "A", "X").as_deref(), Some("X/B"));
+    assert_eq!(moved("A/B", "A/B", "A").as_deref(), Some("A"));
+    assert_eq!(moved("A/B", "A", "").as_deref(), Some("B"));
+    assert_eq!(moved("AB", "A", "X"), None);
+    assert_eq!((parent("A/B"), parent("A")), ("A", ""));
+    assert_eq!(tidy(" Work / /Docs/ "), "Work/Docs");
+}
+
 #[test]
 fn lightness_of_icons() {
     let white = [255u8, 255, 255, 255].repeat(4);
@@ -85,41 +122,55 @@ impl Browser {
         self.settings.borrow().folded_folders.iter().any(|f| f == folder)
     }
 
+    /// The outermost folded folder a tab of `path` is in.
+    fn shut<'a>(&self, path: &'a str) -> Option<&'a str> {
+        prefixes(path).into_iter().find(|p| self.folded(p))
+    }
+
     /// The sidebar's folder lines, and its folded tabs hidden but for the one in front.
     pub fn folders_setup(self: &Rc<Self>) {
         let b = self.clone();
-        self.list.set_header_func(move |row, before| {
-            let folder = b.folder_at(row.index());
-            let was = before.map(|r| b.folder_at(r.index())).unwrap_or_default();
+        self.list.set_header_func(move |row, _| {
+            let at = row.index();
+            let (folder, was) = (b.folder_at(at), b.folder_at(at - 1));
+            let shut = b.shut(&folder);
+            // The lines of the folders this row is the first of, down to the outermost folded one.
+            let old = prefixes(&was);
+            let mut lines: Vec<&str> = prefixes(&folder).into_iter().filter(|p| !old.contains(p) && shut.is_none_or(|s| p.len() <= s.len())).collect();
             // Folded, a folder's first row holds the folder's line in place of its tab, kept aside
             // until the folder opens; the others are filtered out.
-            let head = !folder.is_empty() && folder != was && b.folded(&folder) && !b.is_front(row.index());
+            let head = !b.is_front(at) && shut.is_some_and(|s| lines.last() == Some(&s));
             row.set_activatable(!head);
             row.set_selectable(!head);
             if head {
                 if let Some(tab) = row.child().filter(|c| !c.has_css_class("folder-line")) {
                     ASIDE.with_borrow_mut(|aside| aside.insert(row.clone(), tab));
                 }
-                row.set_child(Some(&b.folder_line(&folder)));
-                return row.set_header(gtk::Widget::NONE);
-            }
-            if let Some(tab) = ASIDE.with_borrow_mut(|aside| aside.remove(row)) {
+                row.set_child(lines.pop().map(|f| b.folder_line(f)).as_ref());
+            } else if let Some(tab) = ASIDE.with_borrow_mut(|aside| aside.remove(row)) {
                 row.set_child(Some(&tab));
             }
             // A folder's tabs sit in from its line; a line under the last of them.
-            if let Some(line) = row.child() {
-                line.set_margin_start(if folder.is_empty() { 0 } else { 18 });
+            if let Some(line) = row.child().filter(|_| !head) {
+                line.set_margin_start(18 * prefixes(&folder).len() as i32);
             }
-            row.set_header(match (folder.is_empty(), folder == was) {
-                (false, false) => Some(b.folder_line(&folder)),
-                (true, false) => Some(gtk::Separator::builder().margin_start(10).margin_end(10).margin_top(4).margin_bottom(4).build().upcast()),
-                _ => None,
-            }.as_ref());
+            let header: Option<gtk::Widget> = match lines.as_slice() {
+                [] if folder.is_empty() && !was.is_empty() => Some(gtk::Separator::builder().margin_start(10).margin_end(10).margin_top(4).margin_bottom(4).build().upcast()),
+                [] => None,
+                [one] => Some(b.folder_line(one)),
+                many => {
+                    let stack = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+                    many.iter().for_each(|f| stack.append(&b.folder_line(f)));
+                    Some(stack.upcast())
+                }
+            };
+            row.set_header(header.as_ref());
         });
         let b = self.clone();
         self.list.set_filter_func(move |row| {
-            let folder = b.folder_at(row.index());
-            folder.is_empty() || !b.folded(&folder) || b.is_front(row.index()) || b.folder_at(row.index() - 1) != folder
+            let at = row.index();
+            let folder = b.folder_at(at);
+            b.shut(&folder).is_none_or(|s| b.is_front(at) || !within(&b.folder_at(at - 1), s))
         });
         let b = self.clone();
         self.tabs.connect_selected_page_notify(move |_| b.folders_changed());
@@ -227,10 +278,11 @@ impl Browser {
     /// A folder's line: a click folds it or opens it; a right-click renames or removes it.
     fn folder_line(self: &Rc<Self>, folder: &str) -> gtk::Widget {
         let folded = self.folded(folder);
-        let line = gtk::Box::builder().spacing(8).margin_start(10).margin_end(10).margin_top(6).margin_bottom(2).build();
+        let depth = prefixes(folder).len() as i32 - 1;
+        let line = gtk::Box::builder().spacing(8).margin_start(10 + 18 * depth).margin_end(10).margin_top(6).margin_bottom(2).build();
         line.append(&gtk::Image::from_icon_name(if folded { "pan-end-symbolic" } else { "pan-down-symbolic" }));
         line.append(&gtk::Image::from_icon_name("folder-symbolic"));
-        line.append(&gtk::Label::builder().label(folder).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["heading"]).build());
+        line.append(&gtk::Label::builder().label(folder.rsplit('/').next().unwrap_or(folder)).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["heading"]).build());
         // Focus going into a row picks that row's tab: a click on the line keeps it where it is.
         let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line"]).focus_on_click(false).build();
         // Folded, the peek says what is in it.
@@ -313,7 +365,7 @@ impl Browser {
     }
 
     fn folder_peek(self: &Rc<Self>, anchor: &gtk::Button, on_line: &gtk::EventControllerMotion, folder: &str) {
-        let mut pages: Vec<(u64, adw::TabPage)> = self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(&p, |t| (t.folder == folder).then_some(t.seen)).flatten().map(|seen| (seen, p))).collect();
+        let mut pages: Vec<(u64, adw::TabPage)> = self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(&p, |t| within(&t.folder, folder).then_some(t.seen)).flatten().map(|seen| (seen, p))).collect();
         if pages.is_empty() {
             return;
         }
@@ -363,14 +415,17 @@ impl Browser {
         popover.popup();
     }
 
-    /// Puts a tab in a folder, pinned, beside the folder's other tabs; empty takes it out.
+    /// Puts a tab in a folder, pinned, beside the folder's other tabs (or, a new folder, those of
+    /// the folder it is in); empty takes it out.
     pub fn put_in_folder(self: &Rc<Self>, page: &adw::TabPage, folder: &str) {
-        let folder = folder.trim().to_string();
+        let folder = tidy(folder);
         if !folder.is_empty() && !page.is_pinned() {
             self.tabs.set_page_pinned(page, true);
         }
         self.tab(page, |t| t.folder.clone_from(&folder));
-        let last = self.pages().iter().filter(|p| *p != page && p.is_pinned() && self.tab(p, |t| t.folder == folder).unwrap_or(false)).map(|p| self.tabs.page_position(p)).max();
+        let last = prefixes(&folder).into_iter().rev().find_map(|f| {
+            self.pages().iter().filter(|p| *p != page && p.is_pinned() && self.tab(p, |t| within(&t.folder, f)).unwrap_or(false)).map(|p| self.tabs.page_position(p)).max()
+        });
         if let (false, Some(last)) = (folder.is_empty(), last) {
             let at = self.tabs.page_position(page);
             self.tabs.reorder_page(page, if at < last { last } else { last + 1 });
@@ -383,8 +438,9 @@ impl Browser {
     pub fn ask_folder(self: &Rc<Self>, page: adw::TabPage) {
         let now = self.tab(&page, |t| t.folder.clone()).filter(|_| page.is_pinned()).unwrap_or_default();
         let mut names: Vec<String> = self.pages().iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(p, |t| t.folder.clone())).filter(|f| !f.is_empty()).collect();
+        names.sort();
         names.dedup();
-        let body = if names.is_empty() { "The tab is pinned, in a folder of that name. Leave it empty to take it out of one.".to_string() } else { format!("Folders: {}. Leave it empty to take it out of one.", names.join(", ")) };
+        let body = format!("{}A folder in a folder is named Work/Docs. Leave it empty to take the tab out of folders.", if names.is_empty() { "The tab is pinned, in a folder of that name. ".to_string() } else { format!("Folders: {}. ", names.join(", ")) });
         let entry = gtk::Entry::builder().text(&now).activates_default(true).build();
         let dialog = adw::AlertDialog::builder().heading("Move to Folder").body(body).extra_child(&entry).focus_widget(&entry).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("ok", "Move")]);
@@ -405,7 +461,7 @@ impl Browser {
         dialog.set_close_response("cancel");
         let b = self.clone();
         dialog.connect_response(Some("ok"), move |_, _| {
-            let new = entry.text().trim().to_string();
+            let new = tidy(&entry.text());
             if !new.is_empty() {
                 b.refolder(&old, &new);
             }
@@ -413,22 +469,23 @@ impl Browser {
         dialog.present(Some(&self.window));
     }
 
-    /// Every tab of folder `old` into `new`; empty: out of folders, still pinned.
+    /// Folder `old`, with the folders in it, becomes `new`; its parent's path removes it, what it
+    /// held going up into its parent, still pinned (the Mac's Delete Folder).
     pub fn refolder(&self, old: &str, new: &str) {
         for page in self.pages() {
             self.tab(&page, |t| {
-                if t.folder == old {
-                    t.folder = new.to_string();
+                if let Some(path) = moved(&t.folder, old, new) {
+                    t.folder = path;
                 }
             });
         }
         {
             let mut s = self.settings.borrow_mut();
-            let was = s.folded_folders.contains(&old.to_string());
-            s.folded_folders.retain(|f| f != old);
-            if was && !new.is_empty() {
-                s.folded_folders.push(new.to_string());
-            }
+            let gone = new == parent(old);
+            let mut folded: Vec<String> = s.folded_folders.iter().filter(|f| !(gone && *f == old)).map(|f| moved(f, old, new).unwrap_or_else(|| f.clone())).collect();
+            folded.sort();
+            folded.dedup();
+            s.folded_folders = folded;
         }
         self.save_settings();
         self.folders_changed();
