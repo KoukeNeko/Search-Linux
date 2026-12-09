@@ -122,6 +122,17 @@ const IMAGE_BACKDROP: &str = r#"(() => {
   } catch (_) {}
 })();"#;
 
+/// How far a pinch spreads before a peek becomes the tab.
+const PINCH_LINE: f64 = 1.3;
+
+/// A peek's size as a pinch spreads it: from its own at the pinch's start to the whole window at
+/// the line, never smaller than its own.
+fn pinched(base: (i32, i32), full: (i32, i32), scale: f64) -> (i32, i32) {
+    let k = ((scale - 1.0) / (PINCH_LINE - 1.0)).clamp(0.0, 1.0);
+    let grow = |from: i32, to: i32| from + (f64::from(to.max(from) - from) * k).round() as i32;
+    (grow(base.0, full.0), grow(base.1, full.1))
+}
+
 thread_local! {
     /// One script shared by every page, so turning it off can take it out of each.
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
@@ -496,11 +507,30 @@ impl Browser {
         });
         dialog.add_controller(keys);
         // A pinch spread past the line: the panel's page becomes the tab, the zoom seen to its end.
+        // Short of it, the panel grows with the fingers towards the whole window, as the Mac's,
+        // and goes back to its size when they let go.
         let pinch = gtk::GestureZoom::new();
         let grown = Rc::new(std::cell::Cell::new(false));
+        let (base, full) = ((w * 82 / 100, h * 86 / 100), (w, h));
+        let d = dialog.downgrade();
         pinch.connect_scale_changed(move |_, scale| {
-            if scale > 1.3 && !grown.replace(true) {
-                o2();
+            if scale > PINCH_LINE {
+                if !grown.replace(true) {
+                    o2();
+                }
+                return;
+            }
+            if let Some(d) = d.upgrade() {
+                let (width, height) = pinched(base, full, scale);
+                d.set_content_width(width);
+                d.set_content_height(height);
+            }
+        });
+        let d = dialog.downgrade();
+        pinch.connect_end(move |_, _| {
+            if let Some(d) = d.upgrade() {
+                d.set_content_width(base.0);
+                d.set_content_height(base.1);
             }
         });
         bars.add_controller(pinch);
@@ -655,6 +685,15 @@ mod tests {
         assert_eq!(super::local_text(&uri(&dir)), None);
         assert_eq!(super::local_text("https://example.com/notes.conf"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pinch_grows_peek() {
+        use super::pinched;
+        assert_eq!(pinched((984, 688), (1200, 800), 1.0), (984, 688));
+        assert_eq!(pinched((984, 688), (1200, 800), 0.7), (984, 688), "pinched in, it keeps its size");
+        assert_eq!(pinched((984, 688), (1200, 800), 1.15), (1092, 744), "half way to the line, half way to the window");
+        assert_eq!(pinched((984, 688), (1200, 800), 2.0), (1200, 800));
     }
 
     #[test]
