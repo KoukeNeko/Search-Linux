@@ -1240,8 +1240,8 @@ impl Browser {
                     answer.foreach(|k, v| {
                         head.push(json!([k, v]));
                         if k.eq_ignore_ascii_case("set-cookie") {
-                            if let Some(mut cookie) = message.uri().and_then(|u| soup::Cookie::parse(v, Some(&u))) {
-                                cookies.add_cookie(&mut cookie, NO_CANCEL, |_| {});
+                            if let Some(cookie) = message.uri().and_then(|u| soup::Cookie::parse(v, Some(&u))) {
+                                cookies.add_cookie(&cookie, NO_CANCEL, |_| {});
                             }
                         }
                     });
