@@ -288,6 +288,24 @@ pub fn own(site: &str, then: impl FnOnce(Vec<Login>) + 'static) {
     );
 }
 
+/// Other programs' secrets kept under these schemas (Chromium's "Safe Storage" keys), every one,
+/// unlocking the keyring with the desktop's prompt when it has to.
+pub fn foreign(schemas: &[&str], then: impl FnOnce(Vec<String>) + 'static) {
+    let Ok(bus) = bus() else { return then(vec![]) };
+    let items: Vec<String> = schemas
+        .iter()
+        .flat_map(|schema| {
+            let pairs = HashMap::from([("xdg:schema".to_string(), schema.to_string())]);
+            secret(&bus, SERVICE, "Service", "SearchItems", (pairs,).to_variant(), "(aoao)").map_or(vec![], |r| [paths_of(&r.child_value(0)), paths_of(&r.child_value(1))].concat())
+        })
+        .collect();
+    if items.is_empty() {
+        return then(vec![]);
+    }
+    let (b, asked) = (bus.clone(), items.clone());
+    unlock(&bus, &asked, move |ok| then(if ok { passwords(&b, &items).into_values().collect() } else { vec![] }));
+}
+
 /// Every secret kept under that "site" gone.
 // shortcut: an item in a locked keyring is left, as Delete would prompt; fine while one is only replaced.
 pub fn forget(site: &str) {

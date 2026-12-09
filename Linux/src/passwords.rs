@@ -231,7 +231,7 @@ impl Browser {
     }
 
     /// One at a time, so the keyring asks to be unlocked once.
-    fn save_imported(self: &Rc<Self>, mut logins: Vec<(String, String, String)>, kept: usize, skipped: usize) {
+    pub(crate) fn save_imported(self: &Rc<Self>, mut logins: Vec<(String, String, String)>, kept: usize, skipped: usize) {
         let Some((site, user, password)) = logins.pop() else {
             let skipped = if skipped == 0 { String::new() } else { format!(", {skipped} skipped") };
             return self.toast(&format!("{kept} {} imported{skipped}", if kept == 1 { "password" } else { "passwords" }));

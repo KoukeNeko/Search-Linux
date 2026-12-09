@@ -17,6 +17,8 @@ soup = { package = "soup3", version = "0.9" }
 javascriptcore = { package = "javascriptcore6", version = "0.6" }
 rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
 sha2 = "0.10"
+sha1 = "0.10"
+aes = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]

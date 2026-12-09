@@ -156,6 +156,43 @@ impl Browser {
         });
     }
 
+    /// A Chromium browser's saved passwords into the keyring, under Search's own name (Import.swift):
+    /// "v11" ones are locked with the browser's Safe Storage secret, asked of the keyring once.
+    fn import_chromium_passwords(self: &Rc<Self>, files: &[std::path::PathBuf]) {
+        const SQL: &str = "SELECT origin_url, username_value, hex(password_value) FROM logins WHERE blacklisted_by_user = 0 AND length(password_value) > 0";
+        let rows: Vec<(String, String, Vec<u8>)> = files
+            .iter()
+            .flat_map(|f| crate::sqlite::read(f, SQL))
+            .filter_map(|row| {
+                let [site, user, blob] = &row[..] else { return None };
+                Some((crate::secrets::origin(site)?, user.clone(), unhex(blob)?))
+            })
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let locked = rows.iter().any(|(_, _, blob)| blob.starts_with(b"v11"));
+        let b = self.clone();
+        let go = move |secrets: Vec<String>| {
+            let keys: Vec<[u8; 16]> = std::iter::once("peanuts".to_string()).chain(secrets).map(|s| chromium_key(s.as_bytes())).collect();
+            let (mut seen, total) = (std::collections::HashSet::new(), rows.len());
+            let mut logins: Vec<(String, String, String)> = rows
+                .into_iter()
+                .filter_map(|(site, user, blob)| keys.iter().find_map(|k| chromium_unwrap(&blob, k)).filter(|p| !p.is_empty()).map(|p| (site, user, p)))
+                .filter(|(site, user, _)| seen.insert((site.clone(), user.clone())))
+                .collect();
+            // Not read: the key wasn't the one, or the same user on a site twice.
+            let unread = total - logins.len();
+            logins.reverse();
+            b.save_imported(logins, 0, unread);
+        };
+        if locked {
+            crate::secrets::foreign(&["chrome_libsecret_os_crypt_password_v2", "chrome_libsecret_os_crypt_password_v1"], go);
+        } else {
+            go(vec![]);
+        }
+    }
+
     /// The Mac's Import, for bookmarks: each other browser found here, every profile of it.
     pub fn import_from_browsers(self: &Rc<Self>) {
         let found = other_browsers();
@@ -163,7 +200,7 @@ impl Browser {
             return self.toast("No other browser's bookmarks or history were found");
         }
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let dialog = adw::AlertDialog::builder().heading("Import").body("Bookmarks, history and open tabs from another browser on this computer, all its profiles. What is here already isn't added twice; the tabs come asleep at the end of this space.").extra_child(&list).build();
+        let dialog = adw::AlertDialog::builder().heading("Import").body("Bookmarks, history, open tabs and passwords from another browser on this computer, all its profiles. What is here already isn't added twice; the tabs come asleep at the end of this space.").extra_child(&list).build();
         dialog.add_response("cancel", "Cancel");
         for found in found {
             let mut what: Vec<String> = vec![];
@@ -180,6 +217,9 @@ impl Browser {
                 1 => what.push("1 open tab".into()),
                 n => what.push(format!("{n} open tabs")),
             }
+            if !found.logins.is_empty() {
+                what.push("passwords".into());
+            }
             let what = what.join(", ");
             let what = what[..1].to_uppercase() + &what[1..];
             let row = adw::ActionRow::builder().title(found.name.as_str()).subtitle(what).activatable(true).build();
@@ -187,7 +227,10 @@ impl Browser {
             let (b, d) = (self.clone(), dialog.clone());
             row.connect_activated(move |_| {
                 d.close();
-                b.add_bookmarks(found.marks.clone(), found.files.iter().flat_map(|f| visits(f)).collect(), &found.tabs, &found.name);
+                if !found.marks.is_empty() || !found.files.is_empty() || !found.tabs.is_empty() {
+                    b.add_bookmarks(found.marks.clone(), found.files.iter().flat_map(|f| visits(f)).collect(), &found.tabs, &found.name);
+                }
+                b.import_chromium_passwords(&found.logins);
             });
             list.append(&row);
         }
@@ -254,6 +297,9 @@ pub struct Found {
     /// Open tabs, (address, title).
     // shortcut: a Gecko browser's only; Chromium keeps its open tabs in binary SNSS session files Search has no reader for.
     pub tabs: Vec<(String, String)>,
+    /// A Chromium browser's saved passwords, its "Login Data" files, read when imported.
+    // shortcut: no Gecko passwords; Firefox's key4.db needs ASN.1 and 3DES/PBES2 Search has no reader for.
+    pub logins: Vec<std::path::PathBuf>,
 }
 
 pub fn other_browsers() -> Vec<Found> {
@@ -264,9 +310,9 @@ pub fn other_browsers() -> Vec<Found> {
     ];
     const GECKO: [(&str, &str); 6] = [("Firefox", ".mozilla/firefox"), ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"), ("LibreWolf", ".librewolf"), ("Zen", ".zen"), ("Floorp", ".floorp")];
     let mut out: Vec<Found> = vec![];
-    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>, tabs: Vec<(String, String)>| {
+    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>, tabs: Vec<(String, String)>, logins: Vec<std::path::PathBuf>| {
         let i = out.iter().position(|f| f.name == name).unwrap_or_else(|| {
-            out.push(Found { name: name.to_string(), marks: vec![], files: vec![], tabs: vec![] });
+            out.push(Found { name: name.to_string(), marks: vec![], files: vec![], tabs: vec![], logins: vec![] });
             out.len() - 1
         });
         for mark in marks {
@@ -277,6 +323,7 @@ pub fn other_browsers() -> Vec<Found> {
         out[i].files.extend(files);
         out[i].tabs.extend(tabs);
         out[i].tabs.truncate(500);
+        out[i].logins.extend(logins);
     };
     let found = |profiles: &[std::path::PathBuf], name: &str| profiles.iter().map(|p| p.join(name)).filter(|f| f.is_file()).collect::<Vec<_>>();
     for (name, dir, flatpak) in CHROMIUM {
@@ -289,7 +336,7 @@ pub fn other_browsers() -> Vec<Found> {
         }
         let all: Vec<_> = roots.iter().flat_map(|r| profiles(r)).collect();
         let marks = all.iter().filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
-        add(name, marks, found(&all, "History"), vec![]);
+        add(name, marks, found(&all, "History"), vec![], found(&all, "Login Data"));
     }
     for (name, dir) in GECKO {
         let all = profiles(&home.join(dir));
@@ -306,9 +353,9 @@ pub fn other_browsers() -> Vec<Found> {
             .filter_map(|f| mozlz4(&small_file(&f)?))
             .flat_map(|t| gecko_tabs(&String::from_utf8_lossy(&t)))
             .collect();
-        add(name, marks, found(&all, "places.sqlite"), tabs);
+        add(name, marks, found(&all, "places.sqlite"), tabs, vec![]);
     }
-    out.retain(|f| !f.marks.is_empty() || !f.files.is_empty() || !f.tabs.is_empty());
+    out.retain(|f| !f.marks.is_empty() || !f.files.is_empty() || !f.tabs.is_empty() || !f.logins.is_empty());
     out
 }
 
@@ -329,6 +376,53 @@ fn gecko_tabs(text: &str) -> Vec<(String, String)> {
         out.push((url.to_string(), entries[at]["title"].as_str().unwrap_or("").to_string()));
     }
     out
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Chromium's key on Linux: PBKDF2-HMAC-SHA1 of its secret, salt "saltysalt", one round, 16
+/// bytes, which is the first 16 bytes of one HMAC of the salt and block number 1.
+fn chromium_key(secret: &[u8]) -> [u8; 16] {
+    use sha1::{Digest, Sha1};
+    let mut key = [0u8; 64];
+    if secret.len() > 64 {
+        key[..20].copy_from_slice(&Sha1::digest(secret));
+    } else {
+        key[..secret.len()].copy_from_slice(secret);
+    }
+    let pad = |with: u8| key.map(|b| b ^ with);
+    let inner = Sha1::new().chain_update(pad(0x36)).chain_update(b"saltysalt\0\0\0\x01").finalize();
+    let outer = Sha1::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    outer[..16].try_into().expect("16 of 20 bytes")
+}
+
+/// "v10" or "v11", then AES-128-CBC with an IV of sixteen spaces and PKCS#7; newer builds put a
+/// hash of the site, 32 bytes, before the password. None when the key isn't the one.
+fn chromium_unwrap(blob: &[u8], key: &[u8; 16]) -> Option<String> {
+    use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
+    let body = blob.strip_prefix(b"v10").or_else(|| blob.strip_prefix(b"v11"))?;
+    if body.is_empty() || body.len() % 16 != 0 {
+        return None;
+    }
+    let aes = aes::Aes128::new(GenericArray::from_slice(key));
+    let (mut before, mut out) = ([b' '; 16], Vec::with_capacity(body.len()));
+    for chunk in body.chunks(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        aes.decrypt_block(&mut block);
+        out.extend(block.iter().zip(before).map(|(a, b)| a ^ b));
+        before.copy_from_slice(chunk);
+    }
+    let pad = *out.last()?;
+    if !(1..=16).contains(&pad) || !out.ends_with(&vec![pad; pad as usize]) {
+        return None;
+    }
+    out.truncate(out.len() - pad as usize);
+    match String::from_utf8(out) {
+        Ok(text) => Some(text),
+        Err(e) => String::from_utf8(e.into_bytes().get(32..)?.to_vec()).ok(),
+    }
 }
 
 /// A profile's history, newest first: Chromium's History or Firefox's places.sqlite, http(s) only.
@@ -532,6 +626,20 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].url.as_str(), got[0].folder.as_str()), ("https://example.com/", "Bookmarks bar"));
         assert_eq!((got[1].title.as_str(), got[1].folder.as_str()), ("Loose", ""));
+    }
+
+    #[test]
+    fn chromium_passwords() {
+        // Made with Python's pbkdf2_hmac and openssl enc -aes-128-cbc.
+        assert_eq!(chromium_key(b"peanuts"), unhex("fd621fe5a2b402539dfa147ca9272778").unwrap()[..]);
+        let key = chromium_key(b"peanuts");
+        let v10 = [&b"v10"[..], &unhex("58186cf88abd515a1cd36afe2d4d93ca").unwrap()].concat();
+        assert_eq!(chromium_unwrap(&v10, &key).as_deref(), Some("hunter2"));
+        // A site's hash before the password, under a keyring's secret; the wrong key reads nothing.
+        let v11 = [&b"v11"[..], &unhex("61bda1d60045cf44b340eb0c1b6850b8200bc4b1ecea1151e7c1ed332bf0396b4e111d064dcc5c737703359d81442038").unwrap()].concat();
+        assert_eq!(chromium_unwrap(&v11, &chromium_key(b"c2VjcmV0LWtleQ==")).as_deref(), Some("pässwörd"));
+        assert_eq!(chromium_unwrap(&v11, &key), None);
+        assert_eq!(chromium_unwrap(b"hunter2", &key), None);
     }
 
     #[test]
