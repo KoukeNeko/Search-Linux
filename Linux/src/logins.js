@@ -23,9 +23,40 @@
     sent = key;
     post({ login: { user: user ? user.value : "", password: pass.value } });
   };
-  document.addEventListener("submit", offer, true);
+  // What a box is called: its name, id, placeholder, label.
+  const words = (el) => [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.labels && el.labels[0] ? el.labels[0].innerText : ""].join(" ").toLowerCase();
+  // A payment card's box (the Mac's Cards), by its autocomplete or what it is called. The security
+  // code's box is never one: it is neither read nor filled.
+  const CODE = /cvc|cvv|csc|security.?code|card.?code|verification/;
+  const payKind = (el) => {
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement) || el.disabled || el.readOnly || /^(hidden|password|checkbox|radio)$/.test(el.type)) return null;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).pop() || "";
+    if (/^cc-(number|name|exp|exp-month|exp-year)$/.test(ac)) return ac;
+    const said = words(el);
+    if (ac.startsWith("cc-") || CODE.test(said)) return null;
+    if (/card.?(no|num)|cc.?num|credit.?card/.test(said)) return "cc-number";
+    if (/(card|cc).?(holder|owner|name)|name.?on.?(the.?)?card/.test(said)) return "cc-name";
+    if (/mm\s*\/?\s*yy|month.*year/.test(said)) return "cc-exp";
+    if (/(exp|valid).*(month|\bmm\b)|cc.?(month|mm)/.test(said)) return "cc-exp-month";
+    if (/(exp|valid).*(year|\byy)|cc.?(year|yy)/.test(said)) return "cc-exp-year";
+    if (/expir|exp.?date|valid.?(thru|until)/.test(said)) return "cc-exp";
+    return null;
+  };
+  // A card number sent: Search offers to keep it, if you let it keep cards.
+  let sentCard = "";
+  const cardOffer = () => {
+    const el = [...document.querySelectorAll("input")].find((i) => payKind(i) === "cc-number" && i.value);
+    const number = el ? el.value.replace(/[\s-]/g, "") : "";
+    if (!/^\d{12,19}$/.test(number) || number === sentCard) return;
+    sentCard = number;
+    const root = el.form || document, find = (k) => [...root.querySelectorAll("input, select")].find((i) => payKind(i) === k && i.value);
+    const value = (k) => { const f = find(k); return f ? f.value : ""; };
+    post({ card_sent: { number, name: value("cc-name"), exp: value("cc-exp"), month: value("cc-exp-month"), year: value("cc-exp-year") } });
+  };
+  const out = () => { offer(); cardOffer(); };
+  document.addEventListener("submit", out, true);
   document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.type === "password") offer(); }, true);
-  document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("button, input[type=submit]")) offer(); }, true);
+  document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("button, input[type=submit]")) out(); }, true);
   window.__searchFill = (user, password) => {
     const pass = passwords()[0];
     if (!pass) return false;
@@ -57,13 +88,13 @@
   const CARD = new Set(KINDS.map((k) => k[0]).concat(["additional-name", "street-address", "country-name", "tel-national"]));
   const kind = (el) => {
     if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) || el.disabled || el.readOnly) return null;
-    if (/^(password|hidden|search|checkbox|radio|submit|button|reset|image|file|range|color|date|number)$/.test(el.type)) return null;
-    const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter((w) => !/^(section-|shipping|billing|home|work|mobile|fax|pager)/.test(w)).pop();
+    if (/^(password|hidden|search|checkbox|radio|submit|button|reset|image|file|range|color|date|number)$/.test(el.type) || payKind(el)) return null;
+    const ac =(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter((w) => !/^(section-|shipping|billing|home|work|mobile|fax|pager)/.test(w)).pop();
     if (ac === "off" || ac === "username" || /^(cc-|one-time|new-password|current-password)/.test(ac || "")) return null;
     if (ac && CARD.has(ac)) return ac;
     if (el.type === "email") return "email";
     if (el.type === "tel") return "tel";
-    const said = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.labels && el.labels[0] ? el.labels[0].innerText : ""].join(" ").toLowerCase();
+    const said = words(el);
     if (/zip|postal|postcode/.test(said)) return "postal-code"; // before "code", which is a coupon's or a check's
     if (/user|login|search|captcha|code|coupon/.test(said)) return null;
     const found = KINDS.find((k) => k[1].test(said));
@@ -90,6 +121,37 @@
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }
   };
+  // A card picked: its number, name and expiry into the visible, empty card boxes of that box's
+  // form, in the shape each takes; then the caret to the security code's box, for you to type.
+  window.__searchPayFill = (card) => {
+    const root = (box && box.form) || document;
+    const mm = String(card.month).padStart(2, "0"), yyyy = String(card.year), yy = yyyy.slice(-2);
+    let code = null;
+    for (const el of root.querySelectorAll("input, select")) {
+      const r = el.getBoundingClientRect();
+      if (!(r.width || r.height)) continue;
+      if (!code && el.tagName === "INPUT" && (CODE.test(words(el)) || el.getAttribute("autocomplete") === "cc-csc")) code = el;
+      const k = payKind(el);
+      if (!k || (el.value && el !== box)) continue;
+      // The year as the placeholder writes it (MM / YY, MM/YYYY), else as the box's length allows.
+      const ph = (el.getAttribute("placeholder") || "").toLowerCase();
+      const long = /yyyy|jjjj|aaaa/.test(ph) || (!/yy|jj|aa/.test(ph) && el.maxLength >= 7);
+      const v = { "cc-number": card.number, "cc-name": card.name, "cc-exp": mm + "/" + (long ? yyyy : yy), "cc-exp-month": mm, "cc-exp-year": el.maxLength === 2 ? yy : yyyy }[k];
+      if (!v) continue;
+      if (el.tagName === "SELECT") {
+        const want = k === "cc-exp-month" ? [mm, String(card.month)] : [yyyy, yy];
+        const opt = [...el.options].find((o) => want.includes(o.value.trim()) || want.includes(o.label.trim()));
+        if (!opt) continue;
+        el.value = opt.value;
+      } else {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v);
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    hide();
+    if (code) code.focus();
+  };
   document.addEventListener("keydown", (e) => {
     if (!shown || !lines || e.target !== box || e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") at = (at + (e.key === "ArrowDown" ? 1 : lines - 1) + (at < 0 && e.key === "ArrowUp" ? 1 : 0)) % lines;
@@ -100,14 +162,14 @@
     post({ accounts_pick: at, fill: e.key === "Enter" });
   }, true);
   document.addEventListener("focusin", (e) => {
-    const login = signIn(e.target), k = login ? null : kind(e.target);
-    if (!login && !k) return hide();
+    const login = signIn(e.target), pay = login ? null : payKind(e.target), k = login || pay ? null : kind(e.target);
+    if (!login && !pay && !k) return hide();
     const r = e.target.getBoundingClientRect();
     shown = true;
     lines = 0;
     box = e.target;
     const spot = { x: r.left, y: r.top, w: r.width, h: r.height };
-    post(login ? { accounts: spot } : { card: Object.assign(spot, { kind: k }) });
+    post(login ? { accounts: spot } : pay ? { payment: spot } : { card: Object.assign(spot, { kind: k }) });
   }, true);
   document.addEventListener("input", (e) => { if (e.target === box) hide(); }, true);
   addEventListener("scroll", hide, true);

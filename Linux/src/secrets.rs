@@ -275,6 +275,19 @@ pub fn find(site: &str, then: impl FnOnce(Option<String>) + 'static) {
     }
 }
 
+/// Search's own secrets under that "site" (the cards'), locked or not, without reading them.
+pub fn own(site: &str, then: impl FnOnce(Vec<Login>) + 'static) {
+    let site = site.to_string();
+    aside(
+        move || {
+            let Ok(bus) = bus() else { return vec![] };
+            let (open, locked) = search(&bus, &[("site", &site)]);
+            open.iter().chain(&locked).filter_map(|item| login(&bus, item)).collect()
+        },
+        then,
+    );
+}
+
 /// Every secret kept under that "site" gone.
 // shortcut: an item in a locked keyring is left, as Delete would prompt; fine while one is only replaced.
 pub fn forget(site: &str) {

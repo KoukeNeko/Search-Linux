@@ -241,6 +241,8 @@ pub struct Settings {
     /// Your own details, offered under a form's boxes (passwords.rs); empty, never offered.
     pub me_card: MeCard,
     pub proxy: Proxy,
+    /// Payment cards kept in the keyring and offered under a card box (cards.rs); off at first.
+    pub cards: bool,
 }
 
 /// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
@@ -341,6 +343,7 @@ impl Default for Settings {
             home_intensity: 1.0,
             me_card: MeCard::default(),
             proxy: Proxy::default(),
+            cards: false,
         }
     }
 }

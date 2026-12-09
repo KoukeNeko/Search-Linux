@@ -4,6 +4,7 @@
 mod address;
 mod agent;
 mod bookmarks;
+mod cards;
 mod crx;
 mod extensions;
 mod extras;
@@ -1112,7 +1113,7 @@ impl Browser {
     fn page_said(self: &Rc<Self>, page: &adw::TabPage, text: &str) {
         let Ok(said) = serde_json::from_str::<serde_json::Value>(text) else { return };
         // logins.js.
-        if said.get("login").is_some() || said.get("wants_login").is_some() || said.get("accounts").is_some() || said.get("accounts_pick").is_some() || said.get("card").is_some() {
+        if said.get("login").is_some() || said.get("wants_login").is_some() || said.get("accounts").is_some() || said.get("accounts_pick").is_some() || said.get("card").is_some() || said.get("payment").is_some() || said.get("card_sent").is_some() {
             return self.login_said(page, &said);
         }
         // keys.js.
@@ -1904,6 +1905,7 @@ impl Browser {
         action!("settings", ["<Ctrl>comma"], |b| b.show_settings());
         action!("passwords", none, |b| b.show_passwords());
         action!("import-passwords", none, |b| b.import_passwords());
+        action!("cards", none, |b| b.show_cards());
         action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
         action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
         action!("split-stack", none, false, |b| b.toggle_stacked());

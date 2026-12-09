@@ -38,6 +38,9 @@ impl Browser {
         if let Some(spot) = said.get("card") {
             return self.card_under(&view, spot);
         }
+        if said.get("payment").is_some() || said.get("card_sent").is_some() {
+            return self.card_said(&view, said);
+        }
         if said.get("accounts").is_some_and(|s| s.is_null()) {
             if let Some((old, _)) = ACCOUNTS.take() {
                 old.popdown();
@@ -110,8 +113,13 @@ impl Browser {
         });
     }
 
+    /// Nothing else asked for since `asked`.
+    pub(crate) fn still_asked(asked: u32) -> bool {
+        ASKED.get() == asked
+    }
+
     /// Whatever hangs under a box goes; what comes next is the newest asked for.
-    fn asked_anew() -> u32 {
+    pub(crate) fn asked_anew() -> u32 {
         if let Some((old, _)) = ACCOUNTS.take() {
             old.popdown();
         }
@@ -138,7 +146,7 @@ impl Browser {
 
     /// A list under the box at `spot` (the page's CSS pixels): a line and a dimmer one under it
     /// for each row; a click on one, or ↓ ↑ and Return in the box (logins.js), picks it.
-    fn hang(view: &webkit::WebView, spot: &serde_json::Value, rows: &[(String, String)], pick: impl Fn(usize) + 'static) {
+    pub(crate) fn hang(view: &webkit::WebView, spot: &serde_json::Value, rows: &[(String, String)], pick: impl Fn(usize) + 'static) {
         let zoom = view.zoom_level();
         let at = |key: &str| (spot[key].as_f64().unwrap_or(0.0) * zoom).round() as i32;
         if rows.is_empty() || !spot.is_object() || at("w") < 1 {

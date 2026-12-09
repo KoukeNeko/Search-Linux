@@ -310,7 +310,8 @@ impl Browser {
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
         privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
         let card = self.open_row("Your card…", "Offered under a form's name, email, phone and address boxes", |b| b.edit_me_card());
-        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(),Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
+        let cards = self.switch("Save and fill payment cards", "In the keyring: the number, name and expiry, never the security code. Only on https pages", s.cards, |b, on| b.settings.borrow_mut().cards = on);
+        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(), cards.upcast_ref(), Self::button_row("Saved cards", "", "win.cards").upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
         let agents = self.switch("Let coding agents use Search", "Each asks you first, then works only in tabs of its own. search-mcp connects them", s.agents, |b, on| {
             b.settings.borrow_mut().agents = on;
             b.agents_listen(on);
