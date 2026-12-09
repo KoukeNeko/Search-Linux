@@ -44,8 +44,8 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Curtain`, `Hidden` | Here: hide anything, for good, per site. |
 | `Reader`, `Markdown` | Here: reading mode (a smaller article finder). |
 | `Find` | Here. |
-| `Dusk`, `SiteStyles` | Here, differently: View → Dark Pages on This Site (`Ctrl+Shift+K`) turns a light site dark with the Mac's fallback filter, pictures turned back, only while the desktop is dark and never on a page already dark (the Mac's nine-point test); View → Style This Site… keeps CSS of your own per site. |
-| `DuskColours` | Not yet: Dusk inverts rather than repainting colour by colour. |
+| `Dusk`, `SiteStyles` | Here, differently: View → Dark Pages on This Site (`Ctrl+Shift+K`) turns a light site dark, at once and on its next pages, only while the desktop is dark, with the Mac's own page script (`dusk.js`), which measures the page itself and leaves one already dark alone, the filter with pictures turned back showing only until the colours are ready. Sites are switched on by hand rather than measured and remembered, and a light frame inside a darkened page stays light: not yet. View → Style This Site… keeps CSS of your own per site. |
+| `DuskColours` | Here: the Mac's colour engine as it is (`dusk-colours.js`), each colour rule of the page given a dark twin in relative colour syntax, so a brand's colour keeps its hue and a picture is never touched. |
 | `Translate`, `TidyTitles` | Not possible as on the Mac: Apple's on-device Translation framework, and Linux has no system translator. Sending pages to a web translator would break the Mac's “nothing is sent anywhere”. |
 | `DataPages` | Here: JSON is shown as a tree to fold, with Raw to see it as sent. |
 | `GoToSelection` | Here: right-click selected words for Go to the address they are and Search for them, each in a new tab (`selection.js`, `address::in_selection`). An address inside prose is found only when it is written with its scheme, or is localhost or a number: the Mac asks a data detector for bare names, which WebKitGTK has none of. |

@@ -11,32 +11,14 @@ use webkit::prelude::*;
 
 const JSON_VIEW: &str = include_str!("json.js");
 
-/// Dark for a page drawn light: everything turned over, pictures turned back.
-/// Not on a page already dark: DUSK_TEST marks those first.
-const DUSK: &str = "html:not([data-search-dark]){filter:invert(1) hue-rotate(180deg) contrast(.85)!important;background:#fff}\
-html:not([data-search-dark]) :is(img,video,picture,canvas,iframe,embed,object,svg image,[style*=\"background-image\"]){filter:contrast(1.1765) hue-rotate(180deg) invert(1)!important}";
-
-/// The Mac app's test (Dusk.swift): the first solid background under nine points of the page;
-/// most of them dark (linear luminance under .35), the page is dark already. Only where Dusk is on.
-const DUSK_TEST: &str = r#"(() => {
-  const html = document.documentElement;
-  if (!html || !/invert/.test(getComputedStyle(html).filter)) return;
-  const lin = c => (c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  const solid = el => {
-    for (; el; el = el.parentElement) {
-      const m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
-      if (m && (m[3] === undefined || +m[3] >= 0.5)) return m.map(Number);
-    }
-    return null;
-  };
-  const scheme = /dark/.test(getComputedStyle(html).colorScheme) ? [0, 0, 0] : [255, 255, 255];
-  let dark = 0;
-  for (const fx of [1/6, 1/2, 5/6]) for (const fy of [1/6, 1/2, 5/6]) {
-    const c = solid(document.elementFromPoint(innerWidth * fx, innerHeight * fy)) || solid(document.body) || scheme;
-    if (0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]) <= 0.35) dark++;
-  }
-  html.toggleAttribute("data-search-dark", dark >= 5);
-})()"#;
+/// Dark pages in their own colours: the Mac app's Dusk page script and colour engine as they are
+/// there. It measures the page itself and leaves one already dark alone; the filter shows only
+/// until the colours are ready, or where the browser can't do them.
+// shortcut: top frames only; the Mac darkens a light frame inside too, told by its page through a message handler.
+fn dusk_source(on: bool) -> String {
+    let whole = include_str!("dusk.js").replace("/*COLOURS*/", include_str!("dusk-colours.js"));
+    format!(r#"({whole})({{"on":{on},"mode":"colours","filter":true,"choice":null,"known":null,"host":location.hostname.toLowerCase().replace(/^www\./,"")}});"#)
+}
 
 const IMAGE_BACKDROP: &str = r#"(() => {
   try {
@@ -57,6 +39,9 @@ thread_local! {
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
+    /// Every Dusk script made, by the sites it was for, the one for now last: each page's is
+    /// swapped for it when the list changes.
+    static DUSK: std::cell::RefCell<Vec<(String, webkit::UserScript)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The peek open now, and whether it is on screen (see follow_peek).
     static PEEK: std::cell::RefCell<Option<Peek>> = const { std::cell::RefCell::new(None) };
 }
@@ -94,11 +79,24 @@ impl Browser {
             webkit::UserStyleSheet::new(css, webkit::UserContentInjectedFrames::TopFrame, webkit::UserStyleLevel::User, &[&allow[0], &allow[1]], &[])
         };
         // As on the Mac, only while the desktop is dark: a light page in a light desktop is as meant.
-        if adw::StyleManager::default().is_dark() {
-            for site in &self.settings.borrow().dusk {
-                content.add_style_sheet(&sheet(site, DUSK));
+        let sites = if adw::StyleManager::default().is_dark() { self.settings.borrow().dusk.clone() } else { vec![] };
+        DUSK.with(|made| {
+            let mut made = made.borrow_mut();
+            for (_, old) in made.iter() {
+                content.remove_script(old);
             }
-        }
+            if sites.is_empty() {
+                return;
+            }
+            let key = sites.join(" ");
+            if made.last().is_none_or(|(k, _)| *k != key) {
+                let allow: Vec<String> = sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect();
+                let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+                let script = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &[]);
+                made.push((key, script));
+            }
+            content.add_script(&made.last().expect("just made").1);
+        });
         for (site, css) in self.site_styles.borrow().iter().filter(|(_, css)| !css.trim().is_empty()) {
             content.add_style_sheet(&sheet(site, css));
         }
@@ -106,7 +104,6 @@ impl Browser {
 
     /// Once per page's content: the test that keeps Dusk off pages already dark.
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
-        content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
         SELECTION.with(|s| content.add_script(s));
         // A picture opened in a tab of its own sits on dark grey, not white (the Mac's ImageBackdrop).
         content.add_script(&webkit::UserScript::for_world(IMAGE_BACKDROP, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]));
@@ -214,6 +211,10 @@ impl Browser {
         self.save_settings();
         self.state_of("dusk", on);
         self.restyle();
+        // The page in front at once; the next ones have the script from the start.
+        if let (Some(view), true) = (self.current_view(), adw::StyleManager::default().is_dark()) {
+            view.evaluate_javascript(&dusk_source(on), Some(WORLD), None, NO_CANCEL, |_| {});
+        }
     }
 
     /// CSS of your own for the site in front.
