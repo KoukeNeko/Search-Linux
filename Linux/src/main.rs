@@ -74,6 +74,8 @@ struct Tab {
     seen: u64,
     /// The folder a pinned tab is in (folders.rs); empty for none.
     folder: String,
+    /// Where a pinned tab was when pinned; empty for one not pinned.
+    home: String,
 }
 
 /// A line in a panel: what it says, and what it stands for.
@@ -491,7 +493,7 @@ impl Browser {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
         let id = self.next_tab.replace(self.next_tab.get() + 1);
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new() });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new() });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -1485,6 +1487,7 @@ impl Browser {
 
     fn save(&self) {
         store::write("session.json", &self.session());
+        syncing::changed();
         if self.history_changed.replace(false) {
             store::write("history.json", &*self.history.borrow());
         }
@@ -1495,7 +1498,16 @@ impl Browser {
         let mut session = store::Session { tabs: Vec::new(), active: -1 };
         let front = self.current();
         for page in self.pages() {
-            let Some((url, private, touched, folder)) = self.tab(&page, |t| (t.url.clone(), t.private, t.seen, t.folder.clone())) else { continue };
+            // shortcut: a pin's home is taken at the first save after pinning, not the moment of it.
+            let pinned = page.is_pinned();
+            let Some((url, private, touched, folder, home)) = self.tab(&page, |t| {
+                if !pinned {
+                    t.home.clear();
+                } else if t.home.is_empty() {
+                    t.home.clone_from(&t.url);
+                }
+                (t.url.clone(), t.private, t.seen, t.folder.clone(), t.home.clone())
+            }) else { continue };
             // Private tabs and an agent's are never written down.
             if private || url.is_empty() || agent::is_agents(&page) {
                 continue;
@@ -1508,7 +1520,7 @@ impl Browser {
             let title = page.title().to_string();
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
             let folder = if pin.is_some() { folder } else { String::new() };
-            session.tabs.push(store::Entry { url, title, pin, touched, folder });
+            session.tabs.push(store::Entry { url, title, pin, touched, folder, home });
         }
         session
     }
@@ -1556,8 +1568,8 @@ impl Browser {
                 if entry.touched > 0 {
                     self.tab(&page, |t| t.seen = entry.touched);
                 }
-                if entry.pin.is_some() && !entry.folder.is_empty() {
-                    self.tab(&page, |t| t.folder.clone_from(&entry.folder));
+                if entry.pin.is_some() {
+                    self.tab(&page, |t| (t.folder.clone_from(&entry.folder), t.home.clone_from(&entry.home)));
                 }
                 page
             })
@@ -1580,7 +1592,7 @@ impl Browser {
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0, folder: String::new() });
+                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0, folder: String::new(), home: String::new() });
             }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop

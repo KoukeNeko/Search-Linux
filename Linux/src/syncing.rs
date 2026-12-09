@@ -10,9 +10,10 @@
 //! applies what changed and writes this computer's file if it changed. The Mac's format and
 //! rules, in a scope of its own: the Mac's items are another model's.
 //!
-//! What syncs: the settings in SETTINGS and the bookmarks. Never history, passwords, cookies,
-//! open tabs, extensions, the downloads folder or window sizes.
-//! shortcut: no pins, spaces or pin folders yet; they are kept per space here, the Mac's per profile.
+//! What syncs: the settings in SETTINGS, the bookmarks, the spaces (name, colour, gradient, sites)
+//! and each space's pinned tabs, by where each was when pinned, with the folder it is in. Never
+//! history, passwords, cookies, other tabs, extensions, the downloads folder or window sizes, nor
+//! which folders are folded.
 
 use crate::{store, Browser};
 use gtk::{gio, glib, prelude::*};
@@ -55,8 +56,9 @@ struct Base {
 const FORMAT: u32 = 1;
 /// How long a deletion is remembered.
 const TOMBSTONE_LIFE: f64 = 365.0 * 24.0 * 3600.0;
-/// Every bookmark gone at once is a file that didn't read far likelier than a choice: not deleted everywhere.
-const WHOLE_KINDS: [&str; 1] = ["bm:"];
+/// Every bookmark (pin, space) gone at once is a file that didn't read far likelier than a choice:
+/// not deleted everywhere.
+const WHOLE_KINDS: [&str; 3] = ["bm:", "pin:", "space:"];
 const WHOLE_KIND_FLOOR: usize = 5;
 
 /// The settings that follow you: how Search looks and behaves, not what belongs to this computer.
@@ -95,7 +97,83 @@ fn merge(maps: &[&Map]) -> Map {
 
 /// Only these are this build's to find missing and delete; anything else is carried along.
 fn understood(key: &str) -> bool {
-    key.starts_with("bm:") || key.strip_prefix("set:").is_some_and(|k| SETTINGS.contains(&k))
+    ["bm:", "pin:", "space:", "order:"].iter().any(|kind| key.starts_with(kind)) || key.strip_prefix("set:").is_some_and(|k| SETTINGS.contains(&k))
+}
+
+/// A list's order applied to what is there: the order's first, then `fallback`'s, then the rest
+/// as they come, each once.
+fn ordered(there: &[String], order: &[String], fallback: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in order.iter().chain(fallback).chain(there) {
+        if there.contains(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+fn strings(live: &BTreeMap<String, String>, key: &str) -> Vec<String> {
+    live.get(key).and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default()
+}
+
+/// The spaces the merged items say there are, in their order, each with its tabs as here; one
+/// deleted elsewhere goes, but never the one in front.
+fn merged_spaces(live: &BTreeMap<String, String>, local: &[store::Space], front: &str) -> Vec<store::Space> {
+    let found: Vec<String> = live.keys().filter_map(|k| k.strip_prefix("space:")).map(String::from).collect();
+    let mut there = found.clone();
+    if !front.is_empty() && !there.iter().any(|id| id == front) {
+        there.push(front.into());
+    }
+    let mine: Vec<String> = local.iter().map(|s| s.id.clone()).collect();
+    let list: Vec<store::Space> = ordered(&there, &strings(live, "order:spaces"), &mine)
+        .into_iter()
+        .filter_map(|id| {
+            let mut space = local.iter().find(|s| s.id == id).cloned().unwrap_or_else(|| store::Space { id: id.clone(), active: -1, ..store::Space::default() });
+            if let Some(v) = live.get(&format!("space:{id}")).and_then(|v| serde_json::from_str::<Value>(v).ok()) {
+                space.name = v["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Space").into();
+                space.colour = (v["colour"].as_u64().unwrap_or(0) as usize).min(crate::spaces::COLOURS.len() - 1);
+                space.gradient = serde_json::from_value(v["gradient"].clone()).unwrap_or_default();
+                space.sites = serde_json::from_value(v["sites"].clone()).unwrap_or_default();
+            }
+            (!space.name.is_empty()).then_some(space)
+        })
+        .collect();
+    if list.is_empty() { local.to_vec() } else { list }
+}
+
+/// A space's pins as the merged items say: (home, folder), in order.
+fn merged_pins(live: &BTreeMap<String, String>, space: &str, local: &[String]) -> Vec<(String, String)> {
+    let prefix = format!("pin:{space}:");
+    let there: Vec<String> = live.keys().filter_map(|k| k.strip_prefix(&prefix)).map(String::from).collect();
+    ordered(&there, &strings(live, &format!("order:pins:{space}")), local)
+        .into_iter()
+        .map(|home| {
+            let folder = live.get(&format!("{prefix}{home}")).and_then(|v| serde_json::from_str::<Value>(v).ok()).and_then(|v| v["folder"].as_str().map(String::from)).unwrap_or_default();
+            (home, folder)
+        })
+        .collect()
+}
+
+/// A space that isn't in front, its pins made as the items say, its other tabs as they were.
+fn repin(space: &mut store::Space, want: &[(String, String)]) {
+    let front = usize::try_from(space.active).ok().and_then(|i| space.tabs.get(i)).map(|e| (e.home().to_string(), e.pin.is_some()));
+    let (pins, rest): (Vec<store::Entry>, Vec<store::Entry>) = std::mem::take(&mut space.tabs).into_iter().partition(|t| t.pin.is_some());
+    space.tabs = want
+        .iter()
+        .map(|(home, folder)| {
+            let mut entry = pins.iter().find(|p| p.home() == home).cloned().unwrap_or_else(|| new_pin(home));
+            entry.folder.clone_from(folder);
+            entry
+        })
+        .chain(rest)
+        .collect();
+    space.active = front.and_then(|(home, pin)| space.tabs.iter().position(|e| e.home() == home && e.pin.is_some() == pin)).map_or(if space.tabs.is_empty() { -1 } else { 0 }, |i| i as i32);
+}
+
+fn new_pin(home: &str) -> store::Entry {
+    let title = crate::address::pretty(home);
+    let pin = Some(title.chars().next().unwrap_or('•').to_uppercase().to_string());
+    store::Entry { url: home.into(), title, pin, touched: 0, folder: String::new(), home: home.into() }
 }
 
 /// The items as they are here now, over what was last agreed. Joining a folder others use
@@ -194,7 +272,80 @@ impl Browser {
         for m in self.bookmarks.borrow().iter() {
             out.insert(format!("bm:{}", m.url), json!({"title": m.title, "folder": m.folder}).to_string());
         }
+        let now = self.session();
+        {
+            let mut spaces = self.spaces.borrow_mut();
+            if spaces.list.iter().any(|s| s.id.is_empty()) {
+                for space in spaces.list.iter_mut().filter(|s| s.id.is_empty()) {
+                    space.id = glib::uuid_string_random().to_string();
+                }
+                store::write("spaces.json", &*spaces);
+            }
+        }
+        let spaces = self.spaces.borrow();
+        out.insert("order:spaces".into(), json!(spaces.list.iter().map(|s| &s.id).collect::<Vec<_>>()).to_string());
+        for (i, space) in spaces.list.iter().enumerate() {
+            out.insert(format!("space:{}", space.id), json!({"name": space.name, "colour": space.colour, "gradient": space.gradient, "sites": space.sites}).to_string());
+            let tabs = if i == spaces.current { &now.tabs } else { &space.tabs };
+            let mut homes: Vec<&str> = Vec::new();
+            for pin in tabs.iter().filter(|t| t.pin.is_some()) {
+                if homes.contains(&pin.home()) {
+                    continue;
+                }
+                homes.push(pin.home());
+                out.insert(format!("pin:{}:{}", space.id, pin.home()), json!({"folder": pin.folder}).to_string());
+            }
+            if !homes.is_empty() {
+                out.insert(format!("order:pins:{}", space.id), json!(homes).to_string());
+            }
+        }
         out
+    }
+
+    /// Spaces and pins as the merged items say: the other spaces' kept tabs changed, the one in
+    /// front's pinned tabs added, moved and closed in place.
+    fn spaces_synced(&self, live: &BTreeMap<String, String>) {
+        let session = self.session();
+        let homes = |tabs: &[store::Entry]| tabs.iter().filter(|t| t.pin.is_some()).map(|t| t.home().to_string()).collect::<Vec<_>>();
+        let want = {
+            let mut spaces = self.spaces.borrow_mut();
+            let front = spaces.list.get(spaces.current).map(|s| s.id.clone()).unwrap_or_default();
+            spaces.list = merged_spaces(live, &spaces.list, &front);
+            let current = spaces.list.iter().position(|s| s.id == front).unwrap_or(0);
+            spaces.current = current;
+            for space in spaces.list.iter_mut().enumerate().filter(|(i, _)| *i != current).map(|(_, s)| s) {
+                let local = homes(&space.tabs);
+                repin(space, &merged_pins(live, &space.id, &local));
+            }
+            merged_pins(live, &spaces.list[current].id, &homes(&session.tabs))
+        };
+        let have: Vec<(String, String)> = session.tabs.iter().filter(|t| t.pin.is_some()).map(|t| (t.home().to_string(), t.folder.clone())).collect();
+        if have != want {
+            // Only the pins a session keeps: a private or an agent's pinned tab is left alone.
+            let home = |p: &adw::TabPage| self.tab(p, |t| (!t.private).then(|| t.home.clone())).flatten().filter(|_| !crate::agent::is_agents(p));
+            let pins = || self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| Some((home(&p)?, p))).collect::<Vec<_>>();
+            self.restoring.set(true);
+            for (h, page) in pins() {
+                if !want.iter().any(|(w, _)| *w == h) {
+                    self.tabs.set_page_pinned(&page, false);
+                    self.tabs.close_page(&page);
+                }
+            }
+            for (i, (h, folder)) in want.iter().enumerate() {
+                let page = pins().into_iter().find(|(p, _)| p == h).map(|(_, p)| p).unwrap_or_else(|| {
+                    let page = self.add_page(h, None, false, None);
+                    self.tabs.set_page_pinned(&page, true);
+                    self.tab(&page, |t| t.home.clone_from(h));
+                    page
+                });
+                self.tab(&page, |t| t.folder.clone_from(folder));
+                self.tabs.reorder_page(&page, i as i32);
+            }
+            self.restoring.set(false);
+            self.folders_changed();
+        }
+        self.spaces_changed();
+        self.save();
     }
 
     fn sync_apply(&self, live: &BTreeMap<String, String>, before: &BTreeMap<String, String>) {
@@ -236,6 +387,10 @@ impl Browser {
             }
             *self.bookmarks.borrow_mut() = list;
             self.bookmarks_changed();
+        }
+        let spaced = |m: &BTreeMap<String, String>| m.iter().filter(|(k, _)| ["space:", "pin:", "order:"].iter().any(|p| k.starts_with(p))).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+        if spaced(live) != spaced(before) {
+            self.spaces_synced(live);
         }
     }
 
@@ -361,6 +516,32 @@ mod tests {
         let removed = pass(&items(&[("set:engine", "\"ddg\"")]), Some(&with_unknown), &[], "A", 200.0);
         assert_eq!(removed["bm:https://a/"].v, None);
         assert_eq!(removed["future:x"].v.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn spaces_and_pins() {
+        let pin = |url: &str, home: &str| store::Entry { url: url.into(), pin: Some("P".into()), home: home.into(), ..store::Entry::default() };
+        let tab = |url: &str| store::Entry { url: url.into(), ..store::Entry::default() };
+        let space = |id: &str, tabs: Vec<store::Entry>| store::Space { id: id.into(), name: id.into(), tabs, active: 1, ..store::Space::default() };
+        let local = [space("a", vec![pin("https://x/2", "https://x/"), tab("https://t/")]), space("b", vec![])];
+        let live = items(&[
+            ("order:spaces", r#"["c","a"]"#),
+            ("space:a", r#"{"name":"Work","colour":2}"#),
+            ("space:c", r#"{"name":"New"}"#),
+            ("pin:a:https://x/", r#"{"folder":"F"}"#),
+            ("pin:a:https://y/", "{}"),
+            ("order:pins:a", r#"["https://y/","https://x/"]"#),
+        ]);
+        // b deleted elsewhere goes, unless in front; c comes; the order is the items'.
+        let got = merged_spaces(&live, &local, "a");
+        assert_eq!(got.iter().map(|s| (s.id.as_str(), s.name.as_str())).collect::<Vec<_>>(), [("c", "New"), ("a", "Work")]);
+        assert_eq!(got[1].colour, 2);
+        assert_eq!(merged_spaces(&live, &local, "b").len(), 3);
+        // a's pins: y new, x kept on the page it was showing, in its folder; its tab after, still in front.
+        let mut a = got[1].clone();
+        repin(&mut a, &merged_pins(&live, "a", &[]));
+        assert_eq!(a.tabs.iter().map(|e| (e.url.as_str(), e.folder.as_str(), e.pin.is_some())).collect::<Vec<_>>(), [("https://y/", "", true), ("https://x/2", "F", true), ("https://t/", "", false)]);
+        assert_eq!(a.active, 2);
     }
 
     #[test]

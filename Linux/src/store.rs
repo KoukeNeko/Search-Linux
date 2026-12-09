@@ -129,6 +129,15 @@ pub struct Entry {
     /// The folder a pinned tab is in, among the pinned rows (the Mac's PinFolders).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// Where a pinned tab was when pinned (the Mac's PinDef.home): what it syncs as.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub home: String,
+}
+
+impl Entry {
+    pub fn home(&self) -> &str {
+        if self.home.is_empty() { &self.url } else { &self.home }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -362,6 +371,9 @@ impl Default for Settings {
 /// spaces.json: named sets of tabs. The one in use is in session.json.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Space {
+    /// What sync calls it (syncing.rs), given at its first pass.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub name: String,
     #[serde(default)]
     pub tabs: Vec<Entry>,
