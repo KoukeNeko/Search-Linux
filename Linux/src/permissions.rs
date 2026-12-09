@@ -32,6 +32,10 @@ fn origin(uri: &str) -> Option<String> {
 /// What a request wants, in the question's words; None for one WebKit may answer itself.
 fn wants(request: &webkit::PermissionRequest) -> Option<&'static str> {
     if let Some(media) = request.downcast_ref::<webkit::UserMediaPermissionRequest>() {
+        // A screen is asked for as a video device too.
+        if webkit::functions::user_media_permission_is_for_display_device(media) {
+            return Some("screen");
+        }
         return Some(match (media.is_for_video_device(), media.is_for_audio_device()) {
             (true, true) => "camera and microphone",
             (true, false) => "camera",

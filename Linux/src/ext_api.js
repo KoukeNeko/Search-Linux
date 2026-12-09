@@ -789,12 +789,41 @@
     );
     const debuggerApi = { attach: call("unsupported", () => ["debugger"]), detach: quiet(undefined), sendCommand: call("unsupported", () => ["debugger"]), getTargets: quiet([]), onEvent: event("debugger.onEvent"), onDetach: event("debugger.onDetach") };
     const proxy = { settings: { get: call("proxy.get"), set: call("proxy.set"), clear: call("proxy.clear"), onChange: event("proxy.settings.onChange") }, onProxyError: event("proxy.onProxyError") };
+    // Screen capture (the Mac's ExtensionCapture) on getDisplayMedia: the desktop's own picker says
+    // what is shared, a screen or a window, since WebKitGTK can't capture one tab by itself. A
+    // stream id stands for "the screen" and Chrome's getUserMedia({chromeMediaSource}) takes it.
+    const streamId = () => `search-screen-${Math.random().toString(36).slice(2)}`;
+    const desktopCapture = {
+      chooseDesktopMedia(sources, tab, callback) {
+        const done = typeof tab === "function" ? tab : callback;
+        setTimeout(() => done && done(streamId(), { canRequestAudioTrack: (sources || []).includes("audio") }), 0);
+        return 1;
+      },
+      cancelChooseDesktopMedia: () => {},
+      DesktopCaptureSourceType: { SCREEN: "screen", WINDOW: "window", TAB: "tab", AUDIO: "audio" },
+    };
+    const shared = (options) => navigator.mediaDevices.getDisplayMedia({ video: true, audio: !!(options && options.audio) });
+    const tabCapture = {
+      capture: (options, callback) => {
+        const stream = shared(options);
+        if (!callback) return stream;
+        stream.then(callback, () => callback(null));
+      },
+      getMediaStreamId: (options, callback) => (callback ? setTimeout(() => callback(streamId()), 0) : Promise.resolve(streamId())),
+      getCapturedTabs: quiet([]),
+      onStatusChanged: event("tabCapture.onStatusChanged"),
+    };
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      const own = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      const screen = (c) => !!c && typeof c === "object" && /^(desktop|tab|screen)$/.test((c.mandatory && c.mandatory.chromeMediaSource) || c.chromeMediaSource || "");
+      navigator.mediaDevices.getUserMedia = (c = {}) => (screen(c.video) || screen(c.audio) ? shared({ audio: !!c.audio }) : own(c));
+    }
     const omnibox = { setDefaultSuggestion: quiet(undefined), onInputStarted: event("omnibox.onInputStarted"), onInputChanged: event("omnibox.onInputChanged"), onInputEntered: event("omnibox.onInputEntered"), onInputCancelled: event("omnibox.onInputCancelled"), onDeleteSuggestion: event("omnibox.onDeleteSuggestion") };
 
     Object.assign(chrome, {
       tabs, windows, action, scripting, userScripts, webRequest, webNavigation, alarms, notifications, permissions, cookies, commands,
       downloads, history, bookmarks, offscreen, sidePanel, identity, privacy, browsingData, sessions, tts, idle, fontSettings, topSites,
-      tabGroups, system, power, declarativeContent, extension, contentSettings, proxy, omnibox,
+      tabGroups, system, power, declarativeContent, extension, contentSettings, proxy, omnibox, desktopCapture, tabCapture,
       contextMenus: menus, menus, declarativeNetRequest: dnr, debugger: debuggerApi,
       browserAction: action, pageAction: { ...action, show: call("action.set", (tabId) => ["enabled", { tabId, value: true }]), hide: call("action.set", (tabId) => ["enabled", { tabId, value: false }]) },
       management: { getSelf: call("management.getSelf"), getAll: call("management.getAll"), get: call("management.get"), setEnabled: quiet(undefined), uninstallSelf: call("management.uninstallSelf"), onInstalled: event("management.onInstalled"), onUninstalled: event("management.onUninstalled"), onEnabled: event("management.onEnabled"), onDisabled: event("management.onDisabled") },

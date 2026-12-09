@@ -887,8 +887,20 @@ impl Browser {
     fn ext_view(self: &Rc<Self>, id: &str, kind: &str) -> webkit::WebView {
         let content = webkit::UserContentManager::new();
         content.register_script_message_handler_with_reply(PAGE_HANDLER, None);
-        let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).build();
+        let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).enable_media_stream(true).enable_webrtc(true).build();
         let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&settings).user_content_manager(&content).build();
+        // The screen shared with an extension that asks for desktopCapture or tabCapture, the
+        // desktop's own picker saying what (ext_api.js); camera, microphone and the rest refused.
+        let (b, ext) = (self.clone(), id.to_string());
+        view.connect_permission_request(move |_, request| {
+            let screen = request.downcast_ref::<webkit::UserMediaPermissionRequest>().is_some_and(webkit::functions::user_media_permission_is_for_display_device);
+            if screen && b.ext(&ext, |e| e.has("desktopCapture") || e.has("tabCapture")).unwrap_or(false) {
+                request.allow();
+            } else {
+                request.deny();
+            }
+            true
+        });
         let hosts = self.ext(id, |e| host_patterns(&e.manifest)).unwrap_or_default();
         let allow: Vec<String> = hosts.iter().map(|h| if h == "<all_urls>" { "*://*/*".into() } else { h.clone() }).collect();
         view.set_cors_allowlist(&allow.iter().map(String::as_str).collect::<Vec<_>>());
