@@ -8,10 +8,13 @@ use crate::Browser;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use webkit::prelude::*;
 
 thread_local! {
     /// The tab line of a row showing its folded folder's line instead.
     static ASIDE: RefCell<HashMap<gtk::ListBoxRow, gtk::Widget>> = RefCell::default();
+    /// Each pinned tab's page as it was last in front, for its card (PinPreview).
+    static KEPT: RefCell<HashMap<adw::TabPage, gdk::Texture>> = RefCell::default();
 }
 
 impl Browser {
@@ -70,10 +73,56 @@ impl Browser {
         self.tabs.pages().connect_items_changed(move |_, _, _, _| b.folders_changed());
     }
 
+    /// The Mac's PinPreview: resting on a pinned tab not in front shows a card of its page's
+    /// picture, title and site. The picture is the one kept when it was last in front
+    /// (`keep_picture`), so a tab put to sleep keeps it; none for a private tab or before that.
+    pub fn glance(self: &Rc<Self>, row: &gtk::ListBoxRow, page: &adw::TabPage) {
+        row.set_has_tooltip(true);
+        let (b, page) = (self.clone(), page.clone());
+        row.connect_query_tooltip(move |_, _, _, _, tip| {
+            let title = page.title();
+            if !page.is_pinned() || b.current().as_ref() == Some(&page) || b.in_pair(&page) {
+                tip.set_text(Some(&title));
+                return true;
+            }
+            let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
+            if let Some(picture) = KEPT.with_borrow(|kept| kept.get(&page).cloned()) {
+                let picture = gtk::Picture::builder().paintable(&picture).build();
+                card.append(&adw::Clamp::builder().maximum_size(260).tightening_threshold(260).child(&picture).build());
+            }
+            card.append(&gtk::Label::builder().label(title.as_str()).xalign(0.0).wrap(true).lines(2).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(34).build());
+            let site = crate::address::site(&b.url(&page)).unwrap_or_default();
+            let line = if b.view(&page).is_none() { format!("{site} · Asleep") } else { site };
+            card.append(&gtk::Label::builder().label(&line).xalign(0.0).css_classes(["caption", "dim-label"]).build());
+            tip.set_custom(Some(&card));
+            true
+        });
+    }
+
+    /// The pinned tab in front, pictured as it is, for its card once it isn't.
+    fn keep_picture(&self) {
+        let Some(page) = self.current().filter(adw::TabPage::is_pinned) else { return };
+        let Some(view) = self.view(&page).filter(|_| self.tab(&page, |t| !t.private).unwrap_or(false)) else { return };
+        view.snapshot(webkit::SnapshotRegion::Visible, webkit::SnapshotOptions::NONE, crate::NO_CANCEL, move |picture| {
+            if let Ok(picture) = picture {
+                KEPT.with_borrow_mut(|kept| kept.insert(page, picture));
+            }
+        });
+    }
+
+    pub fn forget_picture(&self, page: &adw::TabPage) {
+        KEPT.with_borrow_mut(|kept| kept.remove(page));
+    }
+
     /// A right-click on the column where there is no tab (the Mac's ColumnMenu): a new tab, what
     /// is on the clipboard, and the column's own settings. A tab's and a folder's keep their own.
     pub fn column_menu(self: &Rc<Self>) {
         let Some(column) = self.list.ancestor(gtk::ScrolledWindow::static_type()) else { return };
+        // The pointer going to the column is the moment before another tab comes to the front.
+        let enter = gtk::EventControllerMotion::new();
+        let b = self.clone();
+        enter.connect_enter(move |_, _, _| b.keep_picture());
+        column.add_controller(enter);
         let menu = gio::Menu::new();
         menu.append(Some("New Tab"), Some("win.new-tab"));
         menu.append(Some("Paste and Go"), Some("win.paste-go"));

@@ -1594,6 +1594,9 @@ impl Browser {
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
                 b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0, folder: String::new(), home: String::new() });
             }
+            if closes {
+                b.forget_picture(page);
+            }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop
         });
@@ -1653,7 +1656,6 @@ impl Browser {
             line.append(&letter);
             let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
             page.bind_property("title", &title, "label").sync_create().build();
-            page.bind_property("title", &title, "tooltip-text").sync_create().build();
             let pin = gtk::Image::builder().icon_name("view-pin-symbolic").css_classes(["dim-label"]).build();
             page.bind_property("pinned", &pin, "visible").sync_create().build();
             let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close Tab").valign(gtk::Align::Center).css_classes(["flat", "circular"]).build();
@@ -1666,6 +1668,7 @@ impl Browser {
             line.append(&close);
             let row = gtk::ListBoxRow::builder().child(&line).build();
             Browser::drag_to_split(&row);
+            b.glance(&row, &page);
 
             let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
             let (b2, r) = (b.clone(), row.clone());
