@@ -353,6 +353,9 @@ pub struct Space {
     pub tabs: Vec<Entry>,
     #[serde(default)]
     pub active: i32,
+    /// Which of spaces::COLOURS washes its window; 0 none.
+    #[serde(default)]
+    pub colour: usize,
 }
 
 #[derive(Serialize, Deserialize)]

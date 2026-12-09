@@ -212,7 +212,16 @@ impl Browser {
         let spaces_menu = gio::Menu::new();
         let spaces_all = gio::Menu::new();
         spaces_all.append_section(None, &spaces_menu);
-        spaces_all.append_section(None, &menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space"), ("Delete Space…", "win.delete-space")]));
+        let colours = gio::Menu::new();
+        for (i, (name, _)) in spaces::COLOURS.iter().enumerate() {
+            let item = gio::MenuItem::new(Some(name), None);
+            item.set_action_and_target_value(Some("win.space-colour"), Some(&(i as i32).to_variant()));
+            colours.append_item(&item);
+        }
+        let space_items = menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space")]);
+        space_items.append_submenu(Some("Colour"), &colours);
+        space_items.append_item(&gio::MenuItem::new(Some("Delete Space…"), Some("win.delete-space")));
+        spaces_all.append_section(None, &space_items);
         menu.insert_submenu(1, Some("Spaces"), &spaces_all);
 
         let header = adw::HeaderBar::new();
@@ -284,7 +293,9 @@ impl Browser {
         // Which space this is, and the others; shown once there is more than one.
         let space_button = gtk::MenuButton::builder().menu_model(&spaces_all).tooltip_text("Spaces").css_classes(["flat"]).visible(false).build();
         side_header.pack_start(&space_button);
-        let side = adw::ToolbarView::new();
+        // Washed with the space's colour (spaces.rs), as `bars` is above the page.
+        let side = adw::ToolbarView::builder().css_classes(["space-side"]).build();
+        bars.add_css_class("space-bars");
         side.add_top_bar(&side_header);
         side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build()));
 
@@ -2184,6 +2195,17 @@ impl Browser {
             }
         });
         self.window.add_action(&space);
+        let colour = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or(0, |s| s.colour);
+        let space_colour = gio::SimpleAction::new_stateful("space-colour", Some(glib::VariantTy::INT32), &(colour as i32).to_variant());
+        let b = self.clone();
+        space_colour.connect_activate(move |_, n| {
+            if let Some(n) = n.and_then(|n| n.get::<i32>()).and_then(|n| usize::try_from(n).ok()) {
+                b.colour_space(n);
+            }
+        });
+        self.window.add_action(&space_colour);
+        let b = self.clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| b.wash());
         for n in 0..9 {
             app.set_accels_for_action(&format!("win.space({n})"), &[&format!("<Ctrl><Alt>{}", n + 1)]);
         }

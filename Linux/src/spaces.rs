@@ -5,7 +5,58 @@ use adw::prelude::*;
 use gtk::gio;
 use std::rc::Rc;
 
+/// The Mac's space colours, picked to read on a light ground and a dark one; the first is none.
+pub const COLOURS: [(&str, (u8, u8, u8)); 6] = [("None", (0, 0, 0)), ("Blue", (66, 133, 245)), ("Green", (51, 168, 115)), ("Orange", (245, 158, 51)), ("Red", (230, 84, 102)), ("Violet", (158, 102, 230))];
+
+thread_local!(static WASH: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() });
+
+/// A space's colour washes the tab column and the bars above the page, never the page: faint, as
+/// on the Mac (7%, 11% on a dark ground, which swallows more of it), to tell at the edge of the
+/// eye which space this is.
+fn wash_css() -> String {
+    let mut css = String::new();
+    for (i, (_, (r, g, b))) in COLOURS.iter().enumerate().skip(1) {
+        for (suffix, a) in [("", 0.07), ("-dark", 0.11)] {
+            css += &format!("window.space-{i}{suffix} .space-side, window.space-{i}{suffix} .space-bars > .top-bar {{ background-image: image(rgba({r},{g},{b},{a})); }}\n");
+        }
+    }
+    css
+}
+
 impl Browser {
+    /// The space's colour on the window, as it is now and in the desktop's light or dark.
+    pub fn wash(&self) {
+        WASH.with(|wash| {
+            wash.get_or_init(|| {
+                let provider = gtk::CssProvider::new();
+                provider.load_from_string(&wash_css());
+                gtk::style_context_add_provider_for_display(&gtk::prelude::WidgetExt::display(&self.window),&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+                provider
+            });
+        });
+        for i in 1..COLOURS.len() {
+            self.window.remove_css_class(&format!("space-{i}"));
+            self.window.remove_css_class(&format!("space-{i}-dark"));
+        }
+        let colour = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or(0, |s| s.colour);
+        if (1..COLOURS.len()).contains(&colour) {
+            let dark = if adw::StyleManager::default().is_dark() { "-dark" } else { "" };
+            self.window.add_css_class(&format!("space-{colour}{dark}"));
+        }
+    }
+
+    /// The space's colour as picked from the Spaces menu.
+    pub fn colour_space(&self, colour: usize) {
+        {
+            let mut spaces = self.spaces.borrow_mut();
+            let current = spaces.current;
+            if let Some(space) = spaces.list.get_mut(current) {
+                space.colour = colour.min(COLOURS.len() - 1);
+            }
+        }
+        self.spaces_changed();
+    }
+
     /// The menu of spaces, and the name on the sidebar's button, as they are now.
     pub fn spaces_changed(&self) {
         let spaces = self.spaces.borrow();
@@ -30,8 +81,13 @@ impl Browser {
         if let Some(action) = self.window.lookup_action("space").and_downcast::<gio::SimpleAction>() {
             action.set_state(&(spaces.current as i32).to_variant());
         }
+        if let Some(action) = self.window.lookup_action("space-colour").and_downcast::<gio::SimpleAction>() {
+            action.set_state(&(spaces.list.get(spaces.current).map_or(0, |s| s.colour) as i32).to_variant());
+        }
         self.enable("delete-space", spaces.list.len() > 1);
         store::write("spaces.json", &*spaces);
+        drop(spaces);
+        self.wash();
     }
 
     /// The tabs of another space; this one's are kept for coming back.
