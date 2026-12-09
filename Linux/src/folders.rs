@@ -2,12 +2,12 @@
 //! pinned tab may be in a named folder, drawn in the sidebar under the folder's line, which a
 //! click folds and opens. Which folder is the tab's own, kept with it in session.json; which
 //! folders are folded, in settings.json. A folder's tabs stay side by side in the row.
-//! shortcut: one level of folders, and no dragging into one; nested and dropped-in folders when asked.
+//! shortcut: one level of folders; nested folders when asked.
 
 use crate::Browser;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
 thread_local! {
     /// The tab line of a row showing its folded folder's line instead.
@@ -83,7 +83,11 @@ impl Browser {
         line.append(&gtk::Image::from_icon_name("folder-symbolic"));
         line.append(&gtk::Label::builder().label(folder).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["heading"]).build());
         // Focus going into a row picks that row's tab: a click on the line keeps it where it is.
-        let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line"]).focus_on_click(false).tooltip_text(if folded { "Open folder" } else { "Fold folder" }).build();
+        let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line"]).focus_on_click(false).build();
+        // Folded, the peek says what is in it.
+        if !folded {
+            button.set_tooltip_text(Some("Fold folder"));
+        }
         let (b, name) = (self.clone(), folder.to_string());
         button.connect_clicked(move |_| {
             {
@@ -122,7 +126,92 @@ impl Browser {
             popover.popup();
         });
         button.add_controller(click);
+        // A tab dragged from the column onto the line goes into the folder.
+        let target = gtk::DropTarget::builder().actions(gdk::DragAction::MOVE).build();
+        target.set_types(&[glib::Type::STRING]);
+        target.connect_accept(|_, _| crate::split::dragging());
+        let (b, name) = (self.clone(), folder.to_string());
+        target.connect_drop(move |_, _, _, _| {
+            let Some(at) = crate::split::take_dragged() else { return false };
+            let (b, name, page) = (b.clone(), name.clone(), b.tabs.nth_page(at as i32));
+            // The line is made again as the folder changes: after the drop is over.
+            glib::idle_add_local_once(move || b.put_in_folder(&page, &name));
+            true
+        });
+        button.add_controller(target);
+        if folded {
+            self.peek_on_hover(&button, folder);
+        }
         button.upcast()
+    }
+
+    /// The pointer resting on a folded folder's line shows its tabs beside it, the one looked at
+    /// last first (the Mac's FolderPeek); a click goes to one, the folder staying folded. It never
+    /// takes the keys from the page, and goes once the pointer has been off the line and the list a moment.
+    fn peek_on_hover(self: &Rc<Self>, line: &gtk::Button, folder: &str) {
+        let motion = gtk::EventControllerMotion::new();
+        let (b, name, anchor) = (self.clone(), folder.to_string(), line.clone());
+        motion.connect_enter(move |motion, _, _| {
+            let (b, name, anchor, motion) = (b.clone(), name.clone(), anchor.clone(), motion.clone());
+            glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                let open = std::iter::successors(anchor.first_child(), |c| c.next_sibling()).any(|c| c.is::<gtk::Popover>());
+                if motion.contains_pointer() && !open {
+                    b.folder_peek(&anchor, &motion, &name);
+                }
+            });
+        });
+        line.add_controller(motion);
+    }
+
+    fn folder_peek(self: &Rc<Self>, anchor: &gtk::Button, on_line: &gtk::EventControllerMotion, folder: &str) {
+        let mut pages: Vec<(u64, adw::TabPage)> = self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(&p, |t| (t.folder == folder).then_some(t.seen)).flatten().map(|seen| (seen, p))).collect();
+        if pages.is_empty() {
+            return;
+        }
+        pages.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
+        let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+        let popover = gtk::Popover::builder().child(&list).autohide(false).has_arrow(false).position(gtk::PositionType::Right).build();
+        for (_, page) in pages {
+            let row = gtk::Box::builder().spacing(8).build();
+            let icon = page.icon().map(|i| gtk::Image::from_gicon(&i)).unwrap_or_else(|| gtk::Image::from_icon_name("web-browser-symbolic"));
+            row.append(&icon);
+            row.append(&gtk::Label::builder().label(page.title()).xalign(0.0).max_width_chars(32).ellipsize(gtk::pango::EllipsizeMode::End).build());
+            let button = gtk::Button::builder().child(&row).css_classes(["flat"]).focus_on_click(false).build();
+            let (b, p, pop) = (self.clone(), page.clone(), popover.clone());
+            button.connect_clicked(move |_| {
+                pop.popdown();
+                b.tabs.set_selected_page(&p);
+            });
+            list.append(&button);
+        }
+        popover.set_parent(anchor);
+        let on_list = gtk::EventControllerMotion::new();
+        popover.add_controller(on_list.clone());
+        let away = {
+            let (pop, on_line, on_list) = (popover.downgrade(), on_line.downgrade(), on_list.downgrade());
+            move || {
+                let (pop, on_line, on_list) = (pop.clone(), on_line.clone(), on_list.clone());
+                glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                    let (Some(pop), Some(on_line), Some(on_list)) = (pop.upgrade(), on_line.upgrade(), on_list.upgrade()) else { return };
+                    if !on_line.contains_pointer() && !on_list.contains_pointer() {
+                        pop.popdown();
+                    }
+                });
+            }
+        };
+        let left = away.clone();
+        on_list.connect_leave(move |_| left());
+        let left = on_line.connect_leave(move |_| away());
+        let on_line = on_line.clone();
+        let left = RefCell::new(Some(left));
+        popover.connect_closed(move |p| {
+            if let Some(id) = left.take() {
+                on_line.disconnect(id);
+            }
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
     }
 
     /// Puts a tab in a folder, pinned, beside the folder's other tabs; empty takes it out.

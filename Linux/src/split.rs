@@ -16,6 +16,16 @@ thread_local! {
     static DRAGGING: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
+/// Whether a tab of the sidebar is being dragged.
+pub fn dragging() -> bool {
+    DRAGGING.get().is_some()
+}
+
+/// The position of the tab dragged, once, as it is dropped.
+pub fn take_dragged() -> Option<u32> {
+    DRAGGING.take()
+}
+
 impl Browser {
     /// Side by side, or one above the other; a split already showing turns at once.
     pub fn toggle_stacked(self: &Rc<Self>) {
