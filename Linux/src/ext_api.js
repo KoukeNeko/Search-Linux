@@ -86,6 +86,8 @@
     }
   }
   const event = (name) => events.get(name) || new Event(name);
+  // webRequest listeners' extraInfoSpec, for onAuthRequired's "blocking" or "asyncBlocking".
+  const authSpecs = new WeakMap();
 
   // ---- An extension's own fetch to a site it may reach goes through Search, which sends the
   // site's cookies with it as Chrome does (WebKit counts it cross-site). Search answers "pass"
@@ -238,6 +240,26 @@
           port.onDisconnect.emit([port]);
         }
         return JSON.stringify({ value: !!port });
+      }
+      case "webRequest.onAuthRequired": {
+        // The first listener to give credentials: by what it returns ("blocking"), or through
+        // the callback ("asyncBlocking"), a minute at most.
+        for (const listener of [...event(m.event).listeners]) {
+          const spec = authSpecs.get(listener) || [];
+          try {
+            const answer = spec.includes("asyncBlocking")
+              ? await new Promise((resolve) => {
+                  listener(m.args[0], resolve);
+                  setTimeout(resolve, 60000);
+                })
+              : await listener(m.args[0]);
+            if (answer?.authCredentials) return JSON.stringify({ value: answer.authCredentials });
+            if (answer?.cancel) return JSON.stringify({ value: null });
+          } catch (error) {
+            console.error("webRequest.onAuthRequired:", error);
+          }
+        }
+        return JSON.stringify({ none: true });
       }
       case "eval": {
         // scripting.executeScript's func, with its arguments, where the content scripts run.
@@ -552,9 +574,14 @@
       ResourceType: { MAIN_FRAME: "main_frame", SUB_FRAME: "sub_frame", STYLESHEET: "stylesheet", SCRIPT: "script", IMAGE: "image", FONT: "font", OBJECT: "object", XMLHTTPREQUEST: "xmlhttprequest", PING: "ping", CSP_REPORT: "csp_report", MEDIA: "media", WEBSOCKET: "websocket", WEBTRANSPORT: "webtransport", WEBBUNDLE: "webbundle", OTHER: "other" },
       RuleActionType: { BLOCK: "block", REDIRECT: "redirect", ALLOW: "allow", UPGRADE_SCHEME: "upgradeScheme", MODIFY_HEADERS: "modifyHeaders", ALLOW_ALL_REQUESTS: "allowAllRequests" },
     };
-    // Search can't hold a request in flight: these never fire, so nothing waits on them.
+    // Search can't hold a request in flight: these never fire, so nothing waits on them, but for
+    // onAuthRequired, asked when a proxy an extension set wants a password (see __searchExtDeliver).
     const webRequestEvent = (name) => {
       const e = event(`webRequest.${name}`);
+      e.addListener = (listener, filter, spec) => {
+        authSpecs.set(listener, spec || []);
+        Event.prototype.addListener.call(e, listener);
+      };
       return e;
     };
     const webRequest = Object.fromEntries(

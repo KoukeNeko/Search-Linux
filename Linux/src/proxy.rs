@@ -216,6 +216,11 @@ pub fn extension_restore(enabled: impl Fn(&str) -> bool) {
     }
 }
 
+/// The extension whose proxy is in use, if one's is.
+pub fn extension_owner() -> Option<String> {
+    EXTENSION.with_borrow(|e| e.as_ref().map(|e| e.0.clone()))
+}
+
 /// chrome.proxy.settings.get, as Chrome answers it.
 pub fn extension_get(id: &str) -> serde_json::Value {
     EXTENSION.with_borrow(|e| match e {

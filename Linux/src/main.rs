@@ -585,6 +585,8 @@ impl Browser {
             }
         });
         let b = self.clone();
+        view.connect_authenticate(move |view, request| b.ext_proxy_auth(view, request));
+        let b = self.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {
             let link = hit.link_uri().filter(|_| hit.context_is_link());
             b.status.set_visible(link.is_some());
