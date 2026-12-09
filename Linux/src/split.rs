@@ -41,11 +41,16 @@ impl Browser {
     /// A tab row that can be dragged onto the page to show it beside the one in front (the Mac's PaneStage).
     pub fn drag_to_split(row: &gtk::ListBoxRow) {
         let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
-        let r = row.clone();
-        drag.connect_prepare(move |_, _, _| {
+        // Where the row was taken, so it goes with the pointer held there (the Mac's TabLift).
+        let (r, at) = (row.clone(), Rc::new(Cell::new((0, 0))));
+        let held = at.clone();
+        drag.connect_prepare(move |_, x, y| {
             DRAGGING.set(u32::try_from(r.index()).ok());
+            held.set((x as i32, y as i32));
             Some(gdk::ContentProvider::for_value(&"search-tab".to_value()))
         });
+        let r = row.clone();
+        drag.connect_drag_begin(move |drag, _| drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&r))), at.get().0, at.get().1));
         drag.connect_drag_end(|_, _, _| DRAGGING.set(None));
         row.add_controller(drag);
     }
