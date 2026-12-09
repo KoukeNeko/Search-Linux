@@ -124,9 +124,12 @@ impl Browser {
 
     /// What isn't here yet goes in, said in a toast; pages already in history are visited more, and
     /// another browser's open tabs come asleep at the end of this space, as on the Mac.
-    fn add_bookmarks(&self, found: Vec<Bookmark>, visits: Vec<store::Visit>, tabs: &[(String, String)], from: &str) {
-        for (url, title) in tabs {
-            self.add_page(url, Some(title), false, None);
+    fn add_bookmarks(&self, found: Vec<Bookmark>, visits: Vec<store::Visit>, tabs: &[Tab], from: &str) {
+        for (url, title, pinned) in tabs {
+            let page = self.add_page(url, Some(title), false, None);
+            if *pinned {
+                self.tabs.set_page_pinned(&page, true);
+            }
         }
         let pages = store::merge_history(&mut self.history.borrow_mut(), visits);
         if pages > 0 {
@@ -299,7 +302,7 @@ pub struct Found {
     /// History files, read when imported.
     pub files: Vec<std::path::PathBuf>,
     /// Open tabs, (address, title).
-    pub tabs: Vec<(String, String)>,
+    pub tabs: Vec<Tab>,
     /// Saved passwords, read when imported: a Chromium browser's "Login Data" files, a Firefox
     /// one's logins.json.
     pub logins: Vec<std::path::PathBuf>,
@@ -313,7 +316,7 @@ pub fn other_browsers() -> Vec<Found> {
     ];
     const GECKO: [(&str, &str); 6] = [("Firefox", ".mozilla/firefox"), ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"), ("LibreWolf", ".librewolf"), ("Zen", ".zen"), ("Floorp", ".floorp")];
     let mut out: Vec<Found> = vec![];
-    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>, tabs: Vec<(String, String)>, logins: Vec<std::path::PathBuf>| {
+    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>, tabs: Vec<Tab>, logins: Vec<std::path::PathBuf>| {
         let i = out.iter().position(|f| f.name == name).unwrap_or_else(|| {
             out.push(Found { name: name.to_string(), marks: vec![], files: vec![], tabs: vec![], logins: vec![] });
             out.len() - 1
@@ -367,7 +370,7 @@ pub fn other_browsers() -> Vec<Found> {
 
 /// A Gecko session store's open tabs, every ordinary window's in order (ImportGeckoTabs.swift):
 /// each tab's page the entry it was on, web pages only. With no window open, the last one closed.
-fn gecko_tabs(text: &str) -> Vec<(String, String)> {
+fn gecko_tabs(text: &str) -> Vec<Tab> {
     let Ok(top) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
     let ordinary = |w: &&serde_json::Value| w["isPrivate"] != true && w["isPopup"] != true;
     let mut windows: Vec<&serde_json::Value> = top["windows"].as_array().into_iter().flatten().filter(ordinary).collect();
@@ -379,7 +382,7 @@ fn gecko_tabs(text: &str) -> Vec<(String, String)> {
         let Some(entries) = tab["entries"].as_array().filter(|e| !e.is_empty()) else { continue };
         let at = tab["index"].as_u64().map_or(entries.len(), |i| (i as usize).clamp(1, entries.len())) - 1;
         let Some(url) = entries[at]["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) else { continue };
-        out.push((url.to_string(), entries[at]["title"].as_str().unwrap_or("").to_string()));
+        out.push((url.to_string(), entries[at]["title"].as_str().unwrap_or("").to_string(), tab["pinned"] == true));
     }
     out
 }
@@ -418,11 +421,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// An imported open tab: its address, title, and whether it was pinned there.
+pub type Tab = (String, String, bool);
+
 /// A Chromium session file's open tabs (SNSS, the Mac's ImportSession.swift): "SNSS", a version,
 /// then frames of a size, a command and its bytes, appended as the browser goes. Each ordinary
-/// window's tabs in order, each on the page it was showing, web pages only.
-// shortcut: pins and tab groups aren't brought; Search's import makes plain tabs.
-fn chromium_tabs(data: &[u8]) -> Vec<(String, String)> {
+/// window's tabs in order, each on the page it was showing, web pages only, its pin kept.
+// shortcut: a tab group's tabs come as plain tabs; Search here has no tab groups to put them in.
+fn chromium_tabs(data: &[u8]) -> Vec<Tab> {
     use std::collections::{BTreeMap, HashMap};
     let mut file = Cursor(data);
     if file.bytes(4) != Some(b"SNSS") || !matches!(file.i32(), Some(1 | 3)) {
@@ -431,6 +437,7 @@ fn chromium_tabs(data: &[u8]) -> Vec<(String, String)> {
     let (mut window_of, mut window_order, mut window_type) = (HashMap::<i32, i32>::new(), Vec::<i32>::new(), HashMap::<i32, i32>::new());
     let (mut index, mut seen, mut selected) = (HashMap::<i32, i32>::new(), HashMap::<i32, usize>::new(), HashMap::<i32, i32>::new());
     let mut entries: HashMap<i32, BTreeMap<i32, (String, String)>> = HashMap::new();
+    let mut pinned = std::collections::HashSet::<i32>::new();
     let note = |seen: &mut HashMap<i32, usize>, tab: i32| {
         let n = seen.len();
         seen.entry(tab).or_insert(n);
@@ -470,9 +477,17 @@ fn chromium_tabs(data: &[u8]) -> Vec<(String, String)> {
                     }
                 }
             }
+            // The tab, and whether it is pinned.
+            12 => {
+                if let (Some(tab), Some(&[state])) = (frame.i32(), frame.bytes(1)) {
+                    if state != 0 { pinned.insert(tab) } else { pinned.remove(&tab) };
+                    note(&mut seen, tab);
+                }
+            }
             16 => {
                 if let Some(tab) = frame.i32() {
                     window_of.remove(&tab);
+                    pinned.remove(&tab);
                 }
             }
             17 => {
@@ -512,7 +527,7 @@ fn chromium_tabs(data: &[u8]) -> Vec<(String, String)> {
             let at = selected.get(&tab).filter(|i| navs.contains_key(i)).or(navs.keys().next_back());
             let Some((url, title)) = at.and_then(|i| navs.get(i)) else { continue };
             if url.starts_with("http://") || url.starts_with("https://") {
-                out.push((url.clone(), title.trim().chars().take(300).collect()));
+                out.push((url.clone(), title.trim().chars().take(300).collect(), pinned.contains(&tab)));
             }
         }
     }
@@ -760,6 +775,8 @@ mod tests {
             nav(11, 1, "https://gone.test/", "Gone"),
             nav(11, 2, "https://b.test/", "B"),
             frame(7, [int(11), int(2)].concat()),
+            // a.test pinned, as Chromium writes it: the tab, a bool, padding.
+            frame(12, [int(10), vec![1, 0, 0, 0]].concat()),
             // Entry 1 pruned: b.test moves to 1, and the selected one with it.
             frame(24, [int(11), int(1), int(1)].concat()),
             // A closed tab, and a popup window's tab.
@@ -773,7 +790,7 @@ mod tests {
             vec![9, 0, 6],
         ]
         .concat();
-        assert_eq!(chromium_tabs(&file), vec![("https://b.test/".into(), "B".into()), ("https://a.test/".into(), "Ä".into())]);
+        assert_eq!(chromium_tabs(&file), vec![("https://b.test/".into(), "B".into(), false), ("https://a.test/".into(), "Ä".into(), true)]);
         assert!(chromium_tabs(b"SNSS\x02\0\0\0").is_empty());
     }
 
@@ -794,10 +811,10 @@ mod tests {
         let got: Vec<_> = gecko_marks(firefox).into_iter().map(|m| (m.title, m.folder)).collect();
         assert_eq!(got, [("T".to_string(), "".to_string()), ("W".into(), "Menu / Work".into())]);
 
-        let session = r#"{"windows":[{"tabs":[{"entries":[{"url":"https://a.example/","title":"A"},{"url":"https://b.example/","title":"B"}],"index":1},{"entries":[{"url":"about:blank"}],"index":1},{"entries":[{"url":"https://c.example/","title":"C"}]}]},{"isPrivate":true,"tabs":[{"entries":[{"url":"https://secret.example/"}],"index":1}]}]}"#;
-        assert_eq!(gecko_tabs(session), [("https://a.example/".to_string(), "A".to_string()), ("https://c.example/".into(), "C".into())]);
+        let session = r#"{"windows":[{"tabs":[{"entries":[{"url":"https://a.example/","title":"A"},{"url":"https://b.example/","title":"B"}],"index":1,"pinned":true},{"entries":[{"url":"about:blank"}],"index":1},{"entries":[{"url":"https://c.example/","title":"C"}]}]},{"isPrivate":true,"tabs":[{"entries":[{"url":"https://secret.example/"}],"index":1}]}]}"#;
+        assert_eq!(gecko_tabs(session), [("https://a.example/".to_string(), "A".to_string(), true), ("https://c.example/".into(), "C".into(), false)]);
         let closed = r#"{"windows":[{"tabs":[]}],"_closedWindows":[{"tabs":[{"entries":[{"url":"https://d.example/","title":"D"}],"index":9}]}]}"#;
-        assert_eq!(gecko_tabs(closed), [("https://d.example/".to_string(), "D".to_string())]);
+        assert_eq!(gecko_tabs(closed), [("https://d.example/".to_string(), "D".to_string(), false)]);
 
         let row = |u: &str, t: &str| [u, "T", "2", t].map(String::from);
         // 2026-01-01 00:00:00 UTC, as Chromium and Firefox write it.
