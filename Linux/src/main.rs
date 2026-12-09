@@ -2410,6 +2410,13 @@ fn main() -> glib::ExitCode {
         b.window.present();
         b
     };
+    // With no DPI from the desktop (-1), WebKitGTK 2.52 gives every view made after the first a
+    // NaN zoom, and its pages draw nothing; 96 is what -1 stands for anyway.
+    app.connect_startup(|_| {
+        if let Some(settings) = gtk::Settings::default().filter(|s| s.gtk_xft_dpi() <= 0) {
+            settings.set_gtk_xft_dpi(96 * 1024);
+        }
+    });
     let activate = window.clone();
     app.connect_activate(move |app| drop(activate(app, false)));
     // Links from other apps, and addresses on the command line.
