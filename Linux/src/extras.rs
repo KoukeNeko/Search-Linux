@@ -48,6 +48,62 @@ fn dusk_patterns(sites: &[String]) -> Vec<String> {
     sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect()
 }
 
+/// YouTube's Shorts menu shows the watch page's Ambient mode choice, but the Shorts player reads
+/// flags of its own in PREF and can default to on (the Mac's YouTubeAmbient). The page says what
+/// PREF holds, on load and on each navigation; Search seeds Shorts' flags from a choice made on a
+/// watch page until Shorts has one of its own, in the cookie store, where PREF keeps its expiry.
+const AMBIENT: &str = r#"(function () {
+  function sync() {
+    var prefs = [...document.cookie.matchAll(/(?:^|;\s*)PREF=([^;]*)/g)].map(function (m) { return m[1]; });
+    if (prefs.length) try { webkit.messageHandlers.searchYouTubeAmbient.postMessage(JSON.stringify(prefs)); } catch (e) {}
+  }
+  sync();
+  document.addEventListener('yt-navigate-start', sync, true);
+})();"#;
+
+/// PREF with the Shorts flags seeded from the watch page's choice, or None when there is no such
+/// choice or Shorts has one already.
+fn with_shorts_choice(pref: &str) -> Option<String> {
+    let mut keys: Vec<String> = pref.split('&').map(String::from).collect();
+    let at = keys.iter().position(|k| k.starts_with("f7="))?;
+    let flags = u32::from_str_radix(&keys[at][3..], 16).ok()?;
+    let (watch_on, watch_chosen, shorts_on, shorts_chosen) = (0x10, 0x40, 0x8000, 0x10000);
+    if flags & watch_chosen == 0 || flags & shorts_chosen != 0 {
+        return None;
+    }
+    let updated = (flags & !shorts_on) | shorts_chosen | if flags & watch_on != 0 { shorts_on } else { 0 };
+    keys[at] = format!("f7={updated:x}");
+    Some(keys.join("&"))
+}
+
+pub fn youtube_ambient(view: &webkit::WebView, content: &webkit::UserContentManager) {
+    const HOSTS: [&str; 4] = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"];
+    let allow = HOSTS.map(|h| format!("*://{h}/*"));
+    let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+    content.add_script(&webkit::UserScript::for_world(AMBIENT, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &[]));
+    content.register_script_message_handler("searchYouTubeAmbient", Some(WORLD));
+    let view = view.downgrade();
+    content.connect_script_message_received(Some("searchYouTubeAmbient"), move |_, value| {
+        let prefs: Vec<String> = serde_json::from_str(&value.to_str()).unwrap_or_default();
+        let Some(view) = view.upgrade().filter(|_| prefs.iter().any(|p| with_shorts_choice(p).is_some())) else { return };
+        let Some(host) = view.uri().and_then(|u| glib::Uri::parse(&u, glib::UriFlags::NONE).ok()).and_then(|u| u.host()).map(String::from) else { return };
+        if !HOSTS.contains(&host.as_str()) {
+            return;
+        }
+        let Some(jar) = view.network_session().and_then(|n| n.cookie_manager()) else { return };
+        jar.clone().cookies(&format!("https://{host}/"), NO_CANCEL, move |found| {
+            let Ok(found) = found else { return };
+            let mut prefs: Vec<_> = found.into_iter().filter_map(|mut c| (c.name().as_deref() == Some("PREF")).then(|| (!c.domain().is_some_and(|d| d.starts_with('.')), c))).collect();
+            // The domain cookie over a host-only one, with only f7 changed and the rest kept.
+            prefs.sort_by_key(|(host_only, _)| *host_only);
+            let Some((_, mut pref)) = prefs.into_iter().next() else { return };
+            let Some(value) = pref.value().and_then(|v| with_shorts_choice(&v)) else { return };
+            pref.set_value(&value);
+            jar.add_cookie(&pref, NO_CANCEL, |_| {});
+        });
+    });
+}
+
 /// The page script says when the page is darkened or let go, and a frame asks; either way the
 /// frames hear from the page.
 pub fn dusk_relay(view: &webkit::WebView, content: &webkit::UserContentManager) {
@@ -572,5 +628,16 @@ mod tests {
         assert_eq!(super::local_text(&uri(&dir)), None);
         assert_eq!(super::local_text("https://example.com/notes.conf"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shorts_ambient() {
+        // Chosen on a watch page: Shorts takes it, and has a choice of its own from then.
+        assert_eq!(super::with_shorts_choice("tz=Asia.Taipei&f7=50&f6=40000000").as_deref(), Some("tz=Asia.Taipei&f7=18050&f6=40000000"));
+        assert_eq!(super::with_shorts_choice("f7=8040").as_deref(), Some("f7=10040"));
+        // Never chosen, or Shorts chose already.
+        assert_eq!(super::with_shorts_choice("f7=10"), None);
+        assert_eq!(super::with_shorts_choice("f7=18050"), None);
+        assert_eq!(super::with_shorts_choice("f6=40000000"), None);
     }
 }
