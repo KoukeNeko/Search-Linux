@@ -55,6 +55,15 @@ pub const WEBMAIL: [(&str, &str, &str); 4] = [
     ("fastmail", "Fastmail", "https://app.fastmail.com/action/compose/?mailto=%s"),
 ];
 
+/// A file on this computer that reads as text, whatever its name says (the Mac's LocalText): only a
+/// `file:` address, a regular file of 5 MB at most, UTF-8 with no NUL in it. Anything else is still downloaded.
+pub fn local_text(uri: &str) -> Option<Vec<u8>> {
+    let path = uri.starts_with("file:").then(|| gio::File::for_uri(uri).path())??;
+    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 5 << 20)?;
+    let data = std::fs::read(&path).ok().filter(|d| d.len() as u64 == meta.len())?;
+    (!data.contains(&0) && std::str::from_utf8(&data).is_ok()).then_some(data)
+}
+
 impl Browser {
     /// Dusk and your own styles for the sites they are on.
     pub fn extra_styles(&self, content: &webkit::UserContentManager) {
@@ -382,5 +391,25 @@ impl Browser {
         if mime == "application/json" || mime.ends_with("+json") {
             view.evaluate_javascript(JSON_VIEW, Some(WORLD), None, NO_CANCEL, |_| {});
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gtk::prelude::FileExt;
+
+    #[test]
+    fn local_text() {
+        let dir = std::env::temp_dir().join(format!("search-local-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (text, binary) = (dir.join("notes.conf"), dir.join("blob.bin"));
+        std::fs::write(&text, "key = value\n").unwrap();
+        std::fs::write(&binary, [0x7f, b'E', 0, 1]).unwrap();
+        let uri = |p: &std::path::Path| gtk::gio::File::for_path(p).uri().to_string();
+        assert_eq!(super::local_text(&uri(&text)).as_deref(), Some(&b"key = value\n"[..]));
+        assert_eq!(super::local_text(&uri(&binary)), None);
+        assert_eq!(super::local_text(&uri(&dir)), None);
+        assert_eq!(super::local_text("https://example.com/notes.conf"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

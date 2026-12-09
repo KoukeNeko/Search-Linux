@@ -49,7 +49,8 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Translate`, `TidyTitles` | Not possible as on the Mac: Apple's on-device Translation framework, and Linux has no system translator. Sending pages to a web translator would break the Mac's “nothing is sent anywhere”. |
 | `DataPages` | Here: JSON is shown as a tree to fold, with Raw to see it as sent. |
 | `GoToSelection` | Here: right-click selected words for Go to the address they are and Search for them, each in a new tab (`selection.js`, `address::in_selection`). An address inside prose is found only when it is written with its scheme, or is localhost or a number: the Mac asks a data detector for bare names, which WebKitGTK has none of. |
-| `LocalText`, `ImageBackdrop`, `ImageMenu` | Not yet. |
+| `LocalText` | Here: a file of this computer's that WebKit has no type for but reads as text (UTF-8, no NUL, 5 MB at most) is shown rather than downloaded (`extras::local_text`). |
+| `ImageBackdrop`, `ImageMenu` | Not yet. |
 | `PDFUnclip`, `Snap` | Here, differently: Print to PDF, and Save Page As `.mhtml`. Screenshots of an area: not yet. |
 | `StatusLine` | Here: where a link goes, in the page's corner. |
 | `Dialogs`, `HTTPAuthentication`, `ClientCertificates` | Here, differently: WebKitGTK's own alert, file and sign-in dialogs. |

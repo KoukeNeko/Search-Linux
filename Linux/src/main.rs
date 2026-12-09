@@ -649,11 +649,18 @@ impl Browser {
             Some(view.upcast())
         });
         let (b, p) = (self.clone(), page.clone());
-        view.connect_decide_policy(move |_, decision, kind| {
+        view.connect_decide_policy(move |view, decision, kind| {
             if kind == webkit::PolicyDecisionType::Response {
-                // What WebKit can't show is kept as a download.
+                // What WebKit can't show is kept as a download; a file of this computer's that reads as text is shown.
                 let response = decision.downcast_ref::<webkit::ResponsePolicyDecision>();
-                if response.is_some_and(|r| r.is_main_frame_main_resource() && !r.is_mime_type_supported()) {
+                if let Some(r) = response.filter(|r| r.is_main_frame_main_resource() && !r.is_mime_type_supported()) {
+                    let uri = r.request().and_then(|q| q.uri()).unwrap_or_default();
+                    if let Some(text) = extras::local_text(&uri) {
+                        decision.ignore();
+                        let view = view.clone();
+                        glib::idle_add_local_once(move || view.load_bytes(&glib::Bytes::from_owned(text), Some("text/plain"), Some("UTF-8"), Some(&uri)));
+                        return true;
+                    }
                     decision.download();
                     return true;
                 }
