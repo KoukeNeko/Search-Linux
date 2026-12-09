@@ -52,7 +52,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `LocalText` | Here: a file of this computer's that WebKit has no type for but reads as text (UTF-8, no NUL, 5 MB at most) is shown rather than downloaded (`extras::local_text`). |
 | `ImageBackdrop` | Here: a picture opened in a tab of its own sits on dark grey, the Mac's script. |
 | `ImageMenu` | Here, differently: the Mac's menu stands in for two items of its WebKit's that fail there; WebKitGTK's own (Open Image in New Window, Save Image As, Copy Image, Copy Image Address) works, Save Image As into Downloads and Copy Image pasting the picture. |
-| `PDFUnclip`, `Snap` | Here, differently: Print to PDF, and Save Page As `.mhtml`. Screenshots of an area: not yet. |
+| `PDFUnclip`, `Snap` | Here, differently: Print to PDF, and Save Page As `.mhtml`. View → Capture… (`snap.rs`, `snap.js`): drag across an area, click an element, or Whole Page; Escape takes nothing. The picture goes on the clipboard and, but from a private tab, into Downloads as a PNG. An element taller than the window is cut at its edge. |
 | `StatusLine` | Here: where a link goes, in the page's corner. |
 | `Dialogs`, `HTTPAuthentication`, `ClientCertificates` | Here, differently: WebKitGTK's own alert, file and sign-in dialogs. |
 | `Notifications`, `SiteLocation`, `PageQuestions`, `CaptureSign`, `PointerLock` | Here, differently: WebKitGTK asks for permissions itself; no per-tab camera indicator. |

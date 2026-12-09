@@ -14,6 +14,7 @@ mod passwords;
 mod prefs;
 mod secrets;
 mod shield;
+mod snap;
 mod spaces;
 mod split;
 mod store;
@@ -199,7 +200,7 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
+        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
         menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
         let marks_menu = gio::Menu::new();
         let spaces_menu = gio::Menu::new();
@@ -1088,6 +1089,10 @@ impl Browser {
         if let Some(text) = said["selected"].as_str() {
             return self.keep_selection(text);
         }
+        // snap.js.
+        if said["snap"].is_object() {
+            return self.snap_said(page, &said["snap"]);
+        }
         // Only while hiding, and only from the tab that is.
         if self.picking.borrow().as_ref() != self.view(page).as_ref() {
             return;
@@ -1910,6 +1915,7 @@ impl Browser {
                 view.set_zoom_level(1.0);
             }
         });
+        action!("capture", none, |b| b.capture());
         action!("print", ["<Ctrl>p"], |b| {
             if let Some(view) = b.current_view() {
                 webkit::PrintOperation::new(&view).run_dialog(Some(&b.window));
@@ -2223,7 +2229,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader")],
-        &[("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
+        &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],
     ]);
