@@ -367,7 +367,7 @@ impl Browser {
         });
         let pages = adw::PreferencesPage::builder().name("pages").title("Pages").icon_name("web-browser-symbolic").build();
         pages.add(&group("Content", &[javascript.upcast_ref(), autoplay.upcast_ref(), zoom.upcast_ref()]));
-        pages.add(&group("Bookmarks", &[Self::button_row("Import bookmarks…", "From an HTML file any browser exports", "win.import-bookmarks").upcast_ref(), Self::button_row("Export bookmarks…", "", "win.export-bookmarks").upcast_ref()]));
+        pages.add(&group("Bookmarks", &[Self::button_row("Import from another browser…", "Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Firefox and the like on this computer", "win.import-browsers").upcast_ref(), Self::button_row("Import bookmarks…", "From an HTML file any browser exports", "win.import-bookmarks").upcast_ref(), Self::button_row("Export bookmarks…", "", "win.export-bookmarks").upcast_ref()]));
         pages.add(&group("Extensions", &[Self::button_row("Manage extensions…", "", "win.extensions").upcast_ref(), Self::button_row("Chrome Web Store", "", "win.web-store").upcast_ref()]));
 
         drop(s);

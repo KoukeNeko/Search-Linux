@@ -1875,6 +1875,7 @@ impl Browser {
         action!("edit-bookmark", ["<Ctrl><Alt>b"], |b| b.edit_bookmark());
         action!("import-bookmarks", none, |b| b.import_bookmarks());
         action!("export-bookmarks", none, |b| b.export_bookmarks());
+        action!("import-browsers", none, |b| b.import_from_browsers());
         action!("settings", ["<Ctrl>comma"], |b| b.show_settings());
         action!("passwords", none, |b| b.show_passwords());
         action!("import-passwords", none, |b| b.import_passwords());
@@ -2314,7 +2315,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     bar.append_submenu(Some("Spaces"), spaces);
     let bookmarks = menu(&[
         &[("Add This Page", "win.bookmark"), ("Edit Bookmark…", "win.edit-bookmark"), ("Show Bookmarks…", "win.bookmarks")],
-        &[("Import Bookmarks…", "win.import-bookmarks"), ("Export Bookmarks…", "win.export-bookmarks")],
+        &[("Import From Another Browser…", "win.import-browsers"), ("Import Bookmarks…", "win.import-bookmarks"), ("Export Bookmarks…", "win.export-bookmarks")],
     ]);
     bookmarks.append_section(None, marks);
     bar.append_submenu(Some("Bookmarks"), &bookmarks);

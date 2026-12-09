@@ -116,25 +116,52 @@ impl Browser {
             let b = b.clone();
             file.load_contents_async(NO_CANCEL, move |loaded| {
                 let Ok((bytes, _)) = loaded else { return b.toast("The file couldn't be read") };
-                let found = import(&String::from_utf8_lossy(&bytes));
-                let added = {
-                    let mut marks = b.bookmarks.borrow_mut();
-                    let before = marks.len();
-                    for mark in found {
-                        if !marks.iter().any(|k| k.url == mark.url) {
-                            marks.push(mark);
-                        }
-                    }
-                    marks.len() - before
-                };
-                b.bookmarks_changed();
-                b.toast(&match added {
-                    0 => "No new bookmarks in the file".to_string(),
-                    1 => "1 bookmark imported".to_string(),
-                    n => format!("{n} bookmarks imported"),
-                });
+                b.add_bookmarks(import(&String::from_utf8_lossy(&bytes)), "the file");
             });
         });
+    }
+
+    /// What isn't here yet goes in, said in a toast.
+    fn add_bookmarks(&self, found: Vec<Bookmark>, from: &str) {
+        let added = {
+            let mut marks = self.bookmarks.borrow_mut();
+            let before = marks.len();
+            for mark in found {
+                if !marks.iter().any(|k| k.url == mark.url) {
+                    marks.push(mark);
+                }
+            }
+            marks.len() - before
+        };
+        self.bookmarks_changed();
+        self.toast(&match added {
+            0 => format!("No new bookmarks in {from}"),
+            1 => "1 bookmark imported".to_string(),
+            n => format!("{n} bookmarks imported"),
+        });
+    }
+
+    /// The Mac's Import, for bookmarks: each other browser found here, every profile of it.
+    pub fn import_from_browsers(self: &Rc<Self>) {
+        let found = other_browsers();
+        if found.is_empty() {
+            return self.toast("No other browser's bookmarks were found");
+        }
+        let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
+        let dialog = adw::AlertDialog::builder().heading("Import Bookmarks").body("From another browser on this computer, all its profiles. What is here already isn't added twice.").extra_child(&list).build();
+        dialog.add_response("cancel", "Cancel");
+        for (name, marks) in found {
+            let count = if marks.len() == 1 { "1 bookmark".to_string() } else { format!("{} bookmarks", marks.len()) };
+            let row = adw::ActionRow::builder().title(name.as_str()).subtitle(count).activatable(true).build();
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let (b, d) = (self.clone(), dialog.clone());
+            row.connect_activated(move |_| {
+                d.close();
+                b.add_bookmarks(marks.clone(), &name);
+            });
+            list.append(&row);
+        }
+        dialog.present(Some(&self.window));
     }
 
     pub fn export_bookmarks(self: &Rc<Self>) {
@@ -184,6 +211,156 @@ pub fn export(bookmarks: &[Bookmark]) -> String {
         out += &format!("{}</DL><p>\n", "    ".repeat(open.len() + 1));
     }
     out + "</DL><p>\n"
+}
+
+/// Other browsers' bookmarks where they keep them (the Mac's Import.swift): a Chromium one keeps a
+/// JSON file a profile, a Firefox one an LZ4-packed JSON copy a day. Every profile run together.
+// shortcut: bookmarks only; history and open tabs are in SQLite files Search has no reader for.
+pub fn other_browsers() -> Vec<(String, Vec<Bookmark>)> {
+    let (home, config) = (gtk::glib::home_dir(), gtk::glib::user_config_dir());
+    const CHROMIUM: [(&str, &str, &str); 7] = [
+        ("Chrome", "google-chrome", "com.google.Chrome"), ("Chrome Beta", "google-chrome-beta", ""), ("Chromium", "chromium", "org.chromium.Chromium"),
+        ("Brave", "BraveSoftware/Brave-Browser", "com.brave.Browser"), ("Edge", "microsoft-edge", "com.microsoft.Edge"), ("Vivaldi", "vivaldi", "com.vivaldi.Vivaldi"), ("Opera", "opera", "com.opera.Opera"),
+    ];
+    const GECKO: [(&str, &str); 6] = [("Firefox", ".mozilla/firefox"), ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"), ("LibreWolf", ".librewolf"), ("Zen", ".zen"), ("Floorp", ".floorp")];
+    let mut out: Vec<(String, Vec<Bookmark>)> = vec![];
+    let mut add = |name: &str, marks: Vec<Bookmark>| {
+        let i = out.iter().position(|(n, _)| n == name).unwrap_or_else(|| {
+            out.push((name.to_string(), vec![]));
+            out.len() - 1
+        });
+        for mark in marks {
+            if !out[i].1.iter().any(|k| k.url == mark.url) {
+                out[i].1.push(mark);
+            }
+        }
+    };
+    for (name, dir, flatpak) in CHROMIUM {
+        let mut roots = vec![config.join(dir)];
+        if !flatpak.is_empty() {
+            roots.push(home.join(".var/app").join(flatpak).join("config").join(dir));
+        }
+        if dir == "chromium" {
+            roots.push(home.join("snap/chromium/common/chromium"));
+        }
+        let marks = roots.iter().flat_map(|r| profiles(r)).filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
+        add(name, marks);
+    }
+    for (name, dir) in GECKO {
+        let marks = profiles(&home.join(dir))
+            .into_iter()
+            .filter_map(|p| std::fs::read_dir(p.join("bookmarkbackups")).ok()?.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonlz4")).max())
+            .filter_map(|f| mozlz4(&small_file(&f)?))
+            .flat_map(|t| gecko_marks(&String::from_utf8_lossy(&t)))
+            .collect();
+        add(name, marks);
+    }
+    out.retain(|(_, marks)| !marks.is_empty());
+    out
+}
+
+/// A folder and the ones in it, as profiles: Default, Profile 1, abcd.default-release, and the
+/// folder itself, where Opera keeps its one profile.
+fn profiles(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut inside: Vec<_> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    // Default before Profile 1, so a page both keep has the first one's name.
+    inside.sort();
+    std::iter::once(root.to_path_buf()).chain(inside).collect()
+}
+
+/// Read whole, up to 64 MB, as the Mac reads them.
+fn small_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    (std::fs::metadata(path).ok()?.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten()
+}
+
+/// A tree of folders and links: Chromium's (name, url) or Firefox's (title, uri), http(s) only.
+fn walk(nodes: &serde_json::Value, folder: &str, out: &mut Vec<Bookmark>) {
+    for node in nodes.as_array().into_iter().flatten() {
+        let name = node.get("name").or(node.get("title")).and_then(|n| n.as_str()).unwrap_or("").trim().replace('/', "-");
+        if let Some(kids) = node.get("children") {
+            let path = match (folder.is_empty(), name.is_empty()) {
+                (_, true) => folder.to_string(),
+                (true, false) => name,
+                (false, false) => format!("{folder} / {name}"),
+            };
+            walk(kids, &path, out);
+        } else if let Some(url) = node.get("url").or(node.get("uri")).and_then(|u| u.as_str()).filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            out.push(Bookmark { title: if name.is_empty() { url.to_string() } else { name }, url: url.to_string(), folder: folder.to_string() });
+        }
+    }
+}
+
+/// Chromium's Bookmarks file: the bar at the top, the rest in Other and Mobile, as on the Mac.
+fn chromium_marks(text: &str) -> Vec<Bookmark> {
+    let Ok(top) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    let mut out = vec![];
+    for (key, folder) in [("bookmark_bar", ""), ("other", "Other"), ("synced", "Mobile")] {
+        walk(&top["roots"][key]["children"], folder, &mut out);
+    }
+    out
+}
+
+/// Firefox's backup: the toolbar at the top, the menu, Other and Mobile in folders.
+fn gecko_marks(text: &str) -> Vec<Bookmark> {
+    let Ok(top) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    let mut out = vec![];
+    for root in top["children"].as_array().into_iter().flatten() {
+        let folder = match root["root"].as_str() {
+            Some("toolbarFolder") => "",
+            Some("bookmarksMenuFolder") => "Menu",
+            Some("unfiledBookmarksFolder") => "Other",
+            Some("mobileFolder") => "Mobile",
+            _ => root["title"].as_str().unwrap_or(""),
+        };
+        walk(&root["children"], folder, &mut out);
+    }
+    out
+}
+
+/// Firefox's .jsonlz4: "mozLz40\0", the size unpacked, then one LZ4 block.
+fn mozlz4(data: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::from_le_bytes(data.strip_prefix(b"mozLz40\0")?.get(..4)?.try_into().ok()?) as usize;
+    lz4_block(data.get(12..)?, size.min(256 << 20))
+}
+
+fn lz4_block(src: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(size);
+    let mut i = 0;
+    let more = |i: &mut usize, mut n: usize| -> Option<usize> {
+        if n == 15 {
+            loop {
+                let b = *src.get(*i)?;
+                *i += 1;
+                n += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        Some(n)
+    };
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let literals = more(&mut i, (token >> 4) as usize)?;
+        out.extend_from_slice(src.get(i..i + literals)?);
+        i += literals;
+        if i >= src.len() {
+            break;
+        }
+        let offset = u16::from_le_bytes([src[i], *src.get(i + 1)?]) as usize;
+        i += 2;
+        let length = more(&mut i, (token & 15) as usize)? + 4;
+        if offset == 0 || offset > out.len() || out.len() + length > size {
+            return None;
+        }
+        // Byte by byte: a match may overlap what it is copying.
+        let start = out.len() - offset;
+        for k in 0..length {
+            out.push(out[start + k]);
+        }
+    }
+    (out.len() == size).then_some(out)
 }
 
 /// Every link in the file, in the folders it was in. Only http(s) links come in.
@@ -265,5 +442,23 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].url.as_str(), got[0].folder.as_str()), ("https://example.com/", "Bookmarks bar"));
         assert_eq!((got[1].title.as_str(), got[1].folder.as_str()), ("Loose", ""));
+    }
+
+    #[test]
+    fn profiles_read_directly() {
+        // "hello", then "abc" and a match 3 back, 6 long, overlapping what it copies.
+        assert_eq!(lz4_block(b"\x50hello", 5).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(lz4_block(b"\x32abc\x03\x00", 9).as_deref(), Some(&b"abcabcabc"[..]));
+        assert_eq!(lz4_block(b"\x32abc\x09\x00", 9), None);
+        let packed = [&b"mozLz40\0"[..], &5u32.to_le_bytes(), b"\x50hello"].concat();
+        assert_eq!(mozlz4(&packed).as_deref(), Some(&b"hello"[..]));
+
+        let chrome = r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"A","url":"https://a.example/"},{"type":"folder","name":"News/Daily","children":[{"type":"url","name":"","url":"https://b.example/"},{"type":"url","name":"JS","url":"javascript:void 0"}]}]},"other":{"children":[{"type":"url","name":"C","url":"http://c.example/"}]},"synced":{"children":[]}}}"#;
+        let got: Vec<_> = chromium_marks(chrome).into_iter().map(|m| (m.title, m.folder)).collect();
+        assert_eq!(got, [("A".into(), "".into()), ("https://b.example/".into(), "News-Daily".into()), ("C".into(), "Other".into())]);
+
+        let firefox = r#"{"children":[{"root":"toolbarFolder","children":[{"type":"text/x-moz-place","title":"T","uri":"https://t.example/"}]},{"root":"bookmarksMenuFolder","children":[{"type":"text/x-moz-place-container","title":"Work","children":[{"type":"text/x-moz-place","title":"W","uri":"https://w.example/"}]},{"type":"text/x-moz-place-separator"}]}]}"#;
+        let got: Vec<_> = gecko_marks(firefox).into_iter().map(|m| (m.title, m.folder)).collect();
+        assert_eq!(got, [("T".to_string(), "".to_string()), ("W".into(), "Menu / Work".into())]);
     }
 }
