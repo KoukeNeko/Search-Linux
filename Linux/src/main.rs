@@ -593,8 +593,8 @@ impl Browser {
         });
         let b = self.clone();
         view.connect_authenticate(move |view, request| b.ext_auth(view, request));
-        let b = self.clone();
-        view.connect_permission_request(move |view, request| b.permission(view, request, private));
+        let (b, p) = (self.clone(), page.downgrade());
+        view.connect_permission_request(move |view, request| p.upgrade().is_some_and(|p| b.permission(view, request, &p, private)));
         self.watch_capture(&view, page);
         let b = self.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {

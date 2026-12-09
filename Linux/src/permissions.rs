@@ -5,7 +5,6 @@
 //! gives only on a click and Escape ends, is let be. While a page has the camera or the
 //! microphone, its tab's row says so, and a click on either pauses it or brings it back (the
 //! Mac's CaptureSign).
-//! shortcut: a background tab's question shows over the tab in front; on its own tab when asked.
 
 use crate::{Browser, Item};
 use adw::prelude::*;
@@ -73,7 +72,7 @@ pub fn forget(page: &adw::TabPage) {
 
 impl Browser {
     /// WebKit's permission-request: answered from what was kept for the site, or asked.
-    pub fn permission(self: &Rc<Self>, view: &webkit::WebView, request: &webkit::PermissionRequest, private: bool) -> bool {
+    pub fn permission(self: &Rc<Self>, view: &webkit::WebView, request: &webkit::PermissionRequest, page: &adw::TabPage, private: bool) -> bool {
         if request.is::<webkit::PointerLockPermissionRequest>() {
             request.allow();
             return true;
@@ -123,7 +122,22 @@ impl Browser {
                 b.save_settings();
             }
         });
-        dialog.present(Some(&self.window));
+        // Asked on the tab that asks, as the Mac's question sits on its tab: one behind waits.
+        if self.tabs.selected_page().as_ref() == Some(page) || self.in_pair(page) {
+            dialog.present(Some(&self.window));
+            return true;
+        }
+        let waiting = Rc::new(std::cell::Cell::new(None));
+        let (window, page, w) = (self.window.clone(), page.downgrade(), waiting.clone());
+        waiting.set(Some(self.tabs.connect_selected_page_notify(move |tabs| {
+            let Some(page) = page.upgrade() else { return };
+            if tabs.selected_page().as_ref() == Some(&page) {
+                if let Some(id) = w.take() {
+                    tabs.disconnect(id);
+                }
+                dialog.present(Some(&window));
+            }
+        })));
         true
     }
 
