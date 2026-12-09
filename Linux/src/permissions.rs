@@ -198,9 +198,11 @@ impl Browser {
         }
     }
 
-    /// The pages sharing the screen now, with their hosts.
+    /// The pages sharing the screen now, with their hosts; an extension's own (its popup,
+    /// background or offscreen document, the Mac's ExtensionCapture) with its name.
     fn sharing(&self) -> Vec<(webkit::WebView, String)> {
-        self.pages()
+        let mut all: Vec<(webkit::WebView, String)> = self
+            .pages()
             .iter()
             .filter_map(|page| self.view(page))
             .filter(|view| view.display_capture_state() != Capture::None)
@@ -208,7 +210,12 @@ impl Browser {
                 let host = view.uri().and_then(|u| glib::Uri::parse(&u, glib::UriFlags::NONE).ok()).and_then(|u| u.host()).map_or_else(|| "A page".into(), |h| h.to_string());
                 (view, host)
             })
-            .collect()
+            .collect();
+        for e in self.exts.borrow().iter() {
+            let own = e.background.iter().chain(e.offscreen.iter()).cloned().chain(e.pages.iter().filter_map(|w| w.upgrade()));
+            all.extend(own.filter(|v| v.display_capture_state() != Capture::None && !all.iter().any(|(s, _)| s == v)).map(|v| (v, e.name.clone())).collect::<Vec<_>>());
+        }
+        all
     }
 
     /// The Mac's RecordingIndicator, for sites: while any tab shares the screen, the window's foot

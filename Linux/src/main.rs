@@ -646,17 +646,18 @@ impl Browser {
             "never" => webkit::AutoplayPolicy::Deny,
             _ => webkit::AutoplayPolicy::AllowWithoutSound,
         };
-        let builder = webkit::WebView::builder().web_context(&self.context).settings(&self.web_settings).user_content_manager(&content).website_policies(&webkit::WebsitePolicies::builder().autoplay(autoplay).build());
+        let builder = webkit::WebView::builder().settings(&self.web_settings).user_content_manager(&content).website_policies(&webkit::WebsitePolicies::builder().autoplay(autoplay).build());
         let view = match opener {
+            // The opener's context and session come with it; WebKit refuses another beside.
             Some(opener) => builder.related_view(opener).build(),
             None if private => {
                 // A private tab has its own cookie jar and leaves nothing behind.
                 let network = webkit::NetworkSession::new_ephemeral();
                 proxy::attach(&network);
                 self.watch_downloads(&network, true);
-                builder.network_session(&network).build()
+                builder.web_context(&self.context).network_session(&network).build()
             }
-            None => builder.network_session(&self.network).build(),
+            None => builder.web_context(&self.context).network_session(&self.network).build(),
         };
         content.register_script_message_handler(WORLD, Some(WORLD));
         self.ext_attach(&content, page, private);

@@ -901,6 +901,13 @@ impl Browser {
             }
             true
         });
+        // Said at the window's foot as a site's is, with Stop (permissions.rs).
+        let b = Rc::downgrade(self);
+        view.connect_notify_local(Some("display-capture-state"), move |_, _| {
+            if let Some(b) = b.upgrade() {
+                b.show_sharing();
+            }
+        });
         let hosts = self.ext(id, |e| host_patterns(&e.manifest)).unwrap_or_default();
         let allow: Vec<String> = hosts.iter().map(|h| if h == "<all_urls>" { "*://*/*".into() } else { h.clone() }).collect();
         view.set_cors_allowlist(&allow.iter().map(String::as_str).collect::<Vec<_>>());
