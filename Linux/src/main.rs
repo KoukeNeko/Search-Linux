@@ -5,6 +5,7 @@ mod address;
 mod agent;
 mod bookmarks;
 mod cards;
+mod logins;
 mod sqlite;
 mod crx;
 mod extensions;
