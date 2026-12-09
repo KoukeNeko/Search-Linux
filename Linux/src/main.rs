@@ -8,6 +8,7 @@ mod cards;
 mod logins;
 mod sqlite;
 mod crx;
+mod devices;
 mod extensions;
 mod extras;
 mod filters;
@@ -82,6 +83,8 @@ struct Tab {
     folder: String,
     /// Where a pinned tab was when pinned; empty for one not pinned.
     home: String,
+    /// The device toolbar's emulation, while it is up (devices.rs).
+    device: Option<devices::Emu>,
 }
 
 /// A line in a panel: what it says, and what it stands for.
@@ -171,6 +174,8 @@ struct Browser {
     portal_banner: adw::Banner,
     /// "example.org is sharing your screen", at the window's foot (permissions.rs).
     share_banner: adw::Banner,
+    /// The device toolbar over the page (devices.rs).
+    device_bar: devices::Bar,
     /// The profile's first window, which keeps session.json, the extensions' pages and the timers;
     /// another is one opened beside it (windows.rs).
     first: bool,
@@ -229,7 +234,7 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
+        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar")]));
         menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
         // One Bookmarks menu for every window, the menu bar's.
         let marks_menu = twin.as_ref().map_or_else(gio::Menu::new, |(b, _)| b.marks_menu.clone());
@@ -293,7 +298,9 @@ impl Browser {
         let store_banner = adw::Banner::builder().title("This extension can be added to Search.").button_label("Add to Search").build();
 
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&tabs));
+        // Scrolling only while a device bigger than the window is shown (devices.rs); no kinetic
+        // scrolling, so a touch drag stays the page's.
+        toasts.set_child(Some(&gtk::ScrolledWindow::builder().child(&tabs).hscrollbar_policy(gtk::PolicyType::Never).vscrollbar_policy(gtk::PolicyType::Never).kinetic_scrolling(false).build()));
         let status = gtk::Label::builder().visible(false).halign(gtk::Align::Start).valign(gtk::Align::End).margin_start(6).margin_bottom(6).ellipsize(pango::EllipsizeMode::Middle).max_width_chars(80).css_classes(["osd", "toolbar", "caption"]).can_target(false).build();
         let page_area = gtk::Overlay::builder().child(&toasts).hexpand(true).build();
         page_area.add_overlay(&status);
@@ -308,6 +315,8 @@ impl Browser {
         let marks_bar = gtk::Box::builder().spacing(2).margin_start(6).margin_end(6).visible(settings.borrow().bookmarks_bar).css_classes(["toolbar"]).build();
         bars.add_top_bar(&marks_bar);
         bars.add_top_bar(&find_bar);
+        let device_bar = devices::Bar::new();
+        bars.add_top_bar(&device_bar.bar);
         bars.add_top_bar(&hide_banner);
         bars.add_top_bar(&store_banner);
         let portal_banner = adw::Banner::builder().title("Wi-Fi sign-in required").button_label("Open Login Page").build();
@@ -430,12 +439,14 @@ impl Browser {
             suggest_gen: Cell::new(0),
             portal_banner,
             share_banner,
+            device_bar,
             first,
         });
         browser.connect();
         browser.stop_sharing_button();
         browser.follow_gradient();
         browser.actions(app);
+        browser.device_actions(app);
         browser.apply_settings();
         browser.bookmarks_changed();
         if !first {
@@ -579,7 +590,7 @@ impl Browser {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
         let id = self.next_tab.replace(self.next_tab.get() + 1);
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new() });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), device: None });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -945,7 +956,11 @@ impl Browser {
         if let Some(content) = view.user_content_manager() {
             self.ext_forget(&content);
         }
-        self.tab(page, |t| t.shielded = false);
+        self.tab(page, |t| {
+            t.shielded = false;
+            t.device = None;
+        });
+        holder.set_layout_manager(Some(gtk::BinLayout::new()));
         holder.set_child(gtk::Widget::NONE);
         page.set_loading(false);
     }
@@ -1585,6 +1600,7 @@ impl Browser {
         if let Some(page) = self.current() {
             self.show_progress(&page);
         }
+        self.device_sync();
     }
 
     fn save_settings(&self) {
@@ -2545,7 +2561,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     let more = gio::Menu::new();
     more.append_submenu(Some("Search Engine"), &engines);
     view.append_section(None, &more);
-    view.append_section(None, &menu(&[&[("Web Inspector", "win.inspector")], &[("Full Screen", "win.fullscreen")]]));
+    view.append_section(None, &menu(&[&[("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar")], &[("Full Screen", "win.fullscreen")]]));
     bar.append_submenu(Some("View"), &view);
     bar.append_submenu(
         Some("Tabs"),
