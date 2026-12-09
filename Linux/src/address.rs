@@ -95,9 +95,7 @@ fn trimmed(text: &str) -> &str {
         let (Some(first), Some(last)) = (s.chars().next(), s.chars().last()) else { return s };
         let shorter = if s.chars().count() > 1 && PAIRS.iter().any(|&(o, c)| o == first && c == last) {
             &s[first.len_utf8()..s.len() - last.len_utf8()]
-        } else if ".,;:!?".contains(last) {
-            &s[..s.len() - last.len_utf8()]
-        } else if PAIRS.iter().any(|&(o, c)| c == last && if o == c { count(s, c) % 2 == 1 } else { count(s, c) > count(s, o) }) {
+        } else if ".,;:!?".contains(last) || PAIRS.iter().any(|&(o, c)| c == last && if o == c { count(s, c) % 2 == 1 } else { count(s, c) > count(s, o) }) {
             &s[..s.len() - last.len_utf8()]
         } else if PAIRS.iter().any(|&(o, c)| o == first && if o == c { count(s, o) % 2 == 1 } else { count(s, o) > count(s, c) }) {
             &s[first.len_utf8()..]
