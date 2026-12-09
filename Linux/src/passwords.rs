@@ -2,11 +2,18 @@
 //! and the list of them. The passwords themselves are in the keyring (secrets.rs).
 
 use crate::{secrets, Browser, Item, NO_CANCEL, WORLD};
-use gtk::{gio, glib, prelude::*};
+use gtk::{gdk, gio, glib, pango, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use webkit::prelude::*;
 
 const LOGINS: &str = include_str!("logins.js");
+
+thread_local! {
+    /// The list of accounts hanging from a sign-in box, while it shows.
+    static ACCOUNTS: RefCell<Option<gtk::Popover>> = RefCell::default();
+    /// Each time the caret moves, so a list read for a box the caret has left is never shown.
+    static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 impl Browser {
     /// Never in a private tab: nothing typed there is kept.
@@ -21,7 +28,7 @@ impl Browser {
         view.evaluate_javascript(&script, Some(WORLD), None, NO_CANCEL, |_| {});
     }
 
-    /// What logins.js says: a page with a password field, or a sign-in sent.
+    /// What logins.js says: a page with a password field, a sign-in sent, or the caret in a sign-in box.
     pub fn login_said(self: &Rc<Self>, page: &adw::TabPage, said: &serde_json::Value) {
         if !self.settings.borrow().offer_passwords || self.tab(page, |t| t.private) != Some(false) {
             return;
@@ -29,6 +36,9 @@ impl Browser {
         let Some(view) = self.view(page) else { return };
         // Where the page is now, not where the message said it was.
         let Some(site) = view.uri().and_then(|u| secrets::origin(&u)) else { return };
+        if let Some(spot) = said.get("accounts") {
+            return self.accounts(&view, site, spot);
+        }
         if said["wants_login"] == true {
             secrets::find_unlocked(&site.clone(), move |found| {
                 // Still on the site it was asked for.
@@ -50,7 +60,62 @@ impl Browser {
         });
     }
 
-    fn offer_to_save(self: &Rc<Self>, site: String, user: String, password: String) {
+    /// The accounts kept for the site, under the box at `spot` (the page's CSS pixels; null: none),
+    /// one line each, the name and the site under it (the Mac's AccountList). A click fills the form;
+    /// only then is that one password read, unlocking the keyring if it has to.
+    /// shortcut: no ↓ ↑ Return from the keyboard; the field keeps the caret and Ctrl+Shift+L still fills.
+    fn accounts(self: &Rc<Self>, view: &webkit::WebView, site: String, spot: &serde_json::Value) {
+        if let Some(old) = ACCOUNTS.take() {
+            old.popdown();
+        }
+        let asked = ASKED.get().wrapping_add(1);
+        ASKED.set(asked);
+        let zoom = view.zoom_level();
+        let at = |key: &str| (spot[key].as_f64().unwrap_or(0.0) * zoom).round() as i32;
+        if !spot.is_object() || at("w") < 1 {
+            return;
+        }
+        let rect = gdk::Rectangle::new(at("x"), at("y"), at("w"), at("h"));
+        let (b, view) = (self.clone(), view.clone());
+        secrets::list(move |logins| {
+            let mine: Vec<_> = logins.into_iter().filter(|l| l.site == site).collect();
+            // Still on the site, and nothing else asked for since.
+            if mine.is_empty() || view.uri().and_then(|u| secrets::origin(&u)).as_deref() != Some(site.as_str()) || ASKED.get() != asked {
+                return;
+            }
+            let host = site.split("://").nth(1).unwrap_or(&site).to_string();
+            let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
+            for login in &mine {
+                let line = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_top(2).margin_bottom(2).build();
+                line.append(&gtk::Label::builder().label(if login.user.is_empty() { "No user name" } else { &login.user }).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build());
+                line.append(&gtk::Label::builder().label(&host).xalign(0.0).css_classes(["caption", "dim-label"]).build());
+                list.append(&line);
+            }
+            let scroll = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(240).build();
+            let popover = gtk::Popover::builder().child(&scroll).autohide(false).has_arrow(false).position(gtk::PositionType::Bottom).pointing_to(&rect).build();
+            popover.set_size_request(rect.width().clamp(220, 360), -1);
+            popover.set_parent(&view);
+            popover.connect_closed(|p| {
+                let p = p.clone();
+                glib::idle_add_local_once(move || p.unparent());
+            });
+            let (p, view2) = (popover.clone(), view.clone());
+            list.connect_row_activated(move |_, row| {
+                p.popdown();
+                ACCOUNTS.take();
+                let Some(login) = mine.get(row.index() as usize) else { return };
+                let (b, view, user) = (b.clone(), view2.clone(), login.user.clone());
+                secrets::password(&login.item, move |password| match password {
+                    Some(password) => Self::fill_login(&view, &user, &password),
+                    None => b.toast("The keyring stayed locked"),
+                });
+            });
+            popover.popup();
+            ACCOUNTS.set(Some(popover));
+        });
+    }
+
+    fn offer_to_save(self: &Rc<Self>,site: String, user: String, password: String) {
         let host = site.split("://").nth(1).unwrap_or(&site).to_string();
         let title = if user.is_empty() { format!("Save the password for {host}?") } else { format!("Save the password for {user} on {host}?") };
         let toast = adw::Toast::builder().title(title).button_label("Save").timeout(15).priority(adw::ToastPriority::High).build();

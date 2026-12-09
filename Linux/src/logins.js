@@ -40,6 +40,21 @@
     set(pass, password);
     return true;
   };
+  // The accounts kept for the site hang under the sign-in box the caret is in: Search draws them,
+  // so their names never enter the page. Told where the box is; typing, scrolling or a box of
+  // another kind takes them away.
+  let shown = false;
+  const signIn = (el) => el instanceof HTMLInputElement && (el.type === "password" || passwords().some((p) => userFor(p) === el));
+  const hide = () => { if (shown) { shown = false; post({ accounts: null }); } };
+  document.addEventListener("focusin", (e) => {
+    if (!signIn(e.target)) return hide();
+    const r = e.target.getBoundingClientRect();
+    shown = true;
+    post({ accounts: { x: r.left, y: r.top, w: r.width, h: r.height } });
+  }, true);
+  document.addEventListener("input", (e) => { if (signIn(e.target)) hide(); }, true);
+  addEventListener("scroll", hide, true);
+  addEventListener("pagehide", hide);
   const ask = () => passwords().length > 0 && (post({ wants_login: true }), true);
   if (!ask()) {
     const watch = new MutationObserver(() => { if (ask()) watch.disconnect(); });

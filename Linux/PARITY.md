@@ -85,7 +85,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 
 | Mac | Linux |
 |---|---|
-| `Forms`, `Vault`, `Passwords`, `Accounts`, `TypedPassword` | Here: offer to save on sign-in, fill next time, list, copy and remove, in the desktop's keyring through the Secret Service (`secrets.rs`, `passwords.rs`, `logins.js`). The dropdown of accounts under a field: not yet. |
+| `Forms`, `Vault`, `Passwords`, `Accounts`, `TypedPassword` | Here: offer to save on sign-in, fill next time, list, copy and remove, in the desktop's keyring through the Secret Service (`secrets.rs`, `passwords.rs`, `logins.js`). The caret in a sign-in box hangs the site's accounts under it, name and site, drawn by Search so the names never enter the page; a click fills the form, reading only that password. Passkeys, your contact card, and ↓ ↑ Return in the list: not yet. |
 | `ApplePasswords`, `ApplePasswordsOffer`, `ApplePasswordsProtocol`, `ApplePasswordsSettings`, `AppleKeeper` | Not possible: Apple's Passwords app. |
 | `Passkeys` | Not possible in WebKitGTK 2.42. |
 | `Cards`, `CardsUI`, `MeCard`, `EmailTypo` | Not yet. |
