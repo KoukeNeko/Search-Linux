@@ -180,32 +180,48 @@ pub fn space_for(url: &str, spaces: &[store::Space]) -> Option<usize> {
     sites.filter(|(_, site)| host == **site || (!host.contains(':') && host.ends_with(&format!(".{site}")))).max_by_key(|(_, site)| site.len()).map(|(i, _)| i)
 }
 
-/// A trackpad stroke over the tabs (the Mac's SpaceSwipe): one step to the space beside once it
-/// has gone this far sideways, clearly more sideways than up or down, and none more until the
-/// fingers lift; a stroke that turns up or down starts counting again, so scrolling the tabs stays.
+/// A trackpad stroke over the tabs (the Mac's SpaceSwipe): the rows follow the fingers sideways,
+/// clearly more sideways than up or down, and the space beside comes in when they lift this far
+/// along; short of it the rows go back. A stroke that turns up or down starts again, so scrolling
+/// the tabs stays.
 #[derive(Default)]
 struct Stroke {
     sideways: f64,
-    taken: bool,
 }
 
 impl Stroke {
     const FAR: f64 = 60.0;
 
-    fn moved(&mut self, dx: f64, dy: f64) -> Option<i32> {
-        if self.taken {
-            return None;
+    /// Whether the stroke is going sideways, its rows to be moved.
+    fn moved(&mut self, dx: f64, dy: f64) -> bool {
+        if dx == 0.0 && dy == 0.0 {
+            return self.sideways != 0.0;
         }
         if dy.abs() * 2.0 >= dx.abs() {
             self.sideways = 0.0;
-            return None;
+            return false;
         }
         self.sideways += dx;
-        (self.sideways.abs() >= Self::FAR).then(|| {
-            self.taken = true;
-            if self.sideways > 0.0 { 1 } else { -1 }
-        })
+        true
     }
+
+    /// The space to go to as the fingers lift: one on, one back, or none.
+    fn lifted(&self) -> Option<i32> {
+        (self.sideways.abs() >= Self::FAR).then_some(if self.sideways > 0.0 { 1 } else { -1 })
+    }
+}
+
+/// The column's rows moved sideways by this much and faded with it, as they follow a stroke.
+fn rows_moved(by: f64, width: f64) {
+    thread_local!(static ROWS: gtk::CssProvider = {
+        let p = gtk::CssProvider::new();
+        if let Some(d) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&d, &p, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        p
+    });
+    let fade = 1.0 - 0.6 * (by.abs() / width.max(1.0)).min(1.0);
+    ROWS.with(|p| p.load_from_string(&format!(".space-rows {{ transform: translateX({by:.1}px); opacity: {fade:.3}; }}")));
 }
 
 impl Browser {
@@ -231,29 +247,57 @@ impl Browser {
     pub fn swipe_spaces(self: &Rc<Self>, side: &impl IsA<gtk::Widget>) {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // Only the first window switches spaces; its rows alone follow (the class is the window's).
+        if self.first {
+            self.list.add_css_class("space-rows");
+        }
         let stroke = Rc::new(std::cell::RefCell::new(Stroke::default()));
-        let s = stroke.clone();
-        scroll.connect_scroll_begin(move |_| *s.borrow_mut() = Stroke::default());
-        let s = stroke.clone();
-        scroll.connect_scroll_end(move |_| *s.borrow_mut() = Stroke::default());
+        let settle: Rc<std::cell::RefCell<Option<adw::TimedAnimation>>> = Rc::default();
+        let (s, a) = (stroke.clone(), settle.clone());
+        scroll.connect_scroll_begin(move |_| {
+            *s.borrow_mut() = Stroke::default();
+            if let Some(a) = a.borrow_mut().take() {
+                a.skip();
+            }
+        });
+        let (s, b, a) = (stroke.clone(), self.clone(), settle.clone());
+        scroll.connect_scroll_end(move |_| {
+            let (pulled, step) = { let s = s.borrow(); (s.sideways, s.lifted()) };
+            *s.borrow_mut() = Stroke::default();
+            if pulled == 0.0 || !b.first {
+                return;
+            }
+            let width = b.list.width() as f64;
+            let was = b.spaces.borrow().current;
+            if let Some(by) = step {
+                b.step_space(by);
+            }
+            // The new space's rows come in from the side the fingers came from; else they go back.
+            let from = if b.spaces.borrow().current != was { width * 0.4 * pulled.signum() } else { -pulled.clamp(-width, width) };
+            let target = adw::CallbackAnimationTarget::new(move |x| rows_moved(x, width));
+            let anim = adw::TimedAnimation::builder().widget(&b.list).value_from(from).value_to(0.0).duration(220).easing(adw::Easing::EaseOutCubic).target(&target).build();
+            anim.play();
+            *a.borrow_mut() = Some(anim);
+        });
         let b = self.clone();
         scroll.connect_scroll(move |c, dx, dy| {
-            let step = if c.unit() == gtk::gdk::ScrollUnit::Wheel {
+            if c.unit() == gtk::gdk::ScrollUnit::Wheel {
                 // Shift turns a wheel sideways, as everywhere on Linux.
                 let (dx, dy) = if c.current_event_state().contains(gtk::gdk::ModifierType::SHIFT_MASK) { (dy, 0.0) } else { (dx, dy) };
-                (dx.abs() > dy.abs()).then_some(if dx > 0.0 { 1 } else { -1 })
-            } else {
-                stroke.borrow_mut().moved(dx, dy)
-            };
-            match step {
-                Some(by) => {
-                    b.step_space(by);
-                    glib::Propagation::Stop
+                if dx.abs() > dy.abs() {
+                    b.step_space(if dx > 0.0 { 1 } else { -1 });
+                    return glib::Propagation::Stop;
                 }
-                // The rest of a stroke that brought a space goes nowhere else either.
-                None if stroke.borrow().taken => glib::Propagation::Stop,
-                None => glib::Propagation::Proceed,
+                return glib::Propagation::Proceed;
             }
+            let before = stroke.borrow().sideways;
+            let sideways = stroke.borrow_mut().moved(dx, dy);
+            // Scrolling the tabs up and down leaves the rows' style alone.
+            if b.first && (sideways || before != 0.0) {
+                let width = b.list.width() as f64;
+                rows_moved(-stroke.borrow().sideways.clamp(-width, width), width);
+            }
+            if sideways { glib::Propagation::Stop } else { glib::Propagation::Proceed }
         });
         side.add_controller(scroll);
         let buttons = gtk::GestureClick::builder().button(0).build();
@@ -717,12 +761,17 @@ mod tests {
     #[test]
     fn strokes() {
         let mut s = Stroke::default();
-        assert_eq!(s.moved(0.0, 30.0), None);
-        assert_eq!(s.moved(30.0, 2.0), None);
-        assert_eq!(s.moved(25.0, 20.0), None, "mostly down: counting starts again");
-        assert_eq!(s.moved(-40.0, 1.0), None);
-        assert_eq!(s.moved(-30.0, 0.0), Some(-1));
-        assert_eq!(s.moved(-90.0, 0.0), None, "one space a stroke");
+        assert!(!s.moved(0.0, 30.0));
+        assert!(s.moved(30.0, 2.0));
+        assert!(!s.moved(25.0, 20.0), "mostly down: counting starts again");
+        assert_eq!(s.lifted(), None);
+        assert!(s.moved(-40.0, 1.0));
+        assert!(s.moved(0.0, 0.0), "a still moment keeps it sideways");
+        assert_eq!(s.lifted(), None, "short of the line: back");
+        assert!(s.moved(-30.0, 0.0));
+        assert_eq!(s.lifted(), Some(-1));
+        assert!(s.moved(-90.0, 0.0));
+        assert_eq!(s.lifted(), Some(-1), "one space a stroke, however far");
     }
 
     #[test]

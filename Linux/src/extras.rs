@@ -514,6 +514,11 @@ impl Browser {
         // Short of it, the panel grows with the fingers towards the whole window, as the Mac's,
         // and goes back to its size when they let go.
         let pinch = gtk::GestureZoom::new();
+        // Before the page, and claimed: else the page's own zoom takes the pinch.
+        pinch.set_propagation_phase(gtk::PropagationPhase::Capture);
+        pinch.connect_begin(|g, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        });
         let grown = Rc::new(std::cell::Cell::new(false));
         let (base, full) = ((w * 82 / 100, h * 86 / 100), (w, h));
         let d = dialog.downgrade();
