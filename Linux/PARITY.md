@@ -22,7 +22,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Side`, `TabBar`, `Fold`, `Toolbar`, `Tab`, `Session`, `Sleep` | Here: tabs down the left or across the top, folded away with `Ctrl+S`, last session back and asleep until clicked, put to sleep by hand, and by themselves after an hour not looked at (Settings; tabs playing sound and those in front stay awake). |
 | `Pins`, `PinIconHome` | Here: pinned tabs. |
 | `PinFolders`, `PinFolderViews`, `PinDrop`, `FolderPeek`, `MovePicked`, `LiveFolders` | Not yet. |
-| `Split`, `SplitView`, `SplitControls`, `SplitTabItem`, `PaneStage`, `MergeHint` | Here, two to four tabs side by side (`split.rs`): Show Beside This Tab adds one while there is room. One above the other, and dropping a tab on another to split: not yet. |
+| `Split`, `SplitView`, `SplitControls`, `SplitTabItem`, `PaneStage`, `MergeHint` | Here, two to four tabs side by side (`split.rs`): Show Beside This Tab adds one while there is room, a tab dragged from the sidebar onto the page goes beside it, and Tabs → Split Above and Below turns them one above the other. |
 | `Spaces`, `SpaceSwipe`, `SpaceWheel`, `SpaceGradient`, `WashMix`, `SpacesSpread`, `SpacesExport`, `SpaceRoutes`, `LinkChooser`, `LinkChooserPanel` | Here: named spaces with their own tabs, `Ctrl+Alt+1`–`9` (`spaces.rs`). Each space's own cookies, colours, swiping between them, routing links to a space: not yet. |
 | `Profiles`, `OneWindow`, `Windows`, `Twins`, `Little`, `PeekBeyond`, `ColumnCarry` | Not yet: one window, one profile. |
 | `TabSwitcher`, `TabJumps`, `TabShortcutHint` | Here, differently: `Ctrl+K` lists tabs by name; `Ctrl+1`–`9` jump. |

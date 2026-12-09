@@ -199,7 +199,7 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
+        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
         menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
         let marks_menu = gio::Menu::new();
         let spaces_menu = gio::Menu::new();
@@ -1564,7 +1564,8 @@ impl Browser {
             }
         });
 
-        // The row of tabs down the left is the same row, drawn as a list.
+        // The row of tabs down the left is the same row, drawn as a list; a tab dragged from it onto the page splits.
+        self.split_on_drop(&self.tabs);
         let b = self.clone();
         self.list.bind_model(Some(&self.tabs.pages()), move |object| {
             let page = object.downcast_ref::<adw::TabPage>().expect("a tab").clone();
@@ -1591,6 +1592,7 @@ impl Browser {
             line.append(&pin);
             line.append(&close);
             let row = gtk::ListBoxRow::builder().child(&line).build();
+            Browser::drag_to_split(&row);
 
             let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
             let (b2, r) = (b.clone(), row.clone());
@@ -1855,6 +1857,7 @@ impl Browser {
         action!("import-passwords", none, |b| b.import_passwords());
         action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
         action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
+        action!("split-stack", none, false, |b| b.toggle_stacked());
         action!("menu-split", none, |b| {
             let (Some(front), Some(page)) = (b.tabs.selected_page(), b.menu_page.borrow().clone()) else { return };
             b.split_with(&front, &page);
@@ -2239,7 +2242,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
             &[("Back", "win.back"), ("Forward", "win.forward")],
             &[("Show Next Tab", "win.next-tab"), ("Show Previous Tab", "win.previous-tab"), ("Search Tabs…", "win.switch-tab")],
             &[("Pin Tab", "win.pin-tab"), ("Rename Tab…", "win.rename-tab"), ("Duplicate Tab", "win.duplicate-tab"), ("Paste and Go", "win.paste-go")],
-            &[("Split View", "win.split")],
+            &[("Split View", "win.split"), ("Split Above and Below", "win.split-stack")],
             &[("Close Other Tabs", "win.close-others"), ("Close Tabs Below", "win.close-below"), ("Mute Tab", "win.mute")],
         ]),
     );

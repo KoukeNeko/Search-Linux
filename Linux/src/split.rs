@@ -3,13 +3,59 @@
 
 use crate::Browser;
 use adw::prelude::*;
-use gtk::glib;
-use std::rc::Rc;
+use gtk::{gdk, glib};
+use std::{cell::Cell, rc::Rc};
 
 /// Past four side by side, each is too narrow to read.
 const MOST: usize = 4;
 
+thread_local! {
+    /// One above the other rather than side by side (Tabs → Split Above and Below).
+    static STACKED: Cell<bool> = const { Cell::new(false) };
+    /// A tab of the sidebar is being dragged, so a drop on the page means "split with it".
+    static DRAGGING: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
 impl Browser {
+    /// Side by side, or one above the other; a split already showing turns at once.
+    pub fn toggle_stacked(self: &Rc<Self>) {
+        let stacked = !STACKED.get();
+        STACKED.set(stacked);
+        self.state_of("split-stack", stacked);
+        let pages = self.pair.borrow().clone();
+        if pages.len() >= 2 {
+            self.split_of(pages);
+        }
+    }
+
+    /// A tab row that can be dragged onto the page to show it beside the one in front (the Mac's PaneStage).
+    pub fn drag_to_split(row: &gtk::ListBoxRow) {
+        let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
+        let r = row.clone();
+        drag.connect_prepare(move |_, _, _| {
+            DRAGGING.set(u32::try_from(r.index()).ok());
+            Some(gdk::ContentProvider::for_value(&"search-tab".to_value()))
+        });
+        drag.connect_drag_end(|_, _, _| DRAGGING.set(None));
+        row.add_controller(drag);
+    }
+
+    /// The page takes a tab dropped on it, before the web view could take it as text.
+    pub fn split_on_drop(self: &Rc<Self>, area: &impl IsA<gtk::Widget>) {
+        let target = gtk::DropTarget::builder().actions(gdk::DragAction::MOVE).propagation_phase(gtk::PropagationPhase::Capture).build();
+        target.set_types(&[glib::Type::STRING]);
+        target.connect_accept(|_, _| DRAGGING.get().is_some());
+        let b = self.clone();
+        target.connect_drop(move |_, _, _, _| {
+            let Some(at) = DRAGGING.take() else { return false };
+            let (Some(front), page) = (b.tabs.selected_page(), b.tabs.nth_page(at as i32)) else { return false };
+            if page != front {
+                b.split_with(&front, &page);
+            }
+            true
+        });
+        area.add_controller(target);
+    }
     pub fn in_pair(&self, page: &adw::TabPage) -> bool {
         self.pair.borrow().contains(page)
     }
@@ -63,24 +109,28 @@ impl Browser {
             holder.set_child(gtk::Widget::NONE);
         }
         // Nested from the right: [a | [b | [c | d]]]. Every divider at a 1/n of the whole keeps them even.
+        let stacked = STACKED.get();
+        let orientation = if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal };
         let mut inner: gtk::Widget = views[views.len() - 1].clone().upcast();
         let mut paneds = Vec::new();
         for view in views[..views.len() - 1].iter().rev() {
-            let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(view).end_child(&inner).shrink_start_child(false).shrink_end_child(false).wide_handle(true).build();
+            let paned = gtk::Paned::builder().orientation(orientation).start_child(view).end_child(&inner).shrink_start_child(false).shrink_end_child(false).wide_handle(true).build();
             paneds.push(paned.clone());
             inner = paned.upcast();
         }
         let home = holders[0].clone();
         home.set_child(Some(&inner));
         let n = pages.len() as i32;
-        let even = move |width: i32| {
+        let even = move |length: i32| {
             for paned in &paneds {
-                paned.set_position(width / n);
+                paned.set_position(length / n);
             }
         };
-        match home.width() {
-            0 => drop(glib::idle_add_local_once(move || even(home.width()))),
-            width => even(width),
+        let home: gtk::Widget = home.upcast();
+        let length = move |home: &gtk::Widget| if stacked { home.height() } else { home.width() };
+        match length(&home) {
+            0 => drop(glib::idle_add_local_once(move || even(length(&home)))),
+            whole => even(whole),
         }
         let first = pages[0].clone();
         self.pair.replace(pages);
