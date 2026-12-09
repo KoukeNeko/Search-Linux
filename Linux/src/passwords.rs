@@ -2,7 +2,8 @@
 //! and the list of them. The passwords themselves are in the keyring (secrets.rs).
 
 use crate::{secrets, Browser, Item, NO_CANCEL, WORLD};
-use gtk::{gdk, gio, glib, pango, prelude::*};
+use adw::prelude::*;
+use gtk::{gdk, gio, glib, pango};
 use std::{cell::RefCell, rc::Rc};
 use webkit::prelude::*;
 
@@ -16,6 +17,46 @@ thread_local! {
 }
 
 impl Browser {
+    /// A site's own name-and-password box (HTTP authentication), Search's in place of WebKit's,
+    /// once no extension has answered it. Kept for the session only.
+    /// shortcut: not offered for saving in the keyring; when asked.
+    pub fn site_sign_in(&self, request: &webkit::AuthenticationRequest) {
+        let host = request.host().map(|h| h.to_string()).unwrap_or_default();
+        let mut body = format!("{host} asks for a name and password.");
+        if let Some(realm) = request.realm().filter(|r| !r.is_empty()) {
+            body.push_str(&format!(" It says: “{realm}”."));
+        }
+        if request.is_retry() {
+            body.push_str(" The last ones weren't right.");
+        }
+        let name = adw::EntryRow::builder().title("Name").activates_default(true).build();
+        if let Some(user) = request.proposed_credential().and_then(|mut c| c.username()) {
+            name.set_text(&user);
+        }
+        let password = adw::PasswordEntryRow::builder().title("Password").activates_default(true).build();
+        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        list.append(&name);
+        list.append(&password);
+        let dialog = adw::AlertDialog::builder().heading("Sign In").body(body).extra_child(&list).focus_widget(&name).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("sign-in", "Sign In")]);
+        dialog.set_response_appearance("sign-in", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("sign-in"));
+        dialog.set_close_response("cancel");
+        let r = request.clone();
+        dialog.connect_response(None, move |_, response| match response {
+            "sign-in" => r.authenticate(Some(&webkit::Credential::new(&name.text(), &password.text(), webkit::CredentialPersistence::ForSession))),
+            _ => r.cancel(),
+        });
+        // The page went, or loaded something else: the box goes too.
+        let d = dialog.downgrade();
+        request.connect_cancelled(move |_| {
+            if let Some(d) = d.upgrade() {
+                d.force_close();
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
     /// Never in a private tab: nothing typed there is kept. In every frame, for a payment
     /// service's card boxes; a frame's sign-in boxes are left alone (logins.js).
     pub fn add_logins(&self, content: &webkit::UserContentManager, private: bool) {

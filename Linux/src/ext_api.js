@@ -575,7 +575,7 @@
       RuleActionType: { BLOCK: "block", REDIRECT: "redirect", ALLOW: "allow", UPGRADE_SCHEME: "upgradeScheme", MODIFY_HEADERS: "modifyHeaders", ALLOW_ALL_REQUESTS: "allowAllRequests" },
     };
     // Search can't hold a request in flight: these never fire, so nothing waits on them, but for
-    // onAuthRequired, asked when a proxy an extension set wants a password (see __searchExtDeliver).
+    // onAuthRequired, asked when a site or a proxy an extension set wants a password (see __searchExtDeliver).
     const webRequestEvent = (name) => {
       const e = event(`webRequest.${name}`);
       e.addListener = (listener, filter, spec) => {

@@ -1499,17 +1499,30 @@ impl Browser {
         self.state.borrow().iter().find(|(_, t)| t.id == id).map(|(p, _)| p.clone())
     }
 
-    /// A proxy that asks for a password, while an extension's proxy is in use: that extension's
-    /// webRequest.onAuthRequired answers, blocking or asyncBlocking, as in Chrome. Unanswered, the
-    /// page goes on without, and shows the proxy's refusal. A wrong answer is asked again at most
-    /// three times, where Chrome would go on asking.
-    pub fn ext_proxy_auth(&self, view: &webkit::WebView, request: &webkit::AuthenticationRequest) -> bool {
+    /// A proxy or a site that asks for a name and password. For a proxy an extension set, that
+    /// extension's webRequest.onAuthRequired answers, blocking or asyncBlocking, as in Chrome;
+    /// unanswered, the page goes on without and shows the proxy's refusal. For a site, every
+    /// extension that may watch requests is asked, and unanswered, you are, in Search's own box.
+    /// A wrong answer is asked again at most three times, where Chrome would go on asking.
+    pub fn ext_auth(self: &Rc<Self>, view: &webkit::WebView, request: &webkit::AuthenticationRequest) -> bool {
         thread_local!(static RETRIES: Cell<u32> = const { Cell::new(0) });
-        let Some(id) = crate::proxy::extension_owner().filter(|id| request.is_for_proxy() && self.ext(id, |e| e.info.enabled && e.has("webRequest")).unwrap_or(false)) else { return false };
+        let proxy = request.is_for_proxy();
+        let ids: Vec<String> = if proxy {
+            crate::proxy::extension_owner().filter(|id| self.ext(id, |e| e.info.enabled && e.has("webRequest")).unwrap_or(false)).into_iter().collect()
+        } else {
+            self.exts.borrow().iter().filter(|e| e.info.enabled && e.has("webRequest")).map(|e| e.info.id.clone()).collect()
+        };
+        // A proxy of the desktop's own: WebKit asks.
+        if proxy && ids.is_empty() {
+            return false;
+        }
         let tries = if request.is_retry() { RETRIES.get() + 1 } else { 0 };
         RETRIES.set(tries);
         if tries > 3 {
-            request.cancel();
+            match proxy {
+                true => request.cancel(),
+                false => self.site_sign_in(request),
+            }
             return true;
         }
         let tab = self.page_of_view(view).and_then(|p| self.tab(&p, |t| t.id)).map_or(json!(-1), |t| json!(t));
@@ -1524,20 +1537,23 @@ impl Browser {
             "url": view.uri().map(|u| u.to_string()).unwrap_or_default(),
             "method": "GET", "frameId": 0, "parentFrameId": -1, "tabId": tab, "type": "main_frame",
             "timeStamp": glib::real_time() as f64 / 1000.0,
-            "isProxy": true, "scheme": scheme, "realm": request.realm().map(|r| r.to_string()),
+            "isProxy": proxy, "scheme": scheme, "realm": request.realm().map(|r| r.to_string()),
             "challenger": {"host": request.host().map(|h| h.to_string()).unwrap_or_default(), "port": request.port()},
         });
-        let request = request.clone();
-        self.ext_ask(self.ext_places(&id, false), json!({"event": "webRequest.onAuthRequired", "args": [details]}), move |answer| {
+        let places = ids.iter().flat_map(|id| self.ext_places(id, false)).collect();
+        let (b, request) = (self.clone(), request.clone());
+        self.ext_ask(places, json!({"event": "webRequest.onAuthRequired", "args": [details]}), move |answer| {
             let given = answer.as_ref().and_then(|a| Some((a["username"].as_str()?.to_string(), a["password"].as_str().unwrap_or("").to_string())));
             match given {
                 Some((user, password)) => request.authenticate(Some(&webkit::Credential::new(&user, &password, webkit::CredentialPersistence::ForSession))),
-                None => request.authenticate(None),
+                // {cancel: true} comes as null.
+                None if answer.is_some() => request.cancel(),
+                None if proxy => request.authenticate(None),
+                None => b.site_sign_in(&request),
             }
         });
         true
     }
-
     fn page_of_view(&self, view: &webkit::WebView) -> Option<adw::TabPage> {
         self.state.borrow().iter().find(|(_, t)| t.view.as_ref() == Some(view)).map(|(p, _)| p.clone())
     }
