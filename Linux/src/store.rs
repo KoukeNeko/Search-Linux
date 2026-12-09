@@ -240,6 +240,18 @@ pub struct Settings {
     pub home_intensity: f64,
     /// Your own details, offered under a form's boxes (passwords.rs); empty, never offered.
     pub me_card: MeCard,
+    pub proxy: Proxy,
+}
+
+/// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
+/// password is in the keyring, never here.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct Proxy {
+    pub mode: String,
+    pub host: String,
+    pub port: String,
+    pub user: String,
 }
 
 /// What Contacts' "My Card" gives the Mac app, kept here as you write it.
@@ -328,6 +340,7 @@ impl Default for Settings {
             home_picture: String::new(),
             home_intensity: 1.0,
             me_card: MeCard::default(),
+            proxy: Proxy::default(),
         }
     }
 }

@@ -166,7 +166,7 @@ impl Browser {
             return;
         }
         let left = Rc::new(std::cell::Cell::new(stale.len()));
-        let session = soup::Session::new();
+        let session = crate::proxy::session();
         session.set_timeout(60);
         for url in stale {
             let Ok(message) = soup::Message::new("GET", &url) else {

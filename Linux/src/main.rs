@@ -14,6 +14,7 @@ mod home;
 mod omni;
 mod passwords;
 mod prefs;
+mod proxy;
 mod secrets;
 mod shield;
 mod shortcuts;
@@ -303,6 +304,8 @@ impl Browser {
         let data = store::dir().join("webkit");
         let cache = store::cache_dir();
         let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
+        proxy::start(&settings.proxy);
+        proxy::attach(&network);
         network.set_itp_enabled(true);
         if let Some(cookies) = network.cookie_manager() {
             cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
@@ -543,6 +546,7 @@ impl Browser {
             None if private => {
                 // A private tab has its own cookie jar and leaves nothing behind.
                 let network = webkit::NetworkSession::new_ephemeral();
+                proxy::attach(&network);
                 self.watch_downloads(&network, true);
                 builder.network_session(&network).build()
             }

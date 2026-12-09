@@ -316,6 +316,29 @@ impl Browser {
             b.agents_listen(on);
         });
         privacy.add(&group("Coding Agents", &[agents.upcast_ref()]));
+        // Used only once Apply is pressed, as on the Mac, so a half-typed host never is.
+        const MODES: [(&str, &str); 3] = [("", "Off, the desktop's own"), ("http", "HTTP"), ("socks5", "SOCKS5")];
+        let names: Vec<&str> = MODES.iter().map(|m| m.1).collect();
+        let mode = adw::ComboRow::builder().title("Send everything through a proxy").model(&gtk::StringList::new(&names)).build();
+        mode.set_selected(MODES.iter().position(|m| m.0 == s.proxy.mode).unwrap_or(0) as u32);
+        let host = adw::EntryRow::builder().title("Host, such as 127.0.0.1").text(s.proxy.host.as_str()).build();
+        let port = adw::EntryRow::builder().title("Port, such as 7890").text(s.proxy.port.as_str()).input_purpose(gtk::InputPurpose::Digits).build();
+        let user = adw::EntryRow::builder().title("User name, if the proxy asks for one").text(s.proxy.user.as_str()).build();
+        let pass = adw::PasswordEntryRow::builder().title("Password, if the proxy asks for one").text(crate::proxy::password()).build();
+        let fields: Vec<gtk::Widget> = vec![host.clone().upcast(), port.clone().upcast(), user.clone().upcast(), pass.clone().upcast()];
+        let show = move |on: bool| fields.iter().for_each(|f| f.set_visible(on));
+        show(mode.selected() != 0);
+        mode.connect_selected_notify(move |m| show(m.selected() != 0));
+        let apply = gtk::Button::builder().label("Apply").valign(gtk::Align::Center).css_classes(["suggested-action"]).build();
+        let proxy = group("Proxy", &[mode.upcast_ref(), host.upcast_ref(), port.upcast_ref(), user.upcast_ref(), pass.upcast_ref()]);
+        proxy.set_description(Some("Pages, suggestions, filter lists and extensions; not this computer, .local names or a video call's own traffic. One that can't be reached fails rather than going direct. A password reaches it unencrypted"));
+        proxy.set_header_suffix(Some(&apply));
+        privacy.add(&proxy);
+        let (b, d) = (self.clone(), dialog.clone());
+        apply.connect_clicked(move |_| {
+            let p = crate::store::Proxy { mode: MODES[mode.selected() as usize % MODES.len()].0.into(), host: host.text().trim().into(), port: port.text().trim().into(), user: user.text().trim().into() };
+            b.apply_proxy(p, pass.text().to_string(), &d);
+        });
         privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 
         // Pages.

@@ -195,7 +195,8 @@ pub fn list(then: impl FnOnce(Vec<Login>) + 'static) {
         || {
             let Ok(bus) = bus() else { return vec![] };
             let (open, locked) = search(&bus, &[]);
-            let mut logins: Vec<Login> = open.iter().chain(&locked).filter_map(|item| login(&bus, item)).collect();
+            // Search's own secrets (the proxy's) aren't sign-ins.
+            let mut logins: Vec<Login> = open.iter().chain(&locked).filter_map(|item| login(&bus, item)).filter(|l| !l.site.starts_with("search:")).collect();
             logins.sort_by(|a, b| (&a.site, &a.user).cmp(&(&b.site, &b.user)));
             logins
         },
@@ -260,6 +261,27 @@ pub fn delete(item: &str, then: impl FnOnce(bool) + 'static) {
     match secret(&bus, item, "Item", "Delete", ().to_variant(), "(o)") {
         Ok(r) => prompt(&bus, &path_of(&r.child_value(0)), then),
         Err(_) => then(false),
+    }
+}
+
+/// A secret of Search's own (the proxy's), kept under a "site" no page has: the first one,
+/// unlocking the keyring when it has to.
+pub fn find(site: &str, then: impl FnOnce(Option<String>) + 'static) {
+    let Ok(bus) = bus() else { return then(None) };
+    let (open, locked) = search(&bus, &[("site", site)]);
+    match open.first().or(locked.first()) {
+        Some(item) => password(item, then),
+        None => then(None),
+    }
+}
+
+/// Every secret kept under that "site" gone.
+// shortcut: an item in a locked keyring is left, as Delete would prompt; fine while one is only replaced.
+pub fn forget(site: &str) {
+    let Ok(bus) = bus() else { return };
+    let (open, _) = search(&bus, &[("site", site)]);
+    for item in open {
+        let _ = secret(&bus, &item, "Item", "Delete", ().to_variant(), "(o)");
     }
 }
 

@@ -258,6 +258,9 @@ impl Browser {
     /// the page dimmed behind; Escape or a click outside closes it, Open as Tab keeps it.
     pub fn peek(self: &Rc<Self>, url: &str, private: bool) {
         let network = if private { webkit::NetworkSession::new_ephemeral() } else { self.network.clone() };
+        if private {
+            crate::proxy::attach(&network);
+        }
         let view = webkit::WebView::builder().web_context(&self.context).settings(&self.web_settings).network_session(&network).vexpand(true).build();
         if let Some(filter) = self.filter.borrow().as_ref().filter(|_| self.settings.borrow().shield) {
             if let Some(content) = view.user_content_manager() {

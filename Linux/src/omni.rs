@@ -172,7 +172,7 @@ pub fn learn(page: &str, description: &str) {
     if known || !on_site(description, &host) || LEARNED.with_borrow_mut(|l| learned(l).iter().any(|(h, _)| *h == host)) {
         return;
     }
-    let session = soup::Session::new();
+    let session = crate::proxy::session();
     session.set_timeout(10);
     let Ok(message) = soup::Message::new("GET", description) else { return };
     message.set_flags(soup::MessageFlags::NO_REDIRECT);
@@ -406,7 +406,7 @@ impl Browser {
                 return;
             }
             // Its own session: no cookies, no cache, no following a redirect anywhere.
-            let session = soup::Session::new();
+            let session = crate::proxy::session();
             session.set_timeout(1);
             let Ok(message) = soup::Message::new("GET", &url) else { return };
             message.set_flags(soup::MessageFlags::NO_REDIRECT);

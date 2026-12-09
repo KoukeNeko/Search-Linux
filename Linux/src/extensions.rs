@@ -2516,7 +2516,7 @@ impl Browser {
             return self.toast("That extension is already added");
         }
         self.toast("Getting the extension from the Chrome Web Store…");
-        let session = soup::Session::new();
+        let session = crate::proxy::session();
         session.set_timeout(60);
         let Ok(message) = soup::Message::new("GET", &crx::download_url(id)) else { return };
         let (b, ext_id) = (self.clone(), id.to_string());
@@ -2672,7 +2672,7 @@ impl Browser {
     pub fn ext_check_updates(self: &Rc<Self>) {
         let store_ones: Vec<(String, String)> = self.exts.borrow().iter().filter(|e| e.info.path.is_none()).map(|e| (e.info.id.clone(), e.version())).collect();
         for (id, version) in store_ones {
-            let session = soup::Session::new();
+            let session = crate::proxy::session();
             let Ok(message) = soup::Message::new("GET", &crx::update_url(&id, &version)) else { continue };
             if let Some(headers) = message.request_headers() {
                 headers.append("X-Goog-Update-Interactivity", "bg");
@@ -2690,7 +2690,7 @@ impl Browser {
 
     /// A newer version from the Web Store goes in at once, unless it asks for more.
     fn ext_update(self: &Rc<Self>, id: &str, version: &str) {
-        let session = soup::Session::new();
+        let session = crate::proxy::session();
         session.set_timeout(60);
         let Ok(message) = soup::Message::new("GET", &crx::download_url(id)) else { return };
         let (b, ext_id, version) = (self.clone(), id.to_string(), version.to_string());
