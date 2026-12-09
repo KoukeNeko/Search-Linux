@@ -22,28 +22,83 @@ pub const SCHEME: &str = "chrome-extension";
 const API: &str = include_str!("ext_api.js");
 /// The message handler an extension's own pages talk through, in their main world.
 const PAGE_HANDLER: &str = "searchExtension";
-/// chrome.runtime.sendMessage(extensionId, message[, options][, callback]) for a listed website.
-// shortcut: sendMessage only; runtime.connect from a website (a long-lived port) isn't there yet.
+/// chrome.runtime.sendMessage(extensionId, message[, options][, callback]) and
+/// chrome.runtime.connect(extensionId[, {name}]) for a listed website.
 const EXTERNAL: &str = r#"(() => {
   if (window.chrome && window.chrome.runtime) return;
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.HANDLER;
   if (!handler) return;
   const runtime = {};
+  const call = (name, args) => handler.postMessage(JSON.stringify({ call: name, args })).then((text) => {
+    const said = JSON.parse(text);
+    if ("error" in said) throw new Error(said.error);
+    return said.ok;
+  });
+  const failed = (e, then) => {
+    runtime.lastError = { message: e.message };
+    try { then(); } finally { delete runtime.lastError; }
+  };
   runtime.sendMessage = (id, message, ...rest) => {
     const callback = typeof rest[rest.length - 1] === "function" ? rest.pop() : null;
-    const sent = handler.postMessage(JSON.stringify({ call: "external.sendMessage", args: [id, message === undefined ? null : message] })).then((text) => {
-      const said = JSON.parse(text);
-      if ("error" in said) throw new Error(said.error);
-      return said.ok;
-    });
+    const sent = call("external.sendMessage", [id, message === undefined ? null : message]);
     if (!callback) return sent;
-    sent.then((v) => callback(v), (e) => {
-      runtime.lastError = { message: e.message };
-      try { callback(); } finally { delete runtime.lastError; }
-    });
+    sent.then((v) => callback(v), (e) => failed(e, () => callback()));
   };
+  const event = () => {
+    const list = [];
+    return {
+      addListener: (f) => { list.push(f); },
+      removeListener: (f) => { const i = list.indexOf(f); if (i >= 0) list.splice(i, 1); },
+      hasListener: (f) => list.includes(f),
+      emit: (...args) => list.slice().forEach((f) => { try { f(...args); } catch (e) { console.error(e); } }),
+    };
+  };
+  const ports = new Map();
+  runtime.connect = (id, info) => {
+    const key = "web-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const port = { name: (info && info.name) || "", onMessage: event(), onDisconnect: event() };
+    let open = true;
+    const gone = () => {
+      if (!open) return;
+      open = false;
+      ports.delete(key);
+      port.onDisconnect.emit(port);
+    };
+    port.postMessage = (message) => {
+      if (!open) throw new Error("Attempting to use a disconnected port object");
+      call("external.port", [key, "post", message === undefined ? null : message]).catch(() => {});
+    };
+    port.disconnect = () => {
+      if (!open) return;
+      open = false;
+      ports.delete(key);
+      call("external.port", [key, "disconnect", null]).catch(() => {});
+    };
+    ports.set(key, { port, gone });
+    call("external.connect", [id, key, port.name]).catch((e) => failed(e, gone));
+    return port;
+  };
+  // Search's way back in, for what the extension says on a port: only a port this page made.
+  Object.defineProperty(window, "__searchPort", { value: (key, kind, message) => {
+    const p = ports.get(key);
+    if (!p) return;
+    if (kind === "message") p.port.onMessage.emit(message, p.port);
+    else p.gone();
+  } });
   window.chrome = Object.assign(window.chrome || {}, { runtime });
 })();"#;
+
+/// A website's port to an extension: the extension, its tab's view, and the site it was made on.
+struct WebPort {
+    ext: String,
+    view: glib::WeakRef<webkit::WebView>,
+    origin: Option<String>,
+}
+
+thread_local! {
+    static WEB_PORTS: std::cell::RefCell<std::collections::HashMap<String, WebPort>> = std::cell::RefCell::default();
+}
+const NO_RECEIVER: &str = "Could not establish connection. Receiving end does not exist.";
 const WEB_STORE: &str = "https://chromewebstore.google.com/category/extensions";
 /// Pages no extension may script, as in Chrome (and WebKit's web process falls over
 /// when one does to the Web Store's page).
@@ -1152,8 +1207,13 @@ impl Browser {
             reply.return_value(&javascriptcore::Value::new_string(&js, Some(&text)));
         });
         let Ok(said) = serde_json::from_str::<Value>(&value.to_str()) else { return answer(Err("unreadable call".into())) };
-        if let (None, "external.sendMessage", Ctx::Page(view, Some(page))) = (from, said["call"].as_str().unwrap_or(""), &ctx) {
-            return self.ext_external(view, page, &said["args"], answer);
+        if let (None, Ctx::Page(view, Some(page))) = (from, &ctx) {
+            match said["call"].as_str().unwrap_or("") {
+                "external.sendMessage" => return self.ext_external(view, page, &said["args"], answer),
+                "external.connect" => return self.ext_external_connect(view, page, &said["args"], answer),
+                "external.port" => return self.ext_external_port(view, &said["args"], answer),
+                _ => {}
+            }
         }
         // An extension's own page says who it is by its token; a content script by its world.
         let id = match from {
@@ -1173,16 +1233,71 @@ impl Browser {
     /// heard by the extension's runtime.onMessageExternal only if its externally_connectable lists
     /// the tab's address, which Search reads from the tab itself; anything else fails as in Chrome.
     fn ext_external(self: &Rc<Self>, view: &webkit::WebView, page: &adw::TabPage, args: &Value, answer: Reply) {
-        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
         let id = args[0].as_str().unwrap_or("").to_string();
-        let listed = self.ext(&id, |e| e.info.enabled && strings(&e.manifest["externally_connectable"]["matches"]).iter().any(|m| matches(m, &url))).unwrap_or(false);
-        if !listed || !(url.starts_with("https://") || url.starts_with("http://")) {
-            return answer(Err("Could not establish connection. Receiving end does not exist.".into()));
-        }
-        let mut sender = self.sender(&id, &Ctx::Content(page.clone()));
-        sender.as_object_mut().map(|s| s.remove("id"));
+        let Some(sender) = self.ext_listing(&id, view, page) else { return answer(Err(NO_RECEIVER.into())) };
         let message = json!({"event": "runtime.onMessage", "args": [args[1].clone(), sender], "as": "runtime.onMessageExternal"});
         self.ext_ask(self.ext_places(&id, false), message, move |reply| answer(Ok(reply.unwrap_or(Value::Null))));
+    }
+
+    /// The sender a website is to the extension, when the extension lists the tab's address.
+    fn ext_listing(&self, id: &str, view: &webkit::WebView, page: &adw::TabPage) -> Option<Value> {
+        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        let listed = self.ext(id, |e| e.info.enabled && strings(&e.manifest["externally_connectable"]["matches"]).iter().any(|m| matches(m, &url))).unwrap_or(false);
+        if !listed || !(url.starts_with("https://") || url.starts_with("http://")) {
+            return None;
+        }
+        let mut sender = self.sender(id, &Ctx::Content(page.clone()));
+        sender.as_object_mut().map(|s| s.remove("id"));
+        Some(sender)
+    }
+
+    /// A website's chrome.runtime.connect(extensionId): a port the extension hears by
+    /// runtime.onConnectExternal, kept while the tab stays on the site that made it.
+    fn ext_external_connect(self: &Rc<Self>, view: &webkit::WebView, page: &adw::TabPage, args: &Value, answer: Reply) {
+        let (id, port, name) = (args[0].as_str().unwrap_or("").to_string(), args[1].as_str().unwrap_or("").to_string(), args[2].clone());
+        let Some(sender) = self.ext_listing(&id, view, page).filter(|_| port.starts_with("web-")) else { return answer(Err(NO_RECEIVER.into())) };
+        let origin = view.uri().and_then(|u| crate::secrets::origin(&u));
+        WEB_PORTS.with(|p| p.borrow_mut().insert(port.clone(), WebPort { ext: id.clone(), view: view.downgrade(), origin }));
+        let message = json!({"event": "runtime.onConnect", "args": [port, name, sender], "as": "runtime.onConnectExternal"});
+        self.ext_ask(self.ext_places(&id, false), message, move |heard| match heard {
+            Some(_) => answer(Ok(Value::Null)),
+            None => {
+                WEB_PORTS.with(|p| p.borrow_mut().remove(&port));
+                answer(Err(NO_RECEIVER.into()))
+            }
+        });
+    }
+
+    /// What a website says on its port, or its port closed, for the extension.
+    fn ext_external_port(self: &Rc<Self>, view: &webkit::WebView, args: &Value, answer: Reply) {
+        let port = args[0].as_str().unwrap_or("").to_string();
+        let Some(id) = WEB_PORTS.with(|p| p.borrow().get(&port).filter(|w| w.view.upgrade().as_ref() == Some(view)).map(|w| w.ext.clone())) else {
+            return answer(Err("Attempting to use a disconnected port object".into()));
+        };
+        let event = if args[1] == "post" { "port.message" } else { "port.disconnect" };
+        if event == "port.disconnect" {
+            WEB_PORTS.with(|p| p.borrow_mut().remove(&port));
+        }
+        self.ext_ask(self.ext_places(&id, false), json!({"event": event, "args": [port, args[2].clone()]}), |_| {});
+        answer(Ok(Value::Null));
+    }
+
+    /// An extension's post on a website's port, into the page that made it; the port is closed for
+    /// the extension when that page has gone, or the tab has left its site. False: not a website's port.
+    fn ext_web_port(self: &Rc<Self>, id: &str, port: &str, call: &str, message: &Value) -> bool {
+        let Some((view, origin)) = WEB_PORTS.with(|p| p.borrow().get(port).filter(|w| w.ext == id).map(|w| (w.view.upgrade(), w.origin.clone()))) else { return false };
+        let live = view.filter(|v| v.uri().and_then(|u| crate::secrets::origin(&u)) == origin);
+        if let Some(view) = &live {
+            let kind = if call == "port.post" { "message" } else { "disconnect" };
+            view.evaluate_javascript(&format!("window.__searchPort && window.__searchPort({}, {}, {})", json!(port), json!(kind), message), None, None, NO_CANCEL, |_| {});
+        }
+        if call == "port.disconnect" || live.is_none() {
+            WEB_PORTS.with(|p| p.borrow_mut().remove(port));
+        }
+        if live.is_none() {
+            self.ext_emit(Some(id), "port.disconnect", json!([port]), true);
+        }
+        true
     }
 
     /// An extension's own fetch to a site it may reach, sent with the site's cookies, Lax and Strict
@@ -1473,7 +1588,7 @@ impl Browser {
             }
             "port.post" | "port.disconnect" => {
                 let port = arg(0).as_str().unwrap_or("").to_string();
-                if self.ext_native_port(&port, call, &arg(1)) {
+                if self.ext_native_port(&port, call, &arg(1)) || self.ext_web_port(id, &port, call, &arg(1)) {
                     return reply(Ok(Value::Null));
                 }
                 let event = if call == "port.post" { "port.message" } else { "port.disconnect" };

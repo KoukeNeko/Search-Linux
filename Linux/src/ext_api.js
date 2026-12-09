@@ -198,12 +198,14 @@
         return JSON.stringify(listeners.length ? await answer(listeners, m.args[0], m.args[1]) : { none: true });
       }
       case "runtime.onConnect": {
+        // A website's port is heard by runtime.onConnectExternal instead.
         const [id, name, sender] = m.args;
+        const kind = m.as || "runtime.onConnect";
         if (ports.has(id)) return JSON.stringify({ none: true });
-        const listeners = event("runtime.onConnect").listeners;
+        const listeners = event(kind).listeners;
         if (!listeners.length) return JSON.stringify({ none: true });
         const port = new Port(id, name, sender);
-        event("runtime.onConnect").emit([port]);
+        event(kind).emit([port]);
         return JSON.stringify({ value: true });
       }
       case "port.message": {
