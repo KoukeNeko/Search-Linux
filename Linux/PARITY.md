@@ -50,7 +50,8 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `DataPages` | Here: JSON is shown as a tree to fold, with Raw to see it as sent. |
 | `GoToSelection` | Here: right-click selected words for Go to the address they are and Search for them, each in a new tab (`selection.js`, `address::in_selection`). An address inside prose is found only when it is written with its scheme, or is localhost or a number: the Mac asks a data detector for bare names, which WebKitGTK has none of. |
 | `LocalText` | Here: a file of this computer's that WebKit has no type for but reads as text (UTF-8, no NUL, 5 MB at most) is shown rather than downloaded (`extras::local_text`). |
-| `ImageBackdrop`, `ImageMenu` | Not yet. |
+| `ImageBackdrop` | Here: a picture opened in a tab of its own sits on dark grey, the Mac's script. |
+| `ImageMenu` | Here, differently: the Mac's menu stands in for two items of its WebKit's that fail there; WebKitGTK's own (Open Image in New Window, Save Image As, Copy Image, Copy Image Address) works, Save Image As into Downloads and Copy Image pasting the picture. |
 | `PDFUnclip`, `Snap` | Here, differently: Print to PDF, and Save Page As `.mhtml`. Screenshots of an area: not yet. |
 | `StatusLine` | Here: where a link goes, in the page's corner. |
 | `Dialogs`, `HTTPAuthentication`, `ClientCertificates` | Here, differently: WebKitGTK's own alert, file and sign-in dialogs. |

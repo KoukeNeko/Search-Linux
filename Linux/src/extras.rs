@@ -38,6 +38,15 @@ const DUSK_TEST: &str = r#"(() => {
   html.toggleAttribute("data-search-dark", dark >= 5);
 })()"#;
 
+const IMAGE_BACKDROP: &str = r#"(() => {
+  try {
+    if (!/^image\//i.test(document.contentType || "")) return;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("html, body { background: #1c1c1e !important; }");
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  } catch (_) {}
+})();"#;
+
 thread_local! {
     /// One script shared by every page, so turning it off can take it out of each.
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
@@ -86,6 +95,8 @@ impl Browser {
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
         content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
         SELECTION.with(|s| content.add_script(s));
+        // A picture opened in a tab of its own sits on dark grey, not white (the Mac's ImageBackdrop).
+        content.add_script(&webkit::UserScript::for_world(IMAGE_BACKDROP, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]));
         let s = self.settings.borrow();
         for (on, script) in [(s.autoscroll, &AUTOSCROLL), (s.single_keys, &KEYS)] {
             if on {
