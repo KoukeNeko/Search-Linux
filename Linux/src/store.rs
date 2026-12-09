@@ -265,6 +265,8 @@ pub struct Settings {
     pub peek_stays: bool,
     /// A video being watched floats out when you leave its tab (float.rs).
     pub floats_on_leave: bool,
+    /// Sites whose videos never float out by themselves (the Mac's Grounded).
+    pub grounded: Vec<String>,
     /// Sync through this folder (syncing.rs); empty, off.
     pub sync_folder: String,
 }
@@ -380,6 +382,7 @@ impl Default for Settings {
             cards: false,
             peek_stays: false,
             floats_on_leave: true,
+            grounded: vec![],
             sync_folder: String::new(),
         }
     }

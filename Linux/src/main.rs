@@ -1494,7 +1494,9 @@ impl Browser {
         self.state_of("shield", site.as_ref().is_none_or(|s| !shield::paused(&self.settings.borrow().shield_paused, s)));
         self.enable("dusk", site.is_some());
         self.enable("site-style", site.is_some());
-        self.state_of("dusk", site.is_some_and(|s| self.dusk_on(&s)));
+        self.state_of("dusk", site.as_ref().is_some_and(|s| self.dusk_on(s)));
+        self.enable("float-here", site.is_some());
+        self.state_of("float-here", site.as_ref().is_none_or(|s| !self.settings.borrow().grounded.contains(s)));
         if let Some(page) = self.current() {
             self.show_progress(&page);
         }
@@ -2024,6 +2026,19 @@ impl Browser {
         action!("hidden", ["<Ctrl><Shift>u"], |b| b.show_hidden());
         action!("shield", none, true, |b| b.toggle_shield());
         action!("dusk", ["<Ctrl><Shift>k"], false, |b| b.toggle_dusk());
+        // The Mac's Don't Float Videos Here: leaving this site's tab floats nothing; the keys still do.
+        action!("float-here", none, true, |b| {
+            let Some(site) = address::site(&b.current_url()) else { return };
+            {
+                let mut settings = b.settings.borrow_mut();
+                match settings.grounded.iter().position(|s| s == &site) {
+                    Some(i) => drop(settings.grounded.remove(i)),
+                    None => settings.grounded.push(site),
+                }
+            }
+            b.save_settings();
+            b.sync();
+        });
         action!("site-style", none, |b| b.edit_site_style());
         action!("archive", none, |b| b.show_archive());
         action!("bookmarks-bar", none, self.settings.borrow().bookmarks_bar, |b| {
@@ -2404,7 +2419,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     );
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
-        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float")],
+        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],

@@ -118,6 +118,9 @@ impl Browser {
             return;
         }
         let Some(view) = self.view(&left) else { return };
+        if crate::address::site(&view.uri().unwrap_or_default()).is_some_and(|s| self.settings.borrow().grounded.contains(&s)) {
+            return;
+        }
         let b = self.clone();
         view.evaluate_javascript(WATCHED, None, None, crate::NO_CANCEL, move |watched| {
             // Still left, and nothing floated meanwhile.
