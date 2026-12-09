@@ -1634,6 +1634,7 @@ impl Browser {
         // The row of tabs down the left is the same row, drawn as a list; a tab dragged from it onto the page splits.
         self.split_on_drop(&self.tabs);
         self.folders_setup();
+        self.column_menu();
         self.sync_start();
         if self.settings.borrow().agents {
             self.agents_listen(true);

@@ -70,6 +70,33 @@ impl Browser {
         self.tabs.pages().connect_items_changed(move |_, _, _, _| b.folders_changed());
     }
 
+    /// A right-click on the column where there is no tab (the Mac's ColumnMenu): a new tab, what
+    /// is on the clipboard, and the column's own settings. A tab's and a folder's keep their own.
+    pub fn column_menu(self: &Rc<Self>) {
+        let Some(column) = self.list.ancestor(gtk::ScrolledWindow::static_type()) else { return };
+        let menu = gio::Menu::new();
+        menu.append(Some("New Tab"), Some("win.new-tab"));
+        menu.append(Some("Paste and Go"), Some("win.paste-go"));
+        let own = gio::Menu::new();
+        own.append(Some("Tabs in the Sidebar"), Some("win.tabs-in-sidebar"));
+        own.append(Some("Hide Sidebar"), Some("win.fold"));
+        menu.append_section(None, &own);
+        let popover = gtk::PopoverMenu::builder().menu_model(&menu).has_arrow(false).halign(gtk::Align::Start).build();
+        popover.set_parent(&column);
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let (list, over) = (self.list.clone(), column.clone());
+        click.connect_pressed(move |click, _, x, y| {
+            let Some(at) = over.compute_point(&list, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
+            if list.row_at_y(at.y() as i32).is_some() {
+                return;
+            }
+            click.set_state(gtk::EventSequenceState::Claimed);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.popup();
+        });
+        column.add_controller(click);
+    }
+
     pub fn folders_changed(&self) {
         self.list.invalidate_headers();
         self.list.invalidate_filter();
