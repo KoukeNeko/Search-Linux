@@ -231,7 +231,7 @@ impl Browser {
         let (b, p) = (self.clone(), picture.clone());
         picture.connect_activated(move |_| {
             let p = p.clone();
-            b.choose_home_picture(move |path| p.set_subtitle(&path.rsplit('/').next().unwrap_or(path).to_string()));
+            b.choose_home_picture(move |path| p.set_subtitle(path.rsplit('/').next().unwrap_or(path)));
         });
         let intensity = adw::SpinRow::builder().title("Intensity").subtitle("Percent; less blends it into the plain page").adjustment(&gtk::Adjustment::new((s.home_intensity * 100.0).round(), 0.0, 100.0, 5.0, 10.0, 0.0)).build();
         let b = self.clone();
