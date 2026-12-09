@@ -298,7 +298,6 @@ pub struct Found {
     /// History files, read when imported.
     pub files: Vec<std::path::PathBuf>,
     /// Open tabs, (address, title).
-    // shortcut: a Gecko browser's only; Chromium keeps its open tabs in binary SNSS session files Search has no reader for.
     pub tabs: Vec<(String, String)>,
     /// Saved passwords, read when imported: a Chromium browser's "Login Data" files, a Firefox
     /// one's logins.json.
@@ -339,7 +338,8 @@ pub fn other_browsers() -> Vec<Found> {
         }
         let all: Vec<_> = roots.iter().flat_map(|r| profiles(r)).collect();
         let marks = all.iter().filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
-        add(name, marks, found(&all, "History"), vec![], found(&all, "Login Data"));
+        let tabs = all.iter().filter_map(|p| chromium_session(p)).flat_map(|d| chromium_tabs(&d)).collect();
+        add(name, marks, found(&all, "History"), tabs, found(&all, "Login Data"));
     }
     for (name, dir) in GECKO {
         let all = profiles(&home.join(dir));
@@ -381,6 +381,153 @@ fn gecko_tabs(text: &str) -> Vec<(String, String)> {
         out.push((url.to_string(), entries[at]["title"].as_str().unwrap_or("").to_string()));
     }
     out
+}
+
+/// Bytes a frame at a time, little-endian (ImportSession.swift's Cursor); a read past the end is None.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(taken)
+    }
+    fn skip(&mut self, n: usize) {
+        self.0 = &self.0[n.min(self.0.len())..];
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.bytes(2)?.try_into().ok()?))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
+    }
+    /// A pickle string: a byte count, the bytes, padding to four.
+    fn utf8(&mut self) -> Option<String> {
+        let n = usize::try_from(self.i32()?).ok()?;
+        let text = String::from_utf8_lossy(self.bytes(n)?).into_owned();
+        self.skip((4 - n % 4) % 4);
+        Some(text)
+    }
+    /// A pickle string16: a count of UTF-16LE units, padding to four.
+    fn utf16(&mut self) -> Option<String> {
+        let n = usize::try_from(self.i32()?).ok()?.checked_mul(2)?;
+        let units: Vec<u16> = self.bytes(n)?.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        self.skip((4 - n % 4) % 4);
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// A Chromium session file's open tabs (SNSS, the Mac's ImportSession.swift): "SNSS", a version,
+/// then frames of a size, a command and its bytes, appended as the browser goes. Each ordinary
+/// window's tabs in order, each on the page it was showing, web pages only.
+// shortcut: pins and tab groups aren't brought; Search's import makes plain tabs.
+fn chromium_tabs(data: &[u8]) -> Vec<(String, String)> {
+    use std::collections::{BTreeMap, HashMap};
+    let mut file = Cursor(data);
+    if file.bytes(4) != Some(b"SNSS") || !matches!(file.i32(), Some(1 | 3)) {
+        return vec![];
+    }
+    let (mut window_of, mut window_order, mut window_type) = (HashMap::<i32, i32>::new(), Vec::<i32>::new(), HashMap::<i32, i32>::new());
+    let (mut index, mut seen, mut selected) = (HashMap::<i32, i32>::new(), HashMap::<i32, usize>::new(), HashMap::<i32, i32>::new());
+    let mut entries: HashMap<i32, BTreeMap<i32, (String, String)>> = HashMap::new();
+    let note = |seen: &mut HashMap<i32, usize>, tab: i32| {
+        let n = seen.len();
+        seen.entry(tab).or_insert(n);
+    };
+    while let Some(size) = file.u16() {
+        let Some(body) = (size >= 1).then(|| file.bytes(size as usize)).flatten() else { break };
+        let mut frame = Cursor(&body[1..]);
+        match body[0] {
+            0 => {
+                if let (Some(window), Some(tab)) = (frame.i32(), frame.i32()) {
+                    window_of.insert(tab, window);
+                    if !window_order.contains(&window) {
+                        window_order.push(window);
+                    }
+                    note(&mut seen, tab);
+                }
+            }
+            2 | 7 => {
+                if let (Some(tab), Some(at)) = (frame.i32(), frame.i32()) {
+                    if body[0] == 2 { index.insert(tab, at) } else { selected.insert(tab, at) };
+                    note(&mut seen, tab);
+                }
+            }
+            // A pickle: its size, the tab, the entry's index, its address and title, then state not needed.
+            6 => {
+                frame.skip(4);
+                if let (Some(tab), Some(at), Some(url), Some(title)) = (frame.i32(), frame.i32(), frame.utf8(), frame.utf16()) {
+                    entries.entry(tab).or_default().insert(at, (url, title));
+                    note(&mut seen, tab);
+                }
+            }
+            9 => {
+                if let (Some(window), Some(kind)) = (frame.i32(), frame.i32()) {
+                    window_type.insert(window, kind);
+                    if !window_order.contains(&window) {
+                        window_order.push(window);
+                    }
+                }
+            }
+            16 => {
+                if let Some(tab) = frame.i32() {
+                    window_of.remove(&tab);
+                }
+            }
+            17 => {
+                if let Some(window) = frame.i32() {
+                    window_type.remove(&window);
+                    window_of.retain(|_, w| *w != window);
+                }
+            }
+            // Entries [at, at + count) gone, and the ones after them moved down by count.
+            24 => {
+                if let (Some(tab), Some(at), Some(count)) = (frame.i32(), frame.i32(), frame.i32()) {
+                    if at < 0 || count <= 0 {
+                        continue;
+                    }
+                    let moved = |i: i32| if i < at { Some(i) } else if i64::from(i) >= i64::from(at) + i64::from(count) { Some(i - count) } else { None };
+                    if let Some(navs) = entries.get_mut(&tab) {
+                        *navs = std::mem::take(navs).into_iter().filter_map(|(i, e)| Some((moved(i)?, e))).collect();
+                    }
+                    if let Some(current) = selected.get(&tab).copied() {
+                        match moved(current).or((at > 0).then(|| at - 1)) {
+                            Some(to) => selected.insert(tab, to),
+                            None => selected.remove(&tab),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    // Popups, apps and devtools aren't tabs to keep; a window never given a type is a normal one.
+    for window in window_order.into_iter().filter(|w| window_type.get(w).is_none_or(|t| *t == 0)) {
+        let mut tabs: Vec<i32> = window_of.iter().filter(|(_, w)| **w == window).map(|(t, _)| *t).collect();
+        tabs.sort_by_key(|t| (index.get(t).copied().unwrap_or(i32::MAX), seen.get(t).copied().unwrap_or(0)));
+        for tab in tabs {
+            let Some(navs) = entries.get(&tab).filter(|n| !n.is_empty()) else { continue };
+            let at = selected.get(&tab).filter(|i| navs.contains_key(i)).or(navs.keys().next_back());
+            let Some((url, title)) = at.and_then(|i| navs.get(i)) else { continue };
+            if url.starts_with("http://") || url.starts_with("https://") {
+                out.push((url.clone(), title.trim().chars().take(300).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// The newest Sessions/Session_* of a Chromium profile, or the older "Current Session" beside it.
+fn chromium_session(profile: &std::path::Path) -> Option<Vec<u8>> {
+    let newest = std::fs::read_dir(profile.join("Sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("Session_"))
+        .filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path())))
+        .max();
+    small_file(&newest.map_or_else(|| profile.join("Current Session"), |(_, path)| path))
 }
 
 /// A profile's history, newest first: Chromium's History or Firefox's places.sqlite, http(s) only.
@@ -584,6 +731,49 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].url.as_str(), got[0].folder.as_str()), ("https://example.com/", "Bookmarks bar"));
         assert_eq!((got[1].title.as_str(), got[1].folder.as_str()), ("Loose", ""));
+    }
+
+    #[test]
+    fn chromium_sessions() {
+        let int = |n: i32| n.to_le_bytes().to_vec();
+        let frame = |id: u8, body: Vec<u8>| [((body.len() + 1) as u16).to_le_bytes().to_vec(), vec![id], body].concat();
+        let pad = |b: Vec<u8>| {
+            let n = b.len();
+            [b, vec![0; (4 - n % 4) % 4]].concat()
+        };
+        let nav = |tab: i32, at: i32, url: &str, title: &str| {
+            let title16: Vec<u8> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let pickle = [int(tab), int(at), int(url.len() as i32), pad(url.as_bytes().to_vec()), int(title.encode_utf16().count() as i32), pad(title16)].concat();
+            frame(6, [int(pickle.len() as i32), pickle].concat())
+        };
+        let file = [
+            b"SNSS".to_vec(),
+            int(3),
+            // Two tabs in window 1, the second standing first.
+            frame(0, [int(1), int(10)].concat()),
+            frame(0, [int(1), int(11)].concat()),
+            frame(2, [int(10), int(1)].concat()),
+            frame(2, [int(11), int(0)].concat()),
+            nav(10, 0, "https://a.test/", " Ä "),
+            nav(11, 0, "https://old.test/", "Old"),
+            nav(11, 1, "https://gone.test/", "Gone"),
+            nav(11, 2, "https://b.test/", "B"),
+            frame(7, [int(11), int(2)].concat()),
+            // Entry 1 pruned: b.test moves to 1, and the selected one with it.
+            frame(24, [int(11), int(1), int(1)].concat()),
+            // A closed tab, and a popup window's tab.
+            frame(0, [int(1), int(12)].concat()),
+            nav(12, 0, "https://closed.test/", "C"),
+            frame(16, int(12)),
+            frame(9, [int(2), int(1)].concat()),
+            frame(0, [int(2), int(13)].concat()),
+            nav(13, 0, "https://popup.test/", "P"),
+            // A torn frame at the end.
+            vec![9, 0, 6],
+        ]
+        .concat();
+        assert_eq!(chromium_tabs(&file), vec![("https://b.test/".into(), "B".into()), ("https://a.test/".into(), "Ä".into())]);
+        assert!(chromium_tabs(b"SNSS\x02\0\0\0").is_empty());
     }
 
     #[test]
