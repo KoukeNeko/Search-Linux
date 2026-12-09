@@ -26,7 +26,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Spaces`, `SpaceSwipe`, `SpaceWheel`, `SpaceGradient`, `WashMix`, `SpacesSpread`, `SpacesExport`, `SpaceRoutes`, `LinkChooser`, `LinkChooserPanel` | Here: named spaces with their own tabs, `Ctrl+Alt+1`–`9` (`spaces.rs`). Each space's own cookies, colours, swiping between them, routing links to a space: not yet. |
 | `Profiles`, `OneWindow`, `Windows`, `Twins`, `Little`, `PeekBeyond`, `ColumnCarry` | Not yet: one window, one profile. |
 | `TabSwitcher`, `TabJumps`, `TabShortcutHint` | Here, differently: `Ctrl+K` lists tabs by name; `Ctrl+1`–`9` jump. |
-| `Closing`, `Archive` | Here: Settings → Close tabs left alone (12 hours to 30 days), into History → Archived Tabs for 30 days. Differently: the clock starts again when Search opens. |
+| `Closing`, `Archive` | Here: Settings → Close tabs left alone (12 hours to 30 days), into History → Archived Tabs for 30 days. As on the Mac, the time a tab was last looked at is kept in the session, so it goes on counting while Search is quit, and what is due closes at launch. |
 | `PinPreview`, `TabMemory`, `UnreadBadge`, `TabLift`, `TabOffers`, `ColumnMenu`, `SideIcons`, `IconBackdrop`, `LiquidTab`, `Glass`, `WindowCorners`, `Lights`, `WindowTitle` | Not yet, or the desktop's own job (window corners, buttons and title are libadwaita's). |
 | `Peek` | Here, differently: a Shift-clicked link opens over the page (82% by 86% of the window, the page dimmed); Escape or the close button ends it, Open as Tab (`Ctrl+Return`) keeps it as a tab beside, loaded again there. Pinch to grow it, and peeks that stay with their tab: not yet. |
 | `Launcher`, `HotKey` | Not possible as such: a global hotkey is the desktop's to give. |

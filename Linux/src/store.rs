@@ -42,6 +42,9 @@ pub struct Entry {
     /// A pinned tab's letter, as the Mac app writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// When the tab was last looked at (seconds), so time left alone goes on counting while Search is quit.
+    #[serde(default)]
+    pub touched: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]

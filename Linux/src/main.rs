@@ -1444,17 +1444,19 @@ impl Browser {
         let mut session = store::Session { tabs: Vec::new(), active: -1 };
         let front = self.current();
         for page in self.pages() {
-            let Some((url, private)) = self.tab(&page, |t| (t.url.clone(), t.private)) else { continue };
+            let Some((url, private, touched)) = self.tab(&page, |t| (t.url.clone(), t.private, t.seen)) else { continue };
             // Private tabs are never written down.
             if private || url.is_empty() {
                 continue;
             }
+            let mut touched = touched;
             if front.as_ref() == Some(&page) {
                 session.active = session.tabs.len() as i32;
+                touched = store::now();
             }
             let title = page.title().to_string();
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
-            session.tabs.push(store::Entry { url, title, pin });
+            session.tabs.push(store::Entry { url, title, pin, touched });
         }
         session
     }
@@ -1485,6 +1487,9 @@ impl Browser {
         } else {
             self.selected();
         }
+        // Tabs left alone while Search was quit go now, as on the Mac at launch.
+        let front: Vec<adw::TabPage> = self.current().into_iter().collect();
+        self.close_idle(&front, store::now());
     }
 
     /// A set of tabs in the row, none loaded yet.
@@ -1496,6 +1501,9 @@ impl Browser {
             .map(|entry| {
                 let page = self.add_page(&entry.url, Some(&entry.title), false, None);
                 self.tabs.set_page_pinned(&page, entry.pin.is_some());
+                if entry.touched > 0 {
+                    self.tab(&page, |t| t.seen = entry.touched);
+                }
                 page
             })
             .collect();
@@ -1517,7 +1525,7 @@ impl Browser {
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None });
+                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0 });
             }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop

@@ -300,7 +300,7 @@ impl Browser {
 
     /// Tabs left alone for longer than Settings says close by themselves, into the archive (Closing.swift).
     /// Never the ones in front, pinned, renamed, private, blank, or playing sound.
-    fn close_idle(&self, front: &[adw::TabPage], now: u64) {
+    pub fn close_idle(&self, front: &[adw::TabPage], now: u64) {
         let hours = u64::from(self.settings.borrow().close_after);
         if hours == 0 {
             return;
@@ -362,7 +362,9 @@ impl Browser {
             }
         });
         view.connect_load_failed(move |view, _, uri, error| {
-            let unresolved = error.kind::<gio::ResolverError>().is_some() || error.message().contains("resolving");
+            // WebKitGTK 2.5x's network process hands a lookup that failed on as GIO's "cancelled" (a stop
+            // of yours is WebKit's own NetworkError::Cancelled, left alone below); libsoup alone says resolver.
+            let unresolved = error.kind::<gio::ResolverError>().is_some() || error.message().contains("resolving") || error.matches(gio::IOErrorEnum::Cancelled);
             if unresolved && tries.get() < 2 && !error.matches(webkit::NetworkError::Cancelled) {
                 tries.set(tries.get() + 1);
                 let (view, uri) = (view.downgrade(), uri.to_string());
