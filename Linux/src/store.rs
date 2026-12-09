@@ -384,9 +384,40 @@ pub fn visit(history: &mut Vec<Visit>, url: &str, title: &str) {
     history.truncate(5000);
 }
 
+/// Another browser's visits in with ours, newest first: a page both have is one, visited as often as
+/// both say. How many pages are new.
+pub fn merge_history(history: &mut Vec<Visit>, visits: Vec<Visit>) -> usize {
+    let before = history.len();
+    for v in visits {
+        match history.iter_mut().find(|h| h.url == v.url) {
+            Some(h) => {
+                h.count += v.count;
+                h.last = h.last.max(v.last);
+                if h.title.is_empty() {
+                    h.title = v.title;
+                }
+            }
+            None => history.push(v),
+        }
+    }
+    let added = history.len() - before;
+    history.sort_by_key(|v| std::cmp::Reverse(v.last));
+    history.truncate(5000);
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_merges() {
+        let v = |url: &str, title: &str, count, last| Visit { url: url.into(), title: title.into(), count, last };
+        let mut ours = vec![v("https://a/", "", 2, 50), v("https://b/", "B", 1, 10)];
+        assert_eq!(merge_history(&mut ours, vec![v("https://a/", "A", 3, 20), v("https://c/", "C", 1, 30)]), 1);
+        let got: Vec<_> = ours.iter().map(|h| (h.url.as_str(), h.title.as_str(), h.count, h.last)).collect();
+        assert_eq!(got, [("https://a/", "A", 5, 50), ("https://c/", "C", 1, 30), ("https://b/", "B", 1, 10)]);
+    }
 
     #[test]
     fn profile_names_and_ids() {

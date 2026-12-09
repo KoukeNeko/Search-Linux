@@ -116,13 +116,18 @@ impl Browser {
             let b = b.clone();
             file.load_contents_async(NO_CANCEL, move |loaded| {
                 let Ok((bytes, _)) = loaded else { return b.toast("The file couldn't be read") };
-                b.add_bookmarks(import(&String::from_utf8_lossy(&bytes)), "the file");
+                b.add_bookmarks(import(&String::from_utf8_lossy(&bytes)), vec![], "the file");
             });
         });
     }
 
-    /// What isn't here yet goes in, said in a toast.
-    fn add_bookmarks(&self, found: Vec<Bookmark>, from: &str) {
+    /// What isn't here yet goes in, said in a toast; pages already in history are visited more.
+    fn add_bookmarks(&self, found: Vec<Bookmark>, visits: Vec<store::Visit>, from: &str) {
+        let pages = store::merge_history(&mut self.history.borrow_mut(), visits);
+        if pages > 0 {
+            self.history_changed.set(true);
+            self.save();
+        }
         let added = {
             let mut marks = self.bookmarks.borrow_mut();
             let before = marks.len();
@@ -134,10 +139,12 @@ impl Browser {
             marks.len() - before
         };
         self.bookmarks_changed();
-        self.toast(&match added {
-            0 => format!("No new bookmarks in {from}"),
-            1 => "1 bookmark imported".to_string(),
-            n => format!("{n} bookmarks imported"),
+        self.toast(&match (added, pages) {
+            (0, 0) => format!("Nothing new in {from}"),
+            (1, 0) => "1 bookmark imported".to_string(),
+            (n, 0) => format!("{n} bookmarks imported"),
+            (0, p) => format!("{p} pages of history imported"),
+            (n, p) => format!("{n} bookmarks and {p} pages of history imported"),
         });
     }
 
@@ -145,19 +152,28 @@ impl Browser {
     pub fn import_from_browsers(self: &Rc<Self>) {
         let found = other_browsers();
         if found.is_empty() {
-            return self.toast("No other browser's bookmarks were found");
+            return self.toast("No other browser's bookmarks or history were found");
         }
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let dialog = adw::AlertDialog::builder().heading("Import Bookmarks").body("From another browser on this computer, all its profiles. What is here already isn't added twice.").extra_child(&list).build();
+        let dialog = adw::AlertDialog::builder().heading("Import").body("Bookmarks and history from another browser on this computer, all its profiles. What is here already isn't added twice.").extra_child(&list).build();
         dialog.add_response("cancel", "Cancel");
-        for (name, marks) in found {
-            let count = if marks.len() == 1 { "1 bookmark".to_string() } else { format!("{} bookmarks", marks.len()) };
-            let row = adw::ActionRow::builder().title(name.as_str()).subtitle(count).activatable(true).build();
+        for (name, marks, files) in found {
+            let count = match marks.len() {
+                0 => String::new(),
+                1 => "1 bookmark".to_string(),
+                n => format!("{n} bookmarks"),
+            };
+            let what = match (count.is_empty(), files.is_empty()) {
+                (_, true) => count,
+                (true, false) => "History".to_string(),
+                (false, false) => format!("{count} and history"),
+            };
+            let row = adw::ActionRow::builder().title(name.as_str()).subtitle(what).activatable(true).build();
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let (b, d) = (self.clone(), dialog.clone());
             row.connect_activated(move |_| {
                 d.close();
-                b.add_bookmarks(marks.clone(), &name);
+                b.add_bookmarks(marks.clone(), files.iter().flat_map(|f| visits(f)).collect(), &name);
             });
             list.append(&row);
         }
@@ -214,19 +230,19 @@ pub fn export(bookmarks: &[Bookmark]) -> String {
 }
 
 /// Other browsers' bookmarks where they keep them (the Mac's Import.swift): a Chromium one keeps a
-/// JSON file a profile, a Firefox one an LZ4-packed JSON copy a day. Every profile run together.
-// shortcut: bookmarks only; history and open tabs are in SQLite files Search has no reader for.
-pub fn other_browsers() -> Vec<(String, Vec<Bookmark>)> {
+/// JSON file a profile, a Firefox one an LZ4-packed JSON copy a day. Every profile run together,
+/// with the history file each profile has, read when it's imported.
+pub fn other_browsers() -> Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)> {
     let (home, config) = (gtk::glib::home_dir(), gtk::glib::user_config_dir());
     const CHROMIUM: [(&str, &str, &str); 7] = [
         ("Chrome", "google-chrome", "com.google.Chrome"), ("Chrome Beta", "google-chrome-beta", ""), ("Chromium", "chromium", "org.chromium.Chromium"),
         ("Brave", "BraveSoftware/Brave-Browser", "com.brave.Browser"), ("Edge", "microsoft-edge", "com.microsoft.Edge"), ("Vivaldi", "vivaldi", "com.vivaldi.Vivaldi"), ("Opera", "opera", "com.opera.Opera"),
     ];
     const GECKO: [(&str, &str); 6] = [("Firefox", ".mozilla/firefox"), ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"), ("LibreWolf", ".librewolf"), ("Zen", ".zen"), ("Floorp", ".floorp")];
-    let mut out: Vec<(String, Vec<Bookmark>)> = vec![];
-    let mut add = |name: &str, marks: Vec<Bookmark>| {
-        let i = out.iter().position(|(n, _)| n == name).unwrap_or_else(|| {
-            out.push((name.to_string(), vec![]));
+    let mut out: Vec<(String, Vec<Bookmark>, Vec<std::path::PathBuf>)> = vec![];
+    let mut add = |name: &str, marks: Vec<Bookmark>, files: Vec<std::path::PathBuf>| {
+        let i = out.iter().position(|(n, ..)| n == name).unwrap_or_else(|| {
+            out.push((name.to_string(), vec![], vec![]));
             out.len() - 1
         });
         for mark in marks {
@@ -234,7 +250,9 @@ pub fn other_browsers() -> Vec<(String, Vec<Bookmark>)> {
                 out[i].1.push(mark);
             }
         }
+        out[i].2.extend(files);
     };
+    let found = |profiles: &[std::path::PathBuf], name: &str| profiles.iter().map(|p| p.join(name)).filter(|f| f.is_file()).collect::<Vec<_>>();
     for (name, dir, flatpak) in CHROMIUM {
         let mut roots = vec![config.join(dir)];
         if !flatpak.is_empty() {
@@ -243,20 +261,40 @@ pub fn other_browsers() -> Vec<(String, Vec<Bookmark>)> {
         if dir == "chromium" {
             roots.push(home.join("snap/chromium/common/chromium"));
         }
-        let marks = roots.iter().flat_map(|r| profiles(r)).filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
-        add(name, marks);
+        let all: Vec<_> = roots.iter().flat_map(|r| profiles(r)).collect();
+        let marks = all.iter().filter_map(|p| small_file(&p.join("Bookmarks"))).flat_map(|t| chromium_marks(&String::from_utf8_lossy(&t))).collect();
+        add(name, marks, found(&all, "History"));
     }
     for (name, dir) in GECKO {
-        let marks = profiles(&home.join(dir))
-            .into_iter()
+        let all = profiles(&home.join(dir));
+        let marks = all
+            .iter()
             .filter_map(|p| std::fs::read_dir(p.join("bookmarkbackups")).ok()?.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonlz4")).max())
             .filter_map(|f| mozlz4(&small_file(&f)?))
             .flat_map(|t| gecko_marks(&String::from_utf8_lossy(&t)))
             .collect();
-        add(name, marks);
+        add(name, marks, found(&all, "places.sqlite"));
     }
-    out.retain(|(_, marks)| !marks.is_empty());
+    out.retain(|(_, marks, files)| !marks.is_empty() || !files.is_empty());
     out
+}
+
+/// A profile's history, newest first: Chromium's History or Firefox's places.sqlite, http(s) only.
+fn visits(file: &std::path::Path) -> Vec<store::Visit> {
+    // Chromium counts microseconds from 1601, Firefox from 1970.
+    let (sql, from_1601) = if file.ends_with("places.sqlite") {
+        ("SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE hidden = 0 AND visit_count > 0 AND last_visit_date > 0 ORDER BY last_visit_date DESC LIMIT 5000", 0)
+    } else {
+        ("SELECT url, title, visit_count, last_visit_time FROM urls WHERE hidden = 0 AND visit_count > 0 ORDER BY last_visit_time DESC LIMIT 5000", 11_644_473_600)
+    };
+    crate::sqlite::read(file, sql).into_iter().filter_map(|row| visit(&row, from_1601)).collect()
+}
+
+fn visit(row: &[String], from_1601: u64) -> Option<store::Visit> {
+    let [url, title, count, last] = row else { return None };
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(())?;
+    let last = (last.parse::<u64>().ok()? / 1_000_000).checked_sub(from_1601)?;
+    Some(store::Visit { url: url.clone(), title: title.clone(), count: count.parse().unwrap_or(1).max(1), last })
 }
 
 /// A folder and the ones in it, as profiles: Default, Profile 1, abcd.default-release, and the
@@ -460,5 +498,12 @@ mod tests {
         let firefox = r#"{"children":[{"root":"toolbarFolder","children":[{"type":"text/x-moz-place","title":"T","uri":"https://t.example/"}]},{"root":"bookmarksMenuFolder","children":[{"type":"text/x-moz-place-container","title":"Work","children":[{"type":"text/x-moz-place","title":"W","uri":"https://w.example/"}]},{"type":"text/x-moz-place-separator"}]}]}"#;
         let got: Vec<_> = gecko_marks(firefox).into_iter().map(|m| (m.title, m.folder)).collect();
         assert_eq!(got, [("T".to_string(), "".to_string()), ("W".into(), "Menu / Work".into())]);
+
+        let row = |u: &str, t: &str| [u, "T", "2", t].map(String::from);
+        // 2026-01-01 00:00:00 UTC, as Chromium and Firefox write it.
+        assert_eq!(visit(&row("https://a.example/", "13411699200000000"), 11_644_473_600).map(|v| (v.last, v.count)), Some((1_767_225_600, 2)));
+        assert_eq!(visit(&row("https://a.example/", "1767225600000000"), 0).map(|v| v.last), Some(1_767_225_600));
+        assert!(visit(&row("file:///etc/passwd", "1767225600000000"), 0).is_none());
+        assert!(visit(&row("https://a.example/", "5"), 11_644_473_600).is_none());
     }
 }
