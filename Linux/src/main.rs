@@ -2453,6 +2453,7 @@ fn main() -> glib::ExitCode {
     }
     // --gapplication-app-id runs a second Search beside the first, as for trying a build.
     let app = adw::Application::builder().application_id(store::app_id(APP_ID)).flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::CAN_OVERRIDE_APP_ID).build();
+    owner::end_on_lock(&app);
     let browser: Rc<RefCell<Option<Rc<Browser>>>> = Rc::default();
     let window = move |app: &adw::Application, opening: bool| -> Rc<Browser> {
         let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening)).clone();

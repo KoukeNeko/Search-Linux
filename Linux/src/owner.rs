@@ -3,10 +3,12 @@
 //! Settings, Search asks polkit, which asks for your own password through the desktop's agent
 //! (data/app.searchbrowser.Search.policy). A yes holds a minute for that site, Settings being a
 //! site of its own, as the Mac's grace does. Anything but a yes is a no — no agent, no polkit, the
-//! policy not installed — as on the Mac an error is never taken for a yes.
-//! shortcut: the minute isn't ended early when the screen locks, as the Mac's is.
+//! policy not installed — as on the Mac an error is never taken for a yes. The screen locking ends
+//! every minute at once, as the Mac's does.
+//! shortcut: the lock is known only from GTK's session watch, the desktop portal's Inhibit monitor;
+//! a desktop whose portal doesn't tell it, as Nekoland's, leaves the minute to run out.
 
-use gtk::gio;
+use gtk::{gio, prelude::*};
 use std::{cell::RefCell, collections::HashMap, time::{Duration, Instant}};
 
 const ACTION: &str = "app.searchbrowser.Search.prove";
@@ -25,6 +27,17 @@ fn subject() -> Option<String> {
     let start = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.to_string();
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     Some(format!("{},{start},{uid}", std::process::id()))
+}
+
+/// Asks GTK to watch the session (it does only for an app that registers one), before the app
+/// starts, and forgets every yes when the screen locks.
+pub fn end_on_lock(app: &impl IsA<gtk::Application>) {
+    app.set_register_session(true);
+    app.connect_screensaver_active_notify(|app| {
+        if app.is_screensaver_active() {
+            PROVEN.with_borrow_mut(HashMap::clear);
+        }
+    });
 }
 
 /// `done(Ok)` once you are proven for `site`, at once if within the minute; `done(Err(why))`
