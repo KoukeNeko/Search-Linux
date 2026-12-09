@@ -761,6 +761,7 @@ impl Browser {
         if self.restoring.get() {
             return;
         }
+        self.follow_peek();
         // In Split View, any side picked shows them all, with that side in front.
         let pages = self.pair.borrow().clone();
         if let (Some(at), Some(picked)) = (self.tabs.selected_page().and_then(|p| pages.iter().position(|s| *s == p)), self.tabs.selected_page()) {

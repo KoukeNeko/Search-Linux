@@ -57,6 +57,16 @@ thread_local! {
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
+    /// The peek open now, and whether it is on screen (see follow_peek).
+    static PEEK: std::cell::RefCell<Option<Peek>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Peek {
+    /// The tab it was opened from.
+    from: adw::TabPage,
+    dialog: adw::Dialog,
+    view: webkit::WebView,
+    shown: bool,
 }
 
 /// (id, name, compose address with %s for the whole mailto: link).
@@ -254,9 +264,37 @@ impl Browser {
         });
     }
 
+    /// The peek as the tab in front changes (Peek.swift's followPeek): with Peek stays with its
+    /// tab, hidden and muted behind another tab and back with its own; without, put away.
+    pub fn follow_peek(&self) {
+        let Some((from, dialog, view, shown)) = PEEK.with_borrow(|p| p.as_ref().map(|p| (p.from.clone(), p.dialog.clone(), p.view.clone(), p.shown))) else { return };
+        let front = self.current().as_ref() == Some(&from);
+        let gone = !self.state.borrow().contains_key(&from);
+        if !self.settings.borrow().peek_stays || gone {
+            if !front || gone {
+                PEEK.take();
+                dialog.close();
+            }
+            return;
+        }
+        if front != shown {
+            PEEK.with_borrow_mut(|p| p.as_mut().map(|p| p.shown = front));
+            view.set_is_muted(!front);
+            if front {
+                dialog.present(Some(&self.window));
+            } else {
+                dialog.close();
+            }
+        }
+    }
+
     /// Peek (Peek.swift): a Shift-clicked link opens over the page, 82% by 86% of the window,
-    /// the page dimmed behind; Escape or a click outside closes it, Open as Tab keeps it.
+    /// the page dimmed behind; Escape or a click outside closes it, Open as Tab or a pinch
+    /// spread past the line keeps it.
     pub fn peek(self: &Rc<Self>, url: &str, private: bool) {
+        if let Some(old) = PEEK.with_borrow_mut(Option::take) {
+            old.dialog.close();
+        }
         let network = if private { webkit::NetworkSession::new_ephemeral() } else { self.network.clone() };
         if private {
             crate::proxy::attach(&network);
@@ -289,15 +327,50 @@ impl Browser {
         });
         let o = open.clone();
         keep.connect_clicked(move |_| o());
+        let o2 = open.clone();
         let keys = gtk::EventControllerKey::new();
+        // Before the page: the tab keys go on working with the peek up, so it can stay with its tab.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let tabs = self.tabs.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
-            if key == gtk::gdk::Key::Return && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            use gtk::gdk::{Key, ModifierType};
+            if key == Key::Return && state.contains(ModifierType::CONTROL_MASK) {
                 open();
+                return glib::Propagation::Stop;
+            }
+            if state.contains(ModifierType::CONTROL_MASK) {
+                let back = state.contains(ModifierType::SHIFT_MASK);
+                match key {
+                    Key::Tab | Key::ISO_Left_Tab if back => tabs.select_previous_page(),
+                    Key::Tab | Key::Page_Down => tabs.select_next_page(),
+                    Key::Page_Up => tabs.select_previous_page(),
+                    _ => return glib::Propagation::Proceed,
+                };
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         dialog.add_controller(keys);
+        // A pinch spread past the line: the panel's page becomes the tab, the zoom seen to its end.
+        let pinch = gtk::GestureZoom::new();
+        let grown = Rc::new(std::cell::Cell::new(false));
+        pinch.connect_scale_changed(move |_, scale| {
+            if scale > 1.3 && !grown.replace(true) {
+                o2();
+            }
+        });
+        bars.add_controller(pinch);
+        // Closed by its owner, not hidden behind another tab: the peek is gone.
+        dialog.connect_closed(|_| {
+            PEEK.with_borrow_mut(|p| {
+                if p.as_ref().is_some_and(|p| p.shown) {
+                    *p = None;
+                }
+            });
+        });
+        if let Some(from) = self.current() {
+            PEEK.replace(Some(Peek { from, dialog: dialog.clone(), view, shown: true }));
+        }
         dialog.present(Some(&self.window));
     }
 

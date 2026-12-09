@@ -243,6 +243,8 @@ pub struct Settings {
     pub proxy: Proxy,
     /// Payment cards kept in the keyring and offered under a card box (cards.rs); off at first.
     pub cards: bool,
+    /// A peek stays with the tab it came from, hidden behind others (extras.rs); off, another tab puts it away.
+    pub peek_stays: bool,
 }
 
 /// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
@@ -344,6 +346,7 @@ impl Default for Settings {
             me_card: MeCard::default(),
             proxy: Proxy::default(),
             cards: false,
+            peek_stays: false,
         }
     }
 }
