@@ -5,6 +5,9 @@ mod address;
 mod bookmarks;
 mod crx;
 mod extensions;
+mod extras;
+mod filters;
+mod home;
 mod passwords;
 mod prefs;
 mod secrets;
@@ -41,6 +44,8 @@ struct Tab {
     shielded: bool,
     /// Renamed by hand: the page's own title no longer replaces the name.
     named: bool,
+    /// When it was last in front, for sleeping when idle (extras.rs).
+    seen: u64,
 }
 
 /// A line in a panel: what it says, and what it stands for.
@@ -116,6 +121,9 @@ struct Browser {
     spaces_menu: gio::Menu,
     space_button: gtk::MenuButton,
     marks_menu: gio::Menu,
+    /// Bookmarks under the tabs (home.rs), and your own CSS per site (extras.rs).
+    marks_bar: gtk::Box,
+    site_styles: RefCell<HashMap<String, String>>,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -160,7 +168,7 @@ impl Browser {
         let menu = gio::Menu::new();
         menu.append_section(None, &menu_of(&[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab"), ("Search Tabs…", "win.switch-tab")]));
         menu.append_section(None, &menu_of(&[("Add This Page", "win.bookmark"), ("Show Bookmarks…", "win.bookmarks"), ("Show History…", "win.history"), ("Downloads…", "win.downloads")]));
-        menu.append_section(None, &menu_of(&[("Reading Mode", "win.reader"), ("Find on Page…", "win.find"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")]));
+        menu.append_section(None, &menu_of(&[("Reading Mode", "win.reader"), ("Find on Page…", "win.find"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")]));
         let engines = gio::Menu::new();
         for (id, name, _) in address::ENGINES {
             engines.append(Some(name), Some(&format!("win.engine::{id}")));
@@ -226,6 +234,8 @@ impl Browser {
         let bars = adw::ToolbarView::new();
         bars.add_top_bar(&header);
         bars.add_top_bar(&tab_bar);
+        let marks_bar = gtk::Box::builder().spacing(2).margin_start(6).margin_end(6).visible(settings.bookmarks_bar).css_classes(["toolbar"]).build();
+        bars.add_top_bar(&marks_bar);
         bars.add_top_bar(&find_bar);
         bars.add_top_bar(&hide_banner);
         bars.add_top_bar(&store_banner);
@@ -336,6 +346,8 @@ impl Browser {
             spaces_menu,
             space_button,
             marks_menu,
+            marks_bar,
+            site_styles: RefCell::new(store::read("styles.json")),
         });
         browser.connect();
         browser.actions(app);
@@ -351,6 +363,9 @@ impl Browser {
         browser.restore(opening);
         let b = browser.clone();
         glib::timeout_add_seconds_local_once(30, move || b.ext_check_updates());
+        let b = browser.clone();
+        glib::timeout_add_seconds_local_once(10, move || b.update_filter_lists(false));
+        browser.watch_sleep();
         browser
     }
 
@@ -412,7 +427,10 @@ impl Browser {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
         let id = self.next_tab.replace(self.next_tab.get() + 1);
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now() });
+        if url.is_empty() && !private {
+            self.show_home(&page);
+        }
         self.ext_tab_event(&page, "tabs.onCreated", serde_json::Value::Null);
         page
     }
@@ -491,6 +509,7 @@ impl Browser {
         self.ext_attach(&content, page, private);
         self.add_logins(&content, private);
         self.style(&content);
+        self.retry_dns(&view);
         view.set_zoom_level(self.settings.borrow().zoom);
         let (b, p) = (self.clone(), page.clone());
         view.connect_has_focus_notify(move |view| {
@@ -550,6 +569,7 @@ impl Browser {
         view.connect_load_changed(move |view, event| {
             b.ext_load_event(&p, view, event);
             if event == webkit::LoadEvent::Finished {
+                b.data_page(view);
                 let (url, title) = (view.uri().unwrap_or_default(), view.title().unwrap_or_default());
                 if !private && url.starts_with("http") {
                     store::visit(&mut b.history.borrow_mut(), &url, &title);
@@ -593,6 +613,11 @@ impl Browser {
                 // A link middle-clicked or Ctrl-clicked waits in a tab of its own.
                 let control = action.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0;
                 let link = action.navigation_type() == webkit::NavigationType::LinkClicked;
+                let mail = action.request().and_then(|r| r.uri()).filter(|u| u.starts_with("mailto:"));
+                if mail.is_some_and(|u| b.mail_link(&u)) {
+                    decision.ignore();
+                    return true;
+                }
                 if let Some(url) = action.request().and_then(|r| r.uri()).filter(|_| link && (control || action.mouse_button() == 2)) {
                     b.add_page(&url, None, private, Some(&p));
                     b.save_soon();
@@ -755,6 +780,7 @@ impl Browser {
         let url = file
             .filter(|path| path.is_file())
             .and_then(|path| glib::filename_to_uri(path, None).ok().map(String::from))
+            .or_else(|| address::keyword(typed, &self.settings.borrow().keywords))
             .or_else(|| address::url(typed))
             .unwrap_or_else(|| address::search(typed, &self.settings.borrow().engine));
         self.suggestions.popdown();
@@ -846,7 +872,10 @@ impl Browser {
 
     /// The built list is looked up, or compiled the first time and after an update.
     fn prepare_shield(self: &Rc<Self>) {
-        let rules = shield::rules();
+        // The built-in list, then your own filters and lists.
+        let mut all: Vec<serde_json::Value> = serde_json::from_str(&shield::rules()).unwrap_or_default();
+        all.extend(filters::custom(&self.settings.borrow().filter_lists));
+        let rules = serde_json::Value::Array(all).to_string();
         let mut hasher = std::hash::DefaultHasher::new();
         rules.hash(&mut hasher);
         let id = format!("search-shield-{:x}", hasher.finish());
@@ -867,7 +896,18 @@ impl Browser {
     }
 
     fn shield_ready(&self, filter: Option<webkit::UserContentFilter>) {
-        self.filter.replace(filter);
+        // Built again: the old list comes off every page that has it, the new one goes on.
+        if let Some(old) = self.filter.replace(filter) {
+            let shielded: Vec<webkit::WebView> = self.state.borrow_mut().values_mut().filter(|t| t.shielded).filter_map(|t| {
+                t.shielded = false;
+                t.view.clone()
+            }).collect();
+            for view in shielded {
+                if let Some(content) = view.user_content_manager() {
+                    content.remove_filter(&old);
+                }
+            }
+        }
         let held = self.held.borrow_mut().take().unwrap_or_default();
         for page in self.pages() {
             self.tune(&page, None);
@@ -925,6 +965,7 @@ impl Browser {
             content.add_style_sheet(&webkit::UserStyleSheet::new(&css, webkit::UserContentInjectedFrames::TopFrame, webkit::UserStyleLevel::User, &[&allow[0], &allow[1]], &[]));
         }
         self.ext_styles(content);
+        self.extra_styles(content);
     }
 
     fn hidden_changed(&self) {
@@ -1275,7 +1316,10 @@ impl Browser {
         self.enable("forward", view.as_ref().is_some_and(|v| v.can_go_forward()));
         let site = address::site(&self.current_url());
         self.enable("shield", site.is_some());
-        self.state_of("shield", site.is_none_or(|s| !shield::paused(&self.settings.borrow().shield_paused, &s)));
+        self.state_of("shield", site.as_ref().is_none_or(|s| !shield::paused(&self.settings.borrow().shield_paused, s)));
+        self.enable("dusk", site.is_some());
+        self.enable("site-style", site.is_some());
+        self.state_of("dusk", site.is_some_and(|s| self.settings.borrow().dusk.contains(&s)));
         if let Some(page) = self.current() {
             self.show_progress(&page);
         }
@@ -1712,6 +1756,18 @@ impl Browser {
         action!("hide", ["<Ctrl><Shift>h"], |b| b.toggle_picking());
         action!("hidden", ["<Ctrl><Shift>u"], |b| b.show_hidden());
         action!("shield", none, true, |b| b.toggle_shield());
+        action!("dusk", ["<Ctrl><Shift>k"], false, |b| b.toggle_dusk());
+        action!("site-style", none, |b| b.edit_site_style());
+        action!("bookmarks-bar", none, self.settings.borrow().bookmarks_bar, |b| {
+            let on = {
+                let mut settings = b.settings.borrow_mut();
+                settings.bookmarks_bar = !settings.bookmarks_bar;
+                settings.bookmarks_bar
+            };
+            b.state_of("bookmarks-bar", on);
+            b.marks_bar.set_visible(on);
+            b.save_settings();
+        });
 
         action!("zoom-in", ["<Ctrl>plus", "<Ctrl>equal"], |b| {
             if let Some(view) = b.current_view() {
@@ -2016,9 +2072,10 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         ]),
     );
     let view = menu(&[
-        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")],
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader")],
         &[("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
+        &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],
     ]);
     let engines = gio::Menu::new();

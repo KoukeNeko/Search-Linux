@@ -49,6 +49,60 @@ impl Browser {
         row
     }
 
+    /// A row that opens something of its own when clicked.
+    fn open_row(self: &Rc<Self>, title: &str, subtitle: &str, run: impl Fn(&Rc<Browser>) + 'static) -> adw::ActionRow {
+        let row = adw::ActionRow::builder().title(title).subtitle(subtitle).activatable(true).build();
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        let b = self.clone();
+        row.connect_activated(move |_| run(&b));
+        row
+    }
+
+    /// Lines of text to edit, handed to `then` when saved.
+    pub fn text_dialog(self: &Rc<Self>, heading: &str, body: &str, text: &str, then: impl Fn(&Rc<Browser>, String) + 'static) {
+        let view = gtk::TextView::builder().monospace(true).wrap_mode(gtk::WrapMode::WordChar).top_margin(8).bottom_margin(8).left_margin(8).right_margin(8).build();
+        view.buffer().set_text(text);
+        let scroller = gtk::ScrolledWindow::builder().child(&view).min_content_height(220).min_content_width(420).css_classes(["card"]).build();
+        let dialog = adw::AlertDialog::builder().heading(heading).body(body).extra_child(&scroller).focus_widget(&view).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("save"), move |_, _| {
+            let buffer = view.buffer();
+            then(&b, buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string());
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn edit_filter_lists(self: &Rc<Self>) {
+        let lists = self.settings.borrow().filter_lists.join("\n");
+        self.text_dialog("Filter Lists", "Addresses of AdBlock-style lists, one a line, such as EasyList. Fetched now and every few days.", &lists, |b, text| {
+            b.settings.borrow_mut().filter_lists = text.lines().map(str::trim).filter(|l| l.starts_with("https://")).map(String::from).collect();
+            b.save_settings();
+            b.update_filter_lists(true);
+        });
+    }
+
+    fn edit_my_filters(self: &Rc<Self>) {
+        let path = crate::store::dir().join("my-filters.txt");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        self.text_dialog("My Filters", "Rules of your own, in AdBlock syntax: ||ads.example^ blocks a host, example.com##.banner hides on a site.", &text, move |b, text| {
+            if let Err(trouble) = std::fs::write(&path, text) {
+                return b.toast(&format!("Couldn't save your filters: {trouble}"));
+            }
+            b.prepare_shield();
+        });
+    }
+
+    fn edit_keywords(self: &Rc<Self>) {
+        let text: String = self.settings.borrow().keywords.iter().map(|(k, t)| format!("{k} {t}\n")).collect();
+        self.text_dialog("Keywords", "A word, a space, and an address with %s where the rest goes. \"yt cats\" then searches YouTube:\nyt https://www.youtube.com/results?search_query=%s", &text, |b, text| {
+            b.settings.borrow_mut().keywords = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(k, t)| (k.to_string(), t.trim().to_string())).filter(|(_, t)| t.starts_with("http") && t.contains("%s")).collect();
+            b.save_settings();
+        });
+    }
+
     pub fn show_settings(self: &Rc<Self>) {
         let s = self.settings.borrow();
         let dialog = adw::PreferencesDialog::builder().title("Settings").search_enabled(true).build();
@@ -94,9 +148,33 @@ impl Browser {
         });
         folder.add_suffix(&choose);
         let general = adw::PreferencesPage::builder().title("General").icon_name("preferences-system-symbolic").build();
-        general.add(&group("Search", &[engine.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref()]));
-        general.add(&group("Downloads", &[folder.upcast_ref()]));
+        let keywords = self.open_row("Keywords…", "A word before what you type sends it to a site of your choice", |b| b.edit_keywords());
+        let sleep = adw::SpinRow::builder().title("Sleep tabs not looked at for").subtitle("Minutes; 0 never. Tabs playing sound stay awake").adjustment(&gtk::Adjustment::new(f64::from(s.sleep_after), 0.0, 1440.0, 5.0, 30.0, 0.0)).build();
+        let b = self.clone();
+        sleep.connect_value_notify(move |row| {
+            b.settings.borrow_mut().sleep_after = row.value() as u32;
+            b.save_settings();
+        });
+        let bar = adw::SwitchRow::builder().title("Show the bookmarks bar").active(s.bookmarks_bar).build();
+        let b = self.clone();
+        bar.connect_active_notify(move |row| {
+            if row.is_active() != b.settings.borrow().bookmarks_bar {
+                ActionGroupExt::activate_action(&b.window, "bookmarks-bar", None);
+            }
+        });
+        let names: Vec<&str> = crate::extras::WEBMAIL.iter().map(|w| w.1).collect();
+        let mail = adw::ComboRow::builder().title("Email links open in").model(&gtk::StringList::new(&names)).build();
+        mail.set_selected(crate::extras::WEBMAIL.iter().position(|w| w.0 == s.webmail).unwrap_or(0) as u32);
+        let b = self.clone();
+        mail.connect_selected_notify(move |row| {
+            if let Some((id, _, _)) = crate::extras::WEBMAIL.get(row.selected() as usize) {
+                b.settings.borrow_mut().webmail = id.to_string();
+                b.save_settings();
+            }
+        });
+        general.add(&group("Search", &[engine.upcast_ref(), keywords.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), sleep.upcast_ref(), bar.upcast_ref()]));
+        general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.
         let shield = self.switch("Block ads and trackers", "Turn it off for one site from the View menu", s.shield, |b, on| {
@@ -109,7 +187,9 @@ impl Browser {
         let cookies = self.switch("Block third-party cookies", "Sites can't follow you from one to another", !s.third_party_cookies, |b, on| b.settings.borrow_mut().third_party_cookies = !on);
         let offer = self.switch("Offer to save passwords", "Kept in your desktop's keyring", s.offer_passwords, |b, on| b.settings.borrow_mut().offer_passwords = on);
         let privacy = adw::PreferencesPage::builder().title("Privacy").icon_name("security-high-symbolic").build();
-        privacy.add(&group("Blocking", &[shield.upcast_ref(), cookies.upcast_ref()]));
+        let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
+        let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
+        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref()]));
         privacy.add(&group("Passwords", &[offer.upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref()]));
         privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 

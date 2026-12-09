@@ -111,6 +111,17 @@ pub struct Settings {
     pub download_dir: String,
     /// allow, no-sound or never: video and sound starting by themselves.
     pub autoplay: String,
+    /// AdBlock-syntax lists' addresses, added to the block list.
+    pub filter_lists: Vec<String>,
+    /// A word before the search words, and where it sends them: (yt, https://…%s).
+    pub keywords: Vec<(String, String)>,
+    /// Sites drawn dark by Search.
+    pub dusk: Vec<String>,
+    /// Minutes before a tab not looked at sleeps; 0 never.
+    pub sleep_after: u32,
+    /// Where mailto: links go: empty for the desktop's mail program.
+    pub webmail: String,
+    pub bookmarks_bar: bool,
 }
 
 impl Default for Settings {
@@ -131,6 +142,12 @@ impl Default for Settings {
             offer_passwords: true,
             download_dir: String::new(),
             autoplay: "no-sound".into(),
+            filter_lists: vec![],
+            keywords: vec![],
+            dusk: vec![],
+            sleep_after: 60,
+            webmail: String::new(),
+            bookmarks_bar: false,
         }
     }
 }

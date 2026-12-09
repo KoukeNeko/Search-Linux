@@ -75,12 +75,20 @@ fn looks_like_host(host: &str) -> bool {
 /// Where words go: the engine's address with the words in it.
 pub fn search(words: &str, engine: &str) -> String {
     let template = ENGINES.iter().find(|e| e.0 == engine).unwrap_or(&ENGINES[0]).2;
-    let escaped: String = words
-        .trim()
-        .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect();
-    template.replace("%s", &escaped)
+    template.replace("%s", &escape(words.trim()))
+}
+
+/// Percent-encoded for a query: only letters, digits and -._~ as they are.
+pub fn escape(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// "yt cats" with a keyword yt: its address, with the rest put in for %s.
+pub fn keyword(typed: &str, keywords: &[(String, String)]) -> Option<String> {
+    let (word, rest) = typed.trim().split_once(' ').unwrap_or((typed.trim(), ""));
+    let (_, template) = keywords.iter().find(|(k, _)| k.eq_ignore_ascii_case(word))?;
+    // Only to the web: a keyword never runs a javascript: or file: address.
+    template.starts_with("http").then(|| template.replace("%s", &escape(rest.trim())))
 }
 
 /// The host of an address, lower case, or None when it has none.
@@ -157,6 +165,14 @@ pub fn clean(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords() {
+        let k = vec![("yt".to_string(), "https://youtube.com/results?search_query=%s".to_string()), ("bad".to_string(), "javascript:%s".to_string())];
+        assert_eq!(keyword("YT cats & dogs", &k).as_deref(), Some("https://youtube.com/results?search_query=cats%20%26%20dogs"));
+        assert_eq!(keyword("bad x", &k), None);
+        assert_eq!(keyword("ytx cats", &k), None);
+    }
 
     #[test]
     fn clean_links() {

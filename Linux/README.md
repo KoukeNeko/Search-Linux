@@ -31,7 +31,11 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 - **Spaces.** Named sets of tabs, one shown at a time: New Space in the Spaces menu, `Ctrl+Alt+1`–`9` to go between them. Each keeps its tabs for when you come back; the sidebar's button names the one you are in.
 - **Passwords.** When you sign in, Search offers to save the password, in your desktop's keyring (GNOME Keyring, KeePassXC, anything that speaks the Secret Service), never in its own files. Next time the page comes filled in, only on the very site it was saved for and only while the keyring is open; Fill Saved Password (`Ctrl+Shift+L`) unlocks it and fills. Settings lists them: click one to copy it, or remove it. Never in a private tab.
 - **Bookmarks, history, downloads.** Each a searchable panel. Bookmarks go in folders (Edit Bookmark, `Ctrl+Alt+B`; a folder in a folder is written `Work / Docs`), the Bookmarks menu lists them, and they import from and export to the HTML file every browser reads. Clear History and Clear Browsing Data (`Ctrl+Shift+Delete`) are in the History menu.
-- **Settings** (`Ctrl+,`): the search engine; whether last time's tabs come back, where new tabs open and whether the tabs are down the left; where downloads go; the ad blocker, third-party cookies and passwords; JavaScript, auto-play and page zoom; bookmarks import and export, and extensions.
+- **Keywords.** `yt cats` searches YouTube once `yt` is set up in Settings; any word, any site.
+- **Your own filters.** Add EasyList or any AdBlock-style list in Settings, or write rules of your own; they join the built-in block list.
+- **Dark pages, your own styles.** View → Dark Pages on This Site (`Ctrl+Shift+K`) turns a light site dark; Style This Site… keeps CSS of your own for it.
+- **A new tab** shows your most visited sites. The bookmarks bar is in the View menu. JSON opens as a tree to fold. Tabs not looked at for an hour sleep by themselves. A site whose name didn't resolve is tried again. `mailto:` links can open in Gmail, Outlook or Fastmail.
+- **Settings** (`Ctrl+,`): the search engine and keywords; whether last time's tabs come back, where new tabs open and whether the tabs are down the left; where downloads go; the ad blocker, third-party cookies and passwords; JavaScript, auto-play and page zoom; bookmarks import and export, and extensions.
 - **Where a link goes,** in the page's corner while the pointer is on it. Save Page As keeps a page as one `.mhtml` file; Open File (`Ctrl+O`) opens one from disk; Copy as Markdown Link copies `[title](address)`.
 - **Light or dark,** following the system; pages follow too.
 
@@ -46,7 +50,7 @@ The Mac app's shortcuts, with Ctrl where it has ⌘.
 | `Ctrl+F` find · `Ctrl+D` duplicate tab · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+B` bookmark this page · `Ctrl+Shift+O` bookmarks · `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
 | `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin · `Ctrl++` `Ctrl+-` `Ctrl+0` zoom | `Ctrl+P` print · `Ctrl+Shift+I` WebKit's Web Inspector · `Ctrl+Q` quit |
 | `Ctrl+O` open file · `Ctrl+Shift+W` close window · `F11` full screen | `Ctrl+Shift+M` mute tab · `Ctrl+Shift+Delete` clear browsing data |
-| `Ctrl+Shift+\` Split View · `Ctrl+Alt+1`–`9` spaces · `Ctrl+,` settings | `Ctrl+Alt+B` edit bookmark · `Ctrl+Shift+L` fill saved password |
+| `Ctrl+Shift+\` Split View · `Ctrl+Alt+1`–`9` spaces · `Ctrl+,` settings · `Ctrl+Shift+K` dark pages | `Ctrl+Alt+B` edit bookmark · `Ctrl+Shift+L` fill saved password |
 
 `Esc` in the field puts the page's address back.
 
@@ -61,7 +65,7 @@ Left out of this port, on purpose or for now. [PARITY.md](PARITY.md) goes throug
 - Self-update. The package manager, or downloading the `.deb` again, updates it.
 - The AI engine, page summaries and questions.
 - Profiles, tab groups, pin folders, small windows, more than one window, Split View of more than two tabs.
-- Floating video, the themes behind a blank tab, the bookmarks bar, translation, site styles, custom filter lists.
+- Floating video, the themes behind a blank tab, translation.
 - The Mac app's YouTube and SoundCloud page scripts. Their network rules are in the block list; what only a script can skip is not skipped.
 - The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first, Wi-Fi sign-in detection, and the like.
 
@@ -71,7 +75,8 @@ Reading mode is a small article finder, not the Mac app's.
 
 | What | Where |
 |---|---|
-| Open tabs, spaces, history, bookmarks, hidden elements, downloads, settings | Small JSON files in `~/.local/share/search/`: `session.json`, `spaces.json`, `history.json`, `bookmarks.json`, `hidden.json`, `downloads.json`, `settings.json` |
+| Open tabs, spaces, history, bookmarks, hidden elements, downloads, site styles, settings | Small JSON files in `~/.local/share/search/`: `session.json`, `spaces.json`, `history.json`, `bookmarks.json`, `hidden.json`, `downloads.json`, `styles.json`, `settings.json` |
+| Your filters, and the filter lists fetched | `my-filters.txt` and `lists/` in the same folder |
 | Passwords | Your desktop's keyring, through the Secret Service |
 | Cookies and site data | WebKit's own store, in `~/.local/share/search/webkit/` |
 | Extensions | From the Web Store in `~/.local/share/search/Extensions/`, what they keep in `~/.local/share/search/extensions/`, the list in `extensions.json` |
@@ -107,6 +112,7 @@ Rust with the `gtk4`, `libadwaita` and `webkit6` crates, and `serde` for the JSO
 - `src/ext_api.js`: chrome.* as extensions call it, run in each of an extension's pages and content-script worlds.
 - `src/crx.rs`: the Web Store's CRX3 packages, their signatures checked before anything is unpacked (the Mac app's `Crx.swift`).
 - `src/prefs.rs`: the settings window. `src/split.rs`: Split View. `src/spaces.rs`: spaces. `src/bookmarks.rs`: folders, the Bookmarks menu, and the HTML file.
+- `src/filters.rs`: AdBlock lists to WebKit rules. `src/extras.rs` and `src/json.js`: Dusk, site styles, sleeping tabs, DNS retries, webmail, the JSON tree. `src/home.rs`: the new tab and the bookmarks bar.
 - `src/secrets.rs`: the keyring, over D-Bus. `src/passwords.rs` and `src/logins.js`: offering, saving and filling passwords.
 - `src/pick.js`, `src/reader.js`: hiding an element, and reading mode. Both run in a script world of their own, out of the page's reach.
 

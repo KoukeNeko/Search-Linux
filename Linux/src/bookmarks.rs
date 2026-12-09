@@ -40,6 +40,7 @@ impl Browser {
         for b in marks.iter().filter(|b| b.folder.is_empty()).take(50) {
             self.marks_menu.append_item(&item(b));
         }
+        self.fill_marks_bar(&marks, &made);
     }
 
     /// The page in front's bookmark: its name and folder, or taken out. Made first when there is none.
