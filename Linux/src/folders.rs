@@ -27,6 +27,50 @@ pub fn tab_line(line: &gtk::Widget, icons: bool, pinned: bool) {
     line.set_halign(if icons { gtk::Align::Center } else { gtk::Align::Fill });
 }
 
+/// A site's icon that would all but vanish into the sidebar, a pale one on the light or a black
+/// one on the dark, sits on a small plate of the other kind (the Mac's IconBackdrop).
+/// shortcut: worked out as the icon comes; switching light and dark later doesn't redo it.
+pub fn backdrop(image: &gtk::Image, icon: Option<gio::Icon>) {
+    thread_local!(static STYLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if !STYLED.replace(true) {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(".plate-dark, .plate-light { padding: 2px; border-radius: 5px; } .plate-dark { background: #3d3846; } .plate-light { background: #f6f5f4; }");
+        gtk::style_context_add_provider_for_display(&WidgetExt::display(image), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    image.remove_css_class("plate-dark");
+    image.remove_css_class("plate-light");
+    let Some(texture) = icon.and_downcast::<gdk::Texture>() else { return };
+    let (width, height) = (texture.width() as usize, texture.height() as usize);
+    let mut pixels = vec![0u8; width * height * 4];
+    texture.download(&mut pixels, width * 4);
+    let Some(light) = lightness(&pixels) else { return };
+    match adw::StyleManager::default().is_dark() {
+        false if light > 0.85 => image.add_css_class("plate-dark"),
+        true if light < 0.2 => image.add_css_class("plate-light"),
+        _ => {}
+    }
+}
+
+/// How light an icon is, 0 to 1: the mean luminance of its opaque pixels (premultiplied BGRA,
+/// as GDK gives them); None for one mostly clear.
+fn lightness(bgra: &[u8]) -> Option<f64> {
+    let opaque: Vec<f64> = bgra
+        .chunks_exact(4)
+        .filter(|p| p[3] >= 200)
+        .map(|p| (0.0722 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.2126 * f64::from(p[2])) / f64::from(p[3]))
+        .collect();
+    (opaque.len() * 10 >= bgra.len() / 4 && !opaque.is_empty()).then(|| opaque.iter().sum::<f64>() / opaque.len() as f64)
+}
+
+#[test]
+fn lightness_of_icons() {
+    let white = [255u8, 255, 255, 255].repeat(4);
+    let navy = [128u8, 0, 0, 255].repeat(4);
+    assert!(lightness(&white).unwrap() > 0.99);
+    assert!(lightness(&navy).unwrap() < 0.1);
+    assert_eq!(lightness(&[0u8; 16]), None);
+}
+
 impl Browser {
     fn folder_at(&self, index: i32) -> String {
         let page = u32::try_from(index).ok().and_then(|i| self.tabs.pages().item(i)).and_downcast::<adw::TabPage>();

@@ -1648,8 +1648,11 @@ impl Browser {
             let page = object.downcast_ref::<adw::TabPage>().expect("a tab").clone();
             let line = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
             // The site's icon, or its letter until it has one.
-            let icon = gtk::Image::builder().pixel_size(16).build();
+            let icon = gtk::Image::builder().pixel_size(16).valign(gtk::Align::Center).build();
             page.bind_property("icon", &icon, "gicon").sync_create().build();
+            folders::backdrop(&icon, page.icon());
+            let i = icon.clone();
+            page.connect_icon_notify(move |p| folders::backdrop(&i, p.icon()));
             let letter = adw::Avatar::builder().size(16).show_initials(true).build();
             page.bind_property("title", &letter, "text").sync_create().build();
             page.bind_property("icon", &icon, "visible").transform_to(|_, icon: Option<gio::Icon>| Some(icon.is_some())).sync_create().build();
