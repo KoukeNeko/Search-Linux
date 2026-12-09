@@ -231,6 +231,8 @@ impl Browser {
         let (now, count) = (self.spaces.borrow().current as i32, self.spaces.borrow().list.len() as i32);
         if (0..count).contains(&(now + by)) {
             self.switch_space((now + by) as usize);
+        } else if self.swipe_beyond(by) {
+            // On to the profile before or after, with profiles in one window (onewindow.rs).
         } else if now + by == count && self.state.borrow().values().any(|t| !t.url.is_empty()) {
             let at = {
                 let mut spaces = self.spaces.borrow_mut();
@@ -556,6 +558,7 @@ impl Browser {
         store::write("spaces.json", &*spaces);
         drop(spaces);
         self.wash();
+        self.profile_spaces();
     }
 
     /// The tabs of another space; this one's are kept for coming back.

@@ -83,6 +83,7 @@ impl Browser {
     /// A window closing: the first takes the others with it, kept for next time; another is forgotten.
     pub fn window_closing(&self) {
         if self.first {
+            self.close_tucked();
             save_others();
             QUITTING.set(true);
             for other in OTHERS.with_borrow_mut(std::mem::take) {

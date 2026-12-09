@@ -33,7 +33,7 @@ pub fn app_id(base: &str) -> String {
     app_id_for(base, profile())
 }
 
-fn app_id_for(base: &str, profile: &str) -> String {
+pub fn app_id_for(base: &str, profile: &str) -> String {
     match profile {
         "" => base.to_string(),
         name => format!("{base}.Profile_{}", name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("_{b:02x}") }).collect::<String>()),
@@ -89,6 +89,17 @@ pub fn profiles() -> Vec<String> {
     let mut names: Vec<String> = all.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| profile_name(n) == *n && !n.is_empty()).collect();
     names.sort();
     names
+}
+
+/// Every profile, Personal ("") first: the order the one window goes through them (onewindow.rs).
+pub fn all_profiles() -> Vec<String> {
+    std::iter::once(String::new()).chain(profiles()).collect()
+}
+
+/// A profile's folder, Personal's the one everything was in before profiles.
+pub fn profile_dir(name: &str) -> PathBuf {
+    let root = gtk::glib::user_data_dir().join("search");
+    if name.is_empty() { root } else { root.join("profiles").join(name) }
 }
 
 pub fn now() -> u64 {

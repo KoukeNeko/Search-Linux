@@ -18,6 +18,7 @@ mod fuzzy;
 mod home;
 mod live;
 mod omni;
+mod onewindow;
 mod owner;
 mod passwords;
 mod permissions;
@@ -155,6 +156,8 @@ struct Browser {
     // Spaces (spaces.rs) and the Bookmarks menu's list (bookmarks.rs).
     spaces: Rc<RefCell<store::Spaces>>,
     spaces_menu: gio::Menu,
+    /// Other profiles' spaces, with profiles in one window (onewindow.rs).
+    profiles_menu: gio::Menu,
     space_button: gtk::MenuButton,
     marks_menu: gio::Menu,
     /// Bookmarks under the tabs (home.rs), and your own CSS per site (extras.rs).
@@ -233,6 +236,8 @@ impl Browser {
         let spaces_menu = gio::Menu::new();
         let spaces_all = gio::Menu::new();
         spaces_all.append_section(None, &spaces_menu);
+        let profiles_menu = gio::Menu::new();
+        spaces_all.append_section(None, &profiles_menu);
         let colours = gio::Menu::new();
         for (i, (name, _)) in spaces::COLOURS.iter().enumerate() {
             let item = gio::MenuItem::new(Some(name), None);
@@ -415,6 +420,7 @@ impl Browser {
             redirect: Cell::new(false),
             spaces,
             spaces_menu,
+            profiles_menu,
             space_button,
             marks_menu,
             marks_bar,
@@ -446,6 +452,7 @@ impl Browser {
         app.set_menubar(Some(&menubar(app, &browser.marks_menu, &spaces_all)));
         browser.spaces_changed();
         browser.swipe_spaces(&side);
+        browser.watch_profiles();
         browser.layout();
         browser.watch_downloads(&browser.network, false);
         browser.prepare_shield();
@@ -2361,6 +2368,15 @@ impl Browser {
             }
         });
         self.window.add_action(&space);
+        // Another profile's space, with profiles in one window (onewindow.rs).
+        let profile_space = gio::SimpleAction::new("profile-space", Some(glib::VariantTy::new("(si)").unwrap()));
+        let b = self.clone();
+        profile_space.connect_activate(move |_, v| {
+            if let Some((profile, space)) = v.and_then(|v| v.get::<(String, i32)>()) {
+                b.go_profile_space(&profile, space);
+            }
+        });
+        self.window.add_action(&profile_space);
         let colour = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or(0, |s| s.colour);
         let space_colour = gio::SimpleAction::new_stateful("space-colour", Some(glib::VariantTy::INT32), &(colour as i32).to_variant());
         let b = self.clone();
@@ -2528,6 +2544,7 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(store::app_id(APP_ID)).flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::CAN_OVERRIDE_APP_ID).build();
     owner::end_on_lock(&app);
     let browser: Rc<RefCell<Option<Rc<Browser>>>> = Rc::default();
+    onewindow::listen(&app, browser.clone());
     let window = move |app: &adw::Application, opening: bool| -> Rc<Browser> {
         let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening, None)).clone();
         b.window.present();
