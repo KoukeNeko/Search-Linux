@@ -81,6 +81,10 @@ impl Browser {
             return;
         }
         if let Some(spot) = said.get("payment") {
+            // A box in a frame: the frame's site must be as safe as the page's.
+            if spot["origin"].as_str().is_some_and(|o| !secure(&format!("{o}/"))) {
+                return;
+            }
             return self.cards_under(view, spot, page);
         }
         if let Some(card) = sent(&said["card_sent"]) {
@@ -103,15 +107,15 @@ impl Browser {
                 return;
             }
             let rows: Vec<_> = cards.iter().map(|c| (c.user.clone(), "Payment card".to_string())).collect();
-            let view2 = view.clone();
+            let (view2, origin) = (view.clone(), spot["origin"].clone());
             Self::hang(&view, &spot, &rows, move |i| {
                 let Some(card) = cards.get(i) else { return };
-                let (b, view, page) = (b.clone(), view2.clone(), page.clone());
+                let (b, view, page, origin) = (b.clone(), view2.clone(), page.clone(), origin.clone());
                 secrets::password(&card.item, move |secret| {
                     let Some(card) = secret.and_then(|s| serde_json::from_str::<Card>(&s).ok()) else { return b.toast("The keyring stayed locked") };
                     if view.uri().as_deref() == Some(page.as_str()) {
                         let fill = serde_json::to_string(&card).unwrap_or_default();
-                        view.evaluate_javascript(&format!("window.__searchPayFill && window.__searchPayFill({fill})"), Some(WORLD), None, NO_CANCEL, |_| {});
+                        view.evaluate_javascript(&format!("window.__searchPayFill && window.__searchPayFill({fill}, {origin})"), Some(WORLD), None, NO_CANCEL, |_| {});
                     }
                 });
             });

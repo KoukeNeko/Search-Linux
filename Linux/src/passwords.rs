@@ -16,10 +16,11 @@ thread_local! {
 }
 
 impl Browser {
-    /// Never in a private tab: nothing typed there is kept.
+    /// Never in a private tab: nothing typed there is kept. In every frame, for a payment
+    /// service's card boxes; a frame's sign-in boxes are left alone (logins.js).
     pub fn add_logins(&self, content: &webkit::UserContentManager, private: bool) {
         if !private {
-            content.add_script(&webkit::UserScript::for_world(LOGINS, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
+            content.add_script(&webkit::UserScript::for_world(LOGINS, webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
         }
     }
 

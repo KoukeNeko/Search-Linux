@@ -1,8 +1,22 @@
 // Passwords: says when a sign-in is sent, so Search can offer to save it, and
-// fills one in when asked. Runs in Search's own world, top frame only.
+// fills one in when asked. Runs in Search's own world, in every frame; in a frame (a payment
+// service's) only its card boxes are looked at, said up through the frames above it.
 (() => {
   if (window.__searchFill) return;
-  const post = (m) => window.webkit.messageHandlers.search.postMessage(JSON.stringify(m));
+  const top = window === window.top;
+  const post = top ? (m) => window.webkit.messageHandlers.search.postMessage(JSON.stringify(m)) : (m) => parent.postMessage({ searchPay: m }, "*");
+  // What a frame in this one says, up a frame, its box's place made this frame's, and which site
+  // the frame is: only what a card box says, and only from a frame of this page.
+  addEventListener("message", (e) => {
+    const m = e.data && e.data.searchPay;
+    const frame = m && [...document.querySelectorAll("iframe, frame")].find((f) => f.contentWindow === e.source);
+    if (!frame || !["payment", "accounts", "accounts_pick"].some((k) => k in m)) return;
+    if (m.payment) {
+      const r = frame.getBoundingClientRect();
+      m.payment = { x: m.payment.x + r.left + frame.clientLeft, y: m.payment.y + r.top + frame.clientTop, w: m.payment.w, h: m.payment.h, origin: m.payment.origin || e.origin };
+    }
+    post(m);
+  });
   const passwords = () => [...document.querySelectorAll("input[type=password]")];
   // The text field just before the password: the user name.
   const userFor = (pass) => {
@@ -53,7 +67,8 @@
     const value = (k) => { const f = find(k); return f ? f.value : ""; };
     post({ card_sent: { number, name: value("cc-name"), exp: value("cc-exp"), month: value("cc-exp-month"), year: value("cc-exp-year") } });
   };
-  const out = () => { offer(); cardOffer(); };
+  // shortcut: a card sent from a frame isn't offered to keep; a frame's checkout has no form to watch.
+  const out = () => { if (top) { offer(); cardOffer(); } };
   document.addEventListener("submit", out, true);
   document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.type === "password") offer(); }, true);
   document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("button, input[type=submit]")) out(); }, true);
@@ -123,7 +138,15 @@
   };
   // A card picked: its number, name and expiry into the visible, empty card boxes of that box's
   // form, in the shape each takes; then the caret to the security code's box, for you to type.
-  window.__searchPayFill = (card) => {
+  // The top's, for a card box in a frame: the card goes down to the frames of that site only.
+  window.__searchPayFill = (card, origin) => {
+    if (!origin) return payFill(card);
+    const down = (w) => { for (let i = 0; i < w.length; i++) { w[i].postMessage({ searchPayFill: card }, origin); down(w[i]); } };
+    hide();
+    down(window);
+  };
+  addEventListener("message", (e) => { if (!top && e.source === window.top && e.data && e.data.searchPayFill) payFill(e.data.searchPayFill); });
+  const payFill = (card) => {
     const root = (box && box.form) || document;
     const mm = String(card.month).padStart(2, "0"), yyyy = String(card.year), yy = yyyy.slice(-2);
     let code = null;
@@ -162,7 +185,7 @@
     post({ accounts_pick: at, fill: e.key === "Enter" });
   }, true);
   document.addEventListener("focusin", (e) => {
-    const login = signIn(e.target), pay = login ? null : payKind(e.target), k = login || pay ? null : kind(e.target);
+    const login = top && signIn(e.target), pay = login ? null : payKind(e.target), k = login || pay || !top ? null : kind(e.target);
     if (!login && !pay && !k) return hide();
     const r = e.target.getBoundingClientRect();
     shown = true;
@@ -175,7 +198,7 @@
   addEventListener("scroll", hide, true);
   addEventListener("pagehide", hide);
   const ask = () => passwords().length > 0 && (post({ wants_login: true }), true);
-  if (!ask()) {
+  if (top && !ask()) {
     const watch = new MutationObserver(() => { if (ask()) watch.disconnect(); });
     watch.observe(document.documentElement, { childList: true, subtree: true });
     setTimeout(() => watch.disconnect(), 15000);
