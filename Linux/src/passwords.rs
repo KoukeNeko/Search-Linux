@@ -2,7 +2,7 @@
 //! and the list of them. The passwords themselves are in the keyring (secrets.rs).
 
 use crate::{secrets, Browser, Item, NO_CANCEL, WORLD};
-use gtk::prelude::*;
+use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use webkit::prelude::*;
 
@@ -80,6 +80,44 @@ impl Browser {
         });
     }
 
+    /// A passwords file as Chrome, Firefox or a password manager exports it, read once into the
+    /// keyring; Search keeps no copy of it (the Mac's Vault.take(csv:)).
+    pub fn import_passwords(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Passwords (CSV)"));
+        filter.add_suffix("csv");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let b = self.clone();
+        gtk::FileDialog::builder().title("Import Passwords").modal(true).filters(&filters).build().open(Some(&self.window), NO_CANCEL, move |file| {
+            let Ok(file) = file else { return };
+            let b = b.clone();
+            file.load_contents_async(NO_CANCEL, move |loaded| {
+                let Ok((bytes, _)) = loaded else { return b.toast("The file couldn't be read") };
+                let (mut logins, skipped) = csv_logins(&String::from_utf8_lossy(&bytes));
+                logins.reverse();
+                b.save_imported(logins, 0, skipped);
+            });
+        });
+    }
+
+    /// One at a time, so the keyring asks to be unlocked once.
+    fn save_imported(self: &Rc<Self>, mut logins: Vec<(String, String, String)>, kept: usize, skipped: usize) {
+        let Some((site, user, password)) = logins.pop() else {
+            let skipped = if skipped == 0 { String::new() } else { format!(", {skipped} skipped") };
+            return self.toast(&format!("{kept} {} imported{skipped}", if kept == 1 { "password" } else { "passwords" }));
+        };
+        let b = self.clone();
+        secrets::save(&site, &user, &password, move |done| {
+            if let (Err(trouble), 0) = (&done, kept) {
+                // Nothing saved yet and the keyring said no: it will say no to the rest too.
+                return b.toast(&format!("Couldn't import the passwords: {trouble}"));
+            }
+            let (kept, skipped) = if done.is_ok() { (kept + 1, skipped) } else { (kept, skipped + 1) };
+            glib::idle_add_local_once(move || b.save_imported(logins, kept, skipped));
+        });
+    }
+
     pub fn show_passwords(self: &Rc<Self>) {
         let b = self.clone();
         secrets::list(move |logins| b.passwords_panel(logins));
@@ -113,5 +151,73 @@ impl Browser {
                 });
             })),
         );
+    }
+}
+
+/// The sign-ins in a passwords CSV, as (origin, user, password), and how many rows were skipped.
+/// The columns are found by name: Chrome's `url`, Bitwarden's `login_uri`, others' `website`.
+fn csv_logins(text: &str) -> (Vec<(String, String, String)>, usize) {
+    let mut rows = csv(text).into_iter();
+    let Some(header) = rows.next() else { return (vec![], 0) };
+    let header: Vec<String> = header.iter().map(|h| h.trim().to_lowercase()).collect();
+    let column = |names: &[&str]| header.iter().position(|h| names.contains(&h.as_str()));
+    let (Some(url), Some(user), Some(pass)) = (column(&["url", "login_uri", "website", "site"]), column(&["username", "login_username", "user", "email"]), column(&["password", "login_password"])) else {
+        return (vec![], rows.count());
+    };
+    let (mut found, mut skipped) = (vec![], 0);
+    for row in rows {
+        let site = row.get(url).map(|u| u.trim()).and_then(|u| if u.contains("://") { secrets::origin(u) } else { secrets::origin(&format!("https://{u}")) });
+        match (site, row.get(user), row.get(pass).filter(|p| !p.is_empty())) {
+            (Some(site), Some(user), Some(pass)) => found.push((site, user.clone(), pass.clone())),
+            _ => skipped += 1,
+        }
+    }
+    (found, skipped)
+}
+
+/// Quoted fields, doubled quotes inside them and newlines inside those: all three turn up in a real export.
+fn csv(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut field, mut quoted) = (vec![], vec![], String::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\r' | '\n' if !quoted => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                let row = std::mem::take(&mut row);
+                if row.iter().any(|f| !f.is_empty()) {
+                    rows.push(row);
+                }
+            }
+            c => field.push(c),
+        }
+    }
+    row.push(field);
+    if row.iter().any(|f| !f.is_empty()) {
+        rows.push(row);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn passwords_csv() {
+        let chrome = "name,url,username,password,note\r\nEx,https://example.com/login,me,\"p,\"\"w\nd\",\r\nApp,android://x@com.app/,a,b,\r\nNo,https://empty.org/,a,,\r\n";
+        let (found, skipped) = super::csv_logins(chrome);
+        assert_eq!(found, vec![("https://example.com".to_string(), "me".to_string(), "p,\"w\nd".to_string())]);
+        assert_eq!(skipped, 2);
+        let firefox = "\"url\",\"username\",\"password\"\n\"http://localhost:8080\",\"\",\"x\"\n";
+        assert_eq!(super::csv_logins(firefox).0, vec![("http://localhost:8080".to_string(), String::new(), "x".to_string())]);
+        assert_eq!(super::csv_logins("website,email,password\nexample.org,a@b.c,y\n").0[0].0, "https://example.org");
+        assert_eq!(super::csv_logins("a,b\n1,2\n"), (vec![], 1));
     }
 }

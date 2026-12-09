@@ -75,7 +75,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `BookmarksBar` | Here: View → Show Bookmarks Bar; bookmarks outside folders as buttons, each top folder as a menu. |
 | `Recall`, `History` | Here: History panel, Clear History, Clear Browsing Data. |
 | `Fetching`, `Loot`, `DownloadsFloat`, `DownloadFlight`, `Screenshots` | Here, differently: Downloads panel and a toast to open the file. |
-| `Import`, `ImportFile`, `ImportPanel`, `ImportRecord`, `ImportSession`, `ImportArc`, `ImportZen`, `ImportGeckoTabs`, `ImportSidebars`, `ImportWebKit` | Here for bookmarks, from any browser's HTML file. Reading other browsers' profiles directly, passwords CSV, open tabs: not yet. |
+| `Import`, `ImportFile`, `ImportPanel`, `ImportRecord`, `ImportSession`, `ImportArc`, `ImportZen`, `ImportGeckoTabs`, `ImportSidebars`, `ImportWebKit` | Here for bookmarks, from any browser's HTML file. Passwords from the CSV file Chrome, Firefox, Bitwarden and the like export, read by column name into the keyring (Settings → Import passwords…). Reading other browsers' profiles directly, Safari's ZIP, open tabs: not yet. |
 | `Sync`, `ICloudSync`, `SyncDefault`, `Handoff` | Not possible (iCloud, Handoff); syncing through a shared folder: not yet. |
 
 ## Passwords and forms

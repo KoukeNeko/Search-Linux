@@ -1832,6 +1832,7 @@ impl Browser {
         action!("export-bookmarks", none, |b| b.export_bookmarks());
         action!("settings", ["<Ctrl>comma"], |b| b.show_settings());
         action!("passwords", none, |b| b.show_passwords());
+        action!("import-passwords", none, |b| b.import_passwords());
         action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
         action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
         action!("menu-split", none, |b| {
