@@ -75,6 +75,19 @@ impl Browser {
         dialog.present(Some(&self.window));
     }
 
+    /// The Mac's custom engine: written once, then chosen as the engine.
+    fn edit_custom_engine(self: &Rc<Self>) {
+        let now = self.settings.borrow().custom_engine.clone();
+        self.text_dialog("Custom Search Engine", "An address with %s where the words go, or {searchTerms} as other browsers write it:\nhttps://search.example.org/?q=%s", &now, |b, text| match address::custom_engine(&text) {
+            Some(template) => {
+                b.settings.borrow_mut().custom_engine = template;
+                ActionGroupExt::activate_action(&b.window, "engine", Some(&"custom".to_variant()));
+                b.toast("Searches now go to your engine");
+            }
+            None => b.toast("That address can't be searched: it needs a site, and %s where the words go"),
+        });
+    }
+
     fn edit_filter_lists(self: &Rc<Self>) {
         let lists = self.settings.borrow().filter_lists.join("\n");
         self.text_dialog("Filter Lists", "Addresses of AdBlock-style lists, one a line, such as EasyList. Fetched now and every few days.", &lists, |b, text| {
@@ -115,15 +128,17 @@ impl Browser {
         };
 
         // General.
-        let names: Vec<&str> = address::ENGINES.iter().map(|e| e.1).collect();
+        let mut names: Vec<&str> = address::ENGINES.iter().map(|e| e.1).collect();
+        names.push("Custom");
         let engine = adw::ComboRow::builder().title("Search engine").model(&gtk::StringList::new(&names)).build();
-        engine.set_selected(address::ENGINES.iter().position(|e| e.0 == s.engine).unwrap_or(0) as u32);
+        let custom_at = address::ENGINES.len();
+        engine.set_selected(address::ENGINES.iter().position(|e| e.0 == s.engine).unwrap_or(if s.engine == "custom" { custom_at } else { 0 }) as u32);
         let b = self.clone();
         engine.connect_selected_notify(move |row| {
-            if let Some((id, _, _)) = address::ENGINES.get(row.selected() as usize) {
-                ActionGroupExt::activate_action(&b.window, "engine", Some(&id.to_variant()));
-            }
+            let id = address::ENGINES.get(row.selected() as usize).map_or("custom", |e| e.0);
+            ActionGroupExt::activate_action(&b.window, "engine", Some(&id.to_variant()));
         });
+        let custom = self.open_row("Custom engine…", "Any site's search: an address with %s where the words go", |b| b.edit_custom_engine());
         let restore = self.switch("Reopen last time's tabs", "When Search opens", s.restore, |b, on| b.settings.borrow_mut().restore = on);
         let next = self.switch("Open new tabs next to the current one", "", s.new_tab_next, |b, on| b.settings.borrow_mut().new_tab_next = on);
         let sidebar = adw::SwitchRow::builder().title("Show tabs in the sidebar").subtitle("Or across the top").active(!s.tabs_on_top).build();
@@ -178,6 +193,10 @@ impl Browser {
             b.settings.borrow_mut().autoscroll = on;
             b.set_autoscroll(on);
         });
+        let single_keys = self.switch("Single-key shortcuts", "On a page: J next tab, K previous, D close, V Split View, / or Space a new search", s.single_keys, |b, on| {
+            b.settings.borrow_mut().single_keys = on;
+            b.set_single_keys(on);
+        });
         const CLOSING: [(u32, &str); 5] = [(0, "Never"), (12, "After 12 hours"), (24, "After a day"), (168, "After a week"), (720, "After 30 days")];
         let names: Vec<&str> = CLOSING.iter().map(|c| c.1).collect();
         let closing = adw::ComboRow::builder().title("Close tabs left alone").subtitle("Kept in History → Archived Tabs. Never pinned, renamed or private tabs").model(&gtk::StringList::new(&names)).build();
@@ -199,8 +218,8 @@ impl Browser {
                 b.save_settings();
             }
         });
-        general.add(&group("Search", &[engine.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
+        general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.

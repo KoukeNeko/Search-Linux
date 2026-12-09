@@ -92,6 +92,8 @@ pub struct Keep {
 #[serde(default)]
 pub struct Settings {
     pub engine: String,
+    /// The address for the engine "custom", with %s where the words go.
+    pub custom_engine: String,
     pub tabs_on_top: bool,
     pub folded: bool,
     /// Sites the ad blocker is off for.
@@ -128,6 +130,8 @@ pub struct Settings {
     pub commands: bool,
     /// A click of the middle button on a page scrolls it towards the pointer, as on Windows.
     pub autoscroll: bool,
+    /// On a page: J, K, D, V, / and Space as the Mac's single-key navigation.
+    pub single_keys: bool,
     /// Telling when a Wi-Fi network wants you to sign in first.
     pub captive_portal: bool,
     /// Hours before a tab left alone closes, kept in the archive; 0 never.
@@ -148,6 +152,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             engine: "google".into(),
+            custom_engine: String::new(),
             tabs_on_top: false,
             folded: false,
             shield_paused: vec![],
@@ -171,6 +176,7 @@ impl Default for Settings {
             suggest: false,
             commands: true,
             autoscroll: false,
+            single_keys: false,
             captive_portal: false,
             close_after: 0,
             home_theme: String::new(),

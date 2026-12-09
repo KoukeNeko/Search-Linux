@@ -833,7 +833,10 @@ impl Browser {
             .or_else(|| file.filter(|path| path.is_file()).and_then(|path| glib::filename_to_uri(path, None).ok().map(String::from)))
             .or_else(|| address::keyword(typed, &self.settings.borrow().keywords))
             .or_else(|| address::url(typed))
-            .unwrap_or_else(|| address::search(typed, &self.settings.borrow().engine));
+            .unwrap_or_else(|| {
+                let s = self.settings.borrow();
+                address::search(typed, &s.engine, &s.custom_engine)
+            });
         self.suggestions.popdown();
         match self.current() {
             Some(page) => self.load(&page, &url),
@@ -1050,6 +1053,10 @@ impl Browser {
         // logins.js.
         if said.get("login").is_some() || said.get("wants_login").is_some() {
             return self.login_said(page, &said);
+        }
+        // keys.js.
+        if let Some(key) = said["key"].as_str() {
+            return self.single_key(page, key);
         }
         // Only while hiding, and only from the tab that is.
         if self.picking.borrow().as_ref() != self.view(page).as_ref() {

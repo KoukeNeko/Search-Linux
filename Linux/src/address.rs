@@ -72,10 +72,29 @@ fn looks_like_host(host: &str) -> bool {
     tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
 }
 
-/// Where words go: the engine's address with the words in it.
-pub fn search(words: &str, engine: &str) -> String {
-    let template = ENGINES.iter().find(|e| e.0 == engine).unwrap_or(&ENGINES[0]).2;
+/// Where words go: the engine's address with the words in it. `custom` is the address
+/// written in Settings for the engine "custom", Google's when it can't be used.
+pub fn search(words: &str, engine: &str, custom: &str) -> String {
+    let written = custom_engine(custom);
+    let template = match ENGINES.iter().find(|e| e.0 == engine) {
+        Some(e) => e.2,
+        None if engine == "custom" && written.is_some() => written.as_deref().unwrap_or_default(),
+        None => ENGINES[0].2,
+    };
     template.replace("%s", &escape(words.trim()))
+}
+
+/// A custom engine's address as people bring it (the Mac's Engine.written): copied from
+/// another browser with {searchTerms} where the words go, or typed without its https://.
+/// None unless it is http(s), names a host, and has one %s outside it.
+pub fn custom_engine(template: &str) -> Option<String> {
+    let mut text = template.trim().replace("{searchTerms}", "%s");
+    if !text.is_empty() && !text.contains("://") {
+        text = format!("https://{text}");
+    }
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty() && !host.contains("%s") && looks_like_host(host.split(':').next()?) && text.matches("%s").count() == 1).then_some(text)
 }
 
 /// Percent-encoded for a query: only letters, digits and -._~ as they are.
@@ -199,9 +218,13 @@ mod tests {
 
     #[test]
     fn searching() {
-        assert_eq!(search("a b&c", "google"), "https://www.google.com/search?q=a%20b%26c");
-        assert_eq!(search("貓", "duckduckgo"), "https://duckduckgo.com/?q=%E8%B2%93");
-        assert_eq!(search("x", "nonsense"), "https://www.google.com/search?q=x");
+        assert_eq!(search("a b&c", "google", ""), "https://www.google.com/search?q=a%20b%26c");
+        assert_eq!(search("貓", "duckduckgo", ""), "https://duckduckgo.com/?q=%E8%B2%93");
+        assert_eq!(search("x", "nonsense", ""), "https://www.google.com/search?q=x");
+        assert_eq!(search("x y", "custom", "search.example.org/?q={searchTerms}"), "https://search.example.org/?q=x%20y");
+        assert_eq!(search("x", "custom", "not an address %s"), "https://www.google.com/search?q=x");
+        assert_eq!(search("x", "custom", "https://%s.example.org/"), "https://www.google.com/search?q=x");
+        assert_eq!(custom_engine("http://localhost:8888/search?q=%s").as_deref(), Some("http://localhost:8888/search?q=%s"));
     }
 
     #[test]

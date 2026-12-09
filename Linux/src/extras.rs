@@ -41,6 +41,7 @@ const DUSK_TEST: &str = r#"(() => {
 thread_local! {
     /// One script shared by every page, so turning it off can take it out of each.
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
+    static KEYS: webkit::UserScript = webkit::UserScript::for_world(include_str!("keys.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
 }
 
 /// (id, name, compose address with %s for the whole mailto: link).
@@ -72,19 +73,45 @@ impl Browser {
     /// Once per page's content: the test that keeps Dusk off pages already dark.
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
         content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
-        if self.settings.borrow().autoscroll {
-            AUTOSCROLL.with(|s| content.add_script(s));
+        let s = self.settings.borrow();
+        for (on, script) in [(s.autoscroll, &AUTOSCROLL), (s.single_keys, &KEYS)] {
+            if on {
+                script.with(|s| content.add_script(s));
+            }
         }
     }
 
     /// Scrolling with the middle button, turned on or off for every open page and its next loads.
     pub fn set_autoscroll(&self, on: bool) {
+        self.page_script(on, &AUTOSCROLL, include_str!("autoscroll.js"), "window.__searchAutoScrollOff = true;");
+    }
+
+    /// Single-key shortcuts, the same way.
+    pub fn set_single_keys(&self, on: bool) {
+        self.page_script(on, &KEYS, include_str!("keys.js"), "window.__searchKeysOff = true;");
+    }
+
+    fn page_script(&self, on: bool, script: &'static std::thread::LocalKey<webkit::UserScript>, source: &str, off: &str) {
         let views: Vec<_> = self.state.borrow().values().filter_map(|t| t.view.clone()).collect();
         for view in views {
             let Some(content) = view.user_content_manager() else { continue };
-            AUTOSCROLL.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });
-            let now = if on { include_str!("autoscroll.js") } else { "window.__searchAutoScrollOff = true;" };
-            view.evaluate_javascript(now, Some(WORLD), None, NO_CANCEL, |_| {});
+            script.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });
+            view.evaluate_javascript(if on { source } else { off }, Some(WORLD), None, NO_CANCEL, |_| {});
+        }
+    }
+
+    /// A single key a page let through: J, K, D, V, / or Space.
+    pub fn single_key(&self, page: &adw::TabPage, key: &str) {
+        if !self.settings.borrow().single_keys || self.current().as_ref() != Some(page) {
+            return;
+        }
+        match key {
+            "j" => self.run_command("win.next-tab"),
+            "k" => self.run_command("win.previous-tab"),
+            "d" => self.run_command("win.close-tab"),
+            "v" => self.run_command("win.split"),
+            "/" | "space" => self.run_command("win.new-tab"),
+            _ => {}
         }
     }
 
