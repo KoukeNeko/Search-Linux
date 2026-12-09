@@ -98,28 +98,45 @@
       for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
       return btoa(text);
     };
+    // An app on this computer answers without CORS, so its fetch comes here even with no cookies to send.
+    const loopback = (url) => /^https?:\/\/(localhost|[^/]*\.localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?\//i.test(url);
+    const abortError = (signal) => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     globalThis.fetch = async (input, init) => {
       const request = new Request(input, init);
-      if (!/^https?:/.test(request.url) || request.credentials === "omit") return own(input, init);
-      const name = `fetch:${++fetches}`;
+      const omit = request.credentials === "omit";
+      if (!/^https?:/.test(request.url) || (omit && !loopback(request.url))) return own(input, init);
+      const signal = request.signal;
+      if (signal.aborted) throw abortError(signal);
+      const name = `fetch:${Date.now().toString(36)}${Math.random().toString(36).slice(2)}:${++fetches}`;
       const body = /^(GET|HEAD)$/.test(request.method) ? null : toBase64(new Uint8Array(await request.clone().arrayBuffer()));
       let pipe;
       const stream = new ReadableStream({ start: (c) => (pipe = c) });
+      // Aborted: the request itself is stopped, and whoever reads the body hears why.
+      const aborted = () => {
+        events.delete(name);
+        send("net.abort", [name]).catch(() => {});
+        try { pipe.error(abortError(signal)); } catch (_) {}
+      };
+      signal.addEventListener("abort", aborted, { once: true });
       const heard = (kind, data) => {
         if (kind === "chunk") return pipe.enqueue(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)));
         events.delete(name);
+        signal.removeEventListener("abort", aborted);
         kind === "end" ? pipe.close() : pipe.error(new TypeError(data));
       };
       event(name).addListener(heard);
       let head;
       try {
-        head = await send("net.fetch", [{ n: name, url: request.url, method: request.method, headers: [...request.headers], body }]);
+        head = await send("net.fetch", [{ n: name, url: request.url, method: request.method, headers: [...request.headers], body, omit }]);
       } catch (error) {
         events.delete(name);
+        signal.removeEventListener("abort", aborted);
+        if (signal.aborted) throw abortError(signal);
         throw new TypeError(`Failed to fetch: ${error.message}`);
       }
       if (head.pass) {
         events.delete(name);
+        signal.removeEventListener("abort", aborted);
         return own(input, init);
       }
       const bodiless = request.method === "HEAD" || [204, 205, 304].includes(head.status);

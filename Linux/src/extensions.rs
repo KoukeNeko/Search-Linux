@@ -97,6 +97,8 @@ struct WebPort {
 
 thread_local! {
     static WEB_PORTS: std::cell::RefCell<std::collections::HashMap<String, WebPort>> = std::cell::RefCell::default();
+    /// An extension's fetches still under way, by "id/name", for net.abort.
+    static FETCHES: std::cell::RefCell<std::collections::HashMap<String, gio::Cancellable>> = std::cell::RefCell::default();
 }
 const NO_RECEIVER: &str = "Could not establish connection. Receiving end does not exist.";
 const WEB_STORE: &str = "https://chromewebstore.google.com/category/extensions";
@@ -1304,8 +1306,9 @@ impl Browser {
     /// alike, as Chrome sends them for a granted host (the Mac's ExtensionFetch): WebKit counts it
     /// cross-site and leaves them out, so a signed-in site answers "Log in". The answer's head is the
     /// reply, its body follows in pieces as it arrives, so a stream of server-sent events stays one.
-    /// {pass: true} for anything else, and WebKit's own fetch runs.
-    // shortcut: no Origin header is sent, and an abort stops the reading page, not the request.
+    /// {pass: true} for anything else, and WebKit's own fetch runs. It carries the extension's
+    /// Origin, as the Mac's does; with credentials "omit" (an app on this computer, which
+    /// answers without CORS) no cookie goes or is kept. An abort stops the request itself.
     fn ext_fetch(self: &Rc<Self>, id: &str, ctx: &Ctx, ask: &Value, reply: Reply) {
         let pass = || json!({"pass": true});
         let allowed: Rc<Vec<String>> = Rc::new(self.ext(id, |e| host_patterns(&e.manifest).into_iter().chain(e.info.granted.iter().cloned()).collect()).unwrap_or_default());
@@ -1327,6 +1330,7 @@ impl Browser {
         if let Some(agent) = WebViewExt::settings(&view).and_then(|s| s.user_agent()) {
             headers.replace("User-Agent", &agent);
         }
+        headers.replace("Origin", &format!("{SCHEME}://{id}"));
         if let Some(body) = ask["body"].as_str() {
             message.set_request_body_from_bytes(None, Some(&glib::Bytes::from_owned(glib::base64_decode(body))));
         }
@@ -1337,24 +1341,29 @@ impl Browser {
                 cancel.cancel();
             }
         }));
-        let (b, name) = (self.clone(), name.to_string());
+        let (b, name, omit) = (self.clone(), name.to_string(), ask["omit"] == true);
+        let key = format!("{id}/{name}");
+        FETCHES.with(|f| f.borrow_mut().insert(key.clone(), cancel.clone()));
         cookies.clone().cookies(url, NO_CANCEL, move |found| {
             let sent: Vec<String> = found.unwrap_or_default().iter_mut().filter_map(|c| Some(format!("{}={}", c.name()?, c.value()?))).collect();
-            if !sent.is_empty() {
+            if !sent.is_empty() && !omit {
                 headers.replace("Cookie", &sent.join("; "));
             }
             let session = crate::proxy::session();
-            session.clone().send_async(&message.clone(), glib::Priority::DEFAULT, Some(&cancel), move |result| {
+            session.clone().send_async(&message.clone(), glib::Priority::DEFAULT, Some(&cancel.clone()), move |result| {
                 let _session = session;
                 let stream = match result {
                     Ok(stream) => stream,
-                    Err(e) => return reply(Err(e.message().to_string())),
+                    Err(e) => {
+                        FETCHES.with(|f| f.borrow_mut().remove(&key));
+                        return reply(Err(e.message().to_string()));
+                    }
                 };
                 let mut head = vec![];
                 if let Some(answer) = message.response_headers() {
                     answer.foreach(|k, v| {
                         head.push(json!([k, v]));
-                        if k.eq_ignore_ascii_case("set-cookie") {
+                        if k.eq_ignore_ascii_case("set-cookie") && !omit {
                             if let Some(cookie) = message.uri().and_then(|u| soup::Cookie::parse(v, Some(&u))) {
                                 cookies.add_cookie(&cookie, NO_CANCEL, |_| {});
                             }
@@ -1363,15 +1372,15 @@ impl Browser {
                 }
                 let url = message.uri().map(|u| u.to_string()).unwrap_or_default();
                 reply(Ok(json!({"status": glib::translate::IntoGlib::into_glib(message.status()), "statusText": message.reason_phrase().unwrap_or_default().as_str(),"headers": head, "url": url})));
-                b.ext_fetch_body(stream, (view, world), name);
+                b.ext_fetch_body(stream, (view, world), name, (key, cancel));
             });
         });
     }
 
     /// A fetch's body, a piece at a time, to the page that asked: "chunk", then "end" or "error".
-    fn ext_fetch_body(self: &Rc<Self>, stream: gio::InputStream, place: (webkit::WebView, Option<String>), name: String) {
+    fn ext_fetch_body(self: &Rc<Self>, stream: gio::InputStream, place: (webkit::WebView, Option<String>), name: String, (key, cancel): (String, gio::Cancellable)) {
         let b = self.clone();
-        stream.clone().read_bytes_async(64 << 10, glib::Priority::DEFAULT, NO_CANCEL, move |read| {
+        stream.clone().read_bytes_async(64 << 10, glib::Priority::DEFAULT, Some(&cancel.clone()), move |read| {
             let (kind, data) = match &read {
                 Ok(bytes) if !bytes.is_empty() => ("chunk", glib::base64_encode(bytes).to_string()),
                 Ok(_) => ("end", String::new()),
@@ -1379,7 +1388,9 @@ impl Browser {
             };
             b.ext_ask(vec![place.clone()], json!({"event": name, "args": [kind, data]}), |_| {});
             if kind == "chunk" {
-                b.ext_fetch_body(stream, place, name);
+                b.ext_fetch_body(stream, place, name, (key, cancel));
+            } else {
+                FETCHES.with(|f| f.borrow_mut().remove(&key));
             }
         });
     }
@@ -2251,6 +2262,12 @@ impl Browser {
                 }));
             }
             "net.fetch" => self.ext_fetch(id, &ctx, &arg(0), reply),
+            "net.abort" => {
+                if let Some(cancel) = FETCHES.with(|f| f.borrow_mut().remove(&format!("{id}/{}", arg(0).as_str().unwrap_or("")))) {
+                    cancel.cancel();
+                }
+                reply(Ok(Value::Null))
+            }
             c if c.starts_with("proxy.") && !self.ext(id, |e| e.has("proxy")).unwrap_or(false) => reply(Err(format!("{c} needs the \"proxy\" permission"))),
             "proxy.get" => reply(Ok(crate::proxy::extension_get(id))),
             "proxy.set" => reply(crate::proxy::extension_set(id, &arg(0)["value"]).map(|()| Value::Null)),
