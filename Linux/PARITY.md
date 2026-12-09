@@ -103,7 +103,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | Mac | Linux |
 |---|---|
 | `Settings` | Here: engine, tabs, downloads, ad blocker, cookies, passwords, JavaScript, auto-play, zoom, bookmarks and extensions (`prefs.rs`). The rest of the Mac app's settings follow the features above. |
-| `Shortcuts`, `ShortcutsPage` | Here, differently: the Mac app's shortcuts with Ctrl; editing them: not yet. |
+| `Shortcuts`, `ShortcutsPage` | Here: the Mac app's shortcuts with Ctrl, and Settings → Shortcuts lists every command of the menu bar with its keys (`shortcuts.rs`). A click asks for new ones (Backspace for none, Reset for its own); keys another command had are taken from it, and Settings says so. Kept in settings.json; the menu bar shows them at once. |
 | `Links`, `AppSites`, `Webmail` | Here, differently: Search can be the default browser; links to other apps go to the desktop. `mailto:` links open in Gmail, Outlook or Fastmail when chosen in Settings. |
 | `Sharing`, `Scripting` | Not possible as such (macOS Share sheet, AppleScript). |
 | `Updater`, `UpdateNotice`, `WhatsNew`, `Welcome`, `About`, `OptIn`, `IPhoneAsk` | Here, differently: About; updates come from the package. |

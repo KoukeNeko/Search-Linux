@@ -14,6 +14,7 @@ mod passwords;
 mod prefs;
 mod secrets;
 mod shield;
+mod shortcuts;
 mod snap;
 mod spaces;
 mod split;
@@ -1747,7 +1748,8 @@ impl Browser {
             let b = self.clone();
             action.connect_activate(move |_, _| run(&b));
             self.window.add_action(&action);
-            app.set_accels_for_action(&format!("win.{name}"), keys);
+            let keys = shortcuts::keys_for(name, keys, &self.settings.borrow().shortcuts);
+            app.set_accels_for_action(&format!("win.{name}"), &keys.iter().map(String::as_str).collect::<Vec<_>>());
         };
         macro_rules! action {
             ($name:literal, $keys:expr, $run:expr) => {

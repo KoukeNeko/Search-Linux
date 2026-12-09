@@ -143,6 +143,8 @@ pub struct Settings {
     pub home_theme: String,
     /// Global Privacy Control: pages read navigator.globalPrivacyControl as true.
     pub privacy_signal: bool,
+    /// Keys you chose for a command: (action, keys), "" for none.
+    pub shortcuts: Vec<(String, String)>,
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -186,6 +188,7 @@ impl Default for Settings {
             close_after: 0,
             home_theme: String::new(),
             privacy_signal: true,
+            shortcuts: vec![],
         }
     }
 }

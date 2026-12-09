@@ -386,7 +386,7 @@ impl Browser {
             menu_items(&bar, &mut items);
         }
         items.retain(|(_, a)| self.enabled(a));
-        items.extend(["General", "Privacy", "Pages"].map(|p| (format!("{p} Settings"), format!("win.settings-page::{}", p.to_lowercase()))));
+        items.extend(["General", "Privacy", "Pages", "Shortcuts"].map(|p| (format!("{p} Settings"), format!("win.settings-page::{}", p.to_lowercase()))));
         let taken: Vec<&str> = exact.into_iter().chain(near.map(|n| n.1)).collect();
         for (label, action) in listed(text, &items, &taken, 4) {
             found.push((label, format!("command:{action}")));

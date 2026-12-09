@@ -280,6 +280,7 @@ impl Browser {
         dialog.add(&general);
         dialog.add(&privacy);
         dialog.add(&pages);
+        dialog.add(&self.shortcuts_page());
         dialog.present(Some(&self.window));
     }
 }
