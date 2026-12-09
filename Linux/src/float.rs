@@ -3,11 +3,15 @@
 //! Going back to that tab, the card's button or the keys again put it back. Wayland lets no
 //! window keep itself above others, so the card stays inside Search's window. Its title bar drags
 //! it anywhere over the page, and the grip at its start sizes it, the other corner staying put.
+//! Leaving a tab where a video is being watched floats it by itself (Settings › Tabs), as the
+//! Mac's does: heard, big enough, longer than a loop, and not a link's preview.
+//! shortcut: a tab in Split View is never floated by itself.
 //! shortcut: where it was and its size are kept only while Search runs.
 
 use crate::Browser;
 use adw::prelude::*;
 use gtk::glib;
+use webkit::prelude::*;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -18,7 +22,17 @@ thread_local! {
     static FLOAT: RefCell<Option<(adw::TabPage, gtk::Widget, glib::SignalHandlerId)>> = const { RefCell::new(None) };
     /// Where the card is, and its size.
     static PLACE: Cell<Place> = const { Cell::new((16, 16, 400, 260)) };
+    /// The tab in front, to know which one was left.
+    static FRONT: RefCell<glib::WeakRef<adw::TabPage>> = RefCell::default();
 }
+
+/// The largest video fills the card, as the Mac's Isolate does; `UNFILL` puts it back. Any video,
+/// playing or not: WebKit pauses a page's for the moment it is out of sight, moving into the card.
+const FILL: &str = "(() => { const v = [...document.querySelectorAll('video')].sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0]; if (!v) return; v.dataset.searchFloat = v.getAttribute('style') || ''; v.setAttribute('style', 'position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;margin:0 !important;transform:none !important;z-index:2147483647 !important;object-fit:contain !important;background:#000 !important'); })()";
+const UNFILL: &str = "document.querySelectorAll('video[data-search-float]').forEach(v => { const was = v.dataset.searchFloat; delete v.dataset.searchFloat; if (was) v.setAttribute('style', was); else v.removeAttribute('style'); })";
+
+/// Whether a page has a video somebody is watching (the Mac's Isolate.real).
+const WATCHED: &str = "String([...document.querySelectorAll('video')].some(v => { const b = v.getBoundingClientRect(); return !v.paused && !v.ended && !v.muted && v.volume > 0 && !(isFinite(v.duration) && v.duration < 10) && b.width * b.height >= 320 * 180 && !v.closest('a[href]'); }))";
 
 /// The card's gap from the page's right and bottom edges, then its width and height.
 type Place = (i32, i32, i32, i32);
@@ -89,11 +103,37 @@ impl Browser {
             return self.land();
         }
         let Some(page) = self.current() else { return };
-        if self.in_pair(&page) {
-            self.leave_split(&page);
+        self.lift(&page);
+        // Something else in front, as the Mac's lifts it beside another tab.
+        if self.floating().is_some() && self.pages().len() > 1 && !self.tabs.select_previous_page() {
+            self.tabs.select_next_page();
         }
-        let Some(view) = self.ensure_view(&page) else { return };
-        let Some(holder) = self.tab(&page, |t| t.holder.clone()) else { return };
+    }
+
+    /// The tab in front changed: a video being watched in the one left floats out.
+    pub fn left_tab(self: &Rc<Self>) {
+        let front = self.tabs.selected_page();
+        let Some(left) = FRONT.with_borrow_mut(|f| std::mem::replace(f, front.as_ref().map(|p| p.downgrade()).unwrap_or_default()).upgrade()) else { return };
+        if Some(&left) == front.as_ref() || self.floating().is_some() || !self.settings.borrow().floats_on_leave || self.in_pair(&left) || !self.pages().contains(&left) {
+            return;
+        }
+        let Some(view) = self.view(&left) else { return };
+        let b = self.clone();
+        view.evaluate_javascript(WATCHED, None, None, crate::NO_CANCEL, move |watched| {
+            // Still left, and nothing floated meanwhile.
+            if watched.is_ok_and(|w| w.to_str() == "true") && b.floating().is_none() && b.tabs.selected_page().as_ref() != Some(&left) && b.pages().contains(&left) {
+                b.lift(&left);
+            }
+        });
+    }
+
+    /// The tab's page out into the card.
+    fn lift(self: &Rc<Self>, page: &adw::TabPage) {
+        if self.in_pair(page) {
+            self.leave_split(page);
+        }
+        let Some(view) = self.ensure_view(page) else { return };
+        let Some(holder) = self.tab(page, |t| t.holder.clone()) else { return };
         let Some(area) = self.tabs.ancestor(gtk::Overlay::static_type()).and_downcast::<gtk::Overlay>() else { return };
         holder.set_child(gtk::Widget::NONE);
         // Its tab, meanwhile, says where its page is.
@@ -126,10 +166,7 @@ impl Browser {
             (child == &placed).then(|| gtk::gdk::Rectangle::new(aw - width - right, ah - height - bottom, width, height))
         });
         FLOAT.set(Some((page.clone(), card.upcast(), placing)));
-        // Something else in front, as the Mac's lifts it beside another tab.
-        if self.pages().len() > 1 && !self.tabs.select_previous_page() {
-            self.tabs.select_next_page();
-        }
+        view.evaluate_javascript(FILL, None, None, crate::NO_CANCEL, |_| {});
     }
 
     /// The floating tab, if one is.
@@ -144,6 +181,7 @@ impl Browser {
             if let Some(card) = card.downcast_ref::<gtk::Box>() {
                 card.remove(&view);
             }
+            view.evaluate_javascript(UNFILL, None, None, crate::NO_CANCEL, |_| {});
             holder.set_child(Some(&view));
             self.tabs.set_selected_page(&page);
         }

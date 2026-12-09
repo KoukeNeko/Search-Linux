@@ -270,6 +270,7 @@ impl Browser {
             b.restyle();
         });
         let peek_stays = self.switch("Peek stays with its tab", "A Shift-clicked link's peek hides behind another tab and is back with its own. Off, another tab puts it away", s.peek_stays, |b, on| b.settings.borrow_mut().peek_stays = on);
+        let floats = self.switch("Float videos when you leave their tab", "One you are watching goes on playing in the page's corner", s.floats_on_leave, |b, on| b.settings.borrow_mut().floats_on_leave = on);
         const CLOSING: [(u32, &str); 5] = [(0, "Never"), (12, "After 12 hours"), (24, "After a day"), (168, "After a week"), (720, "After 30 days")];
         let names: Vec<&str> = CLOSING.iter().map(|c| c.1).collect();
         let closing = adw::ComboRow::builder().title("Close tabs left alone").subtitle("Kept in History → Archived Tabs. Never pinned, renamed or private tabs").model(&gtk::StringList::new(&names)).build();
@@ -330,7 +331,7 @@ impl Browser {
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), floats.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
         // Sync (syncing.rs): a folder each computer chooses, carried between them by something else.
         const SYNC_OFF: &str = "Off. Choose the same folder, in Dropbox, Nextcloud, Syncthing or on a shared disk, on each computer: bookmarks and settings follow you";

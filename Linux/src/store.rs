@@ -263,6 +263,8 @@ pub struct Settings {
     pub cards: bool,
     /// A peek stays with the tab it came from, hidden behind others (extras.rs); off, another tab puts it away.
     pub peek_stays: bool,
+    /// A video being watched floats out when you leave its tab (float.rs).
+    pub floats_on_leave: bool,
     /// Sync through this folder (syncing.rs); empty, off.
     pub sync_folder: String,
 }
@@ -377,6 +379,7 @@ impl Default for Settings {
             proxy: Proxy::default(),
             cards: false,
             peek_stays: false,
+            floats_on_leave: true,
             sync_folder: String::new(),
         }
     }
