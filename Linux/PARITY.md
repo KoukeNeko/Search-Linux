@@ -39,7 +39,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 
 | Mac | Linux |
 |---|---|
-| `Shield`, `ShieldSettings`, `AdWalls`, `YouTubeAds`, `SoundCloudAds` | Here: the block list, off per site, off altogether in Settings. The YouTube and SoundCloud page scripts and the ad-wall fakes: not yet. |
+| `Shield`, `ShieldSettings`, `AdWalls`, `YouTubeAds`, `SoundCloudAds` | Here: the block list, off per site, off altogether in Settings. SoundCloud's audio ads and boxes as the Mac blocks them; the ad-wall fakes on the Mac's two sites, put on and taken off with the block list (`adwalls.js`); YouTube's page script, the ad schedule taken out of the player's data and its blocker tests answered in the page (`youtube.js`), and the mute while an ad plays all the same (`youtube-mute.js`), the Mac's own scripts. Restarting a held pre-roll is in the page script; the Shorts and ambient-light choices: not yet. |
 | `CustomFilters` (your own filter lists) | Here: Settings → Privacy → Filter lists (EasyList and the like, fetched daily) and My filters, in AdBlock syntax, turned into WebKit content-blocker rules. WebKit can't do `$redirect`, `$csp`, `$removeparam` or procedural cosmetics (`:has-text`), so those lines are skipped. |
 | `Curtain`, `Hidden` | Here: hide anything, for good, per site. |
 | `Reader`, `Markdown` | Here: reading mode (a smaller article finder). |

@@ -34,6 +34,21 @@ const PICK: &str = include_str!("pick.js");
 const READER: &str = include_str!("reader.js");
 const NO_CANCEL: Option<&gio::Cancellable> = None;
 
+const YOUTUBE: &[&str] = &["*://youtube.com/*", "*://www.youtube.com/*", "*://m.youtube.com/*", "*://music.youtube.com/*", "*://youtube-nocookie.com/*", "*://www.youtube-nocookie.com/*"];
+
+thread_local! {
+    /// What goes on and off a tab with the block list: the ad-wall fakes in the page's own world on
+    /// the few sites they list, YouTube's in its frames (`youtube.js` there, `youtube-mute.js` in ours).
+    static WITH_SHIELD: [webkit::UserScript; 3] = {
+        use webkit::{UserContentInjectedFrames::*, UserScriptInjectionTime::Start};
+        [
+            webkit::UserScript::new(include_str!("adwalls.js"), TopFrame, Start, &["*://youmath.it/*", "*://*.youmath.it/*", "*://chimica-online.it/*", "*://*.chimica-online.it/*"], &[]),
+            webkit::UserScript::new(include_str!("youtube.js"), AllFrames, Start, YOUTUBE, &[]),
+            webkit::UserScript::for_world(include_str!("youtube-mute.js"), AllFrames, Start, WORLD, YOUTUBE, &[]),
+        ]
+    };
+}
+
 struct Tab {
     /// What extensions call the tab.
     id: u32,
@@ -986,7 +1001,8 @@ impl Browser {
         }
     }
 
-    /// Puts the block list on a tab or takes it off, by the site it is on or going to.
+    /// Puts the block list on a tab or takes it off, by the site it is on or going to,
+    /// and with it the scripts that go with it (`WITH_SHIELD`).
     fn tune(&self, page: &adw::TabPage, going: Option<&str>) {
         let Some((Some(view), was)) = self.tab(page, |t| (t.view.clone(), t.shielded)) else { return };
         let Some(filter) = self.filter.borrow().clone() else { return };
@@ -995,8 +1011,10 @@ impl Browser {
         let Some(content) = view.user_content_manager().filter(|_| want != was) else { return };
         if want {
             content.add_filter(&filter);
+            WITH_SHIELD.with(|all| all.iter().for_each(|s| content.add_script(s)));
         } else {
             content.remove_filter(&filter);
+            WITH_SHIELD.with(|all| all.iter().for_each(|s| content.remove_script(s)));
         }
         self.tab(page, |t| t.shielded = want);
     }
