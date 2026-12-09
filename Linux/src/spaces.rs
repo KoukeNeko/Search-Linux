@@ -519,6 +519,10 @@ impl Browser {
         if to == self.spaces.borrow().current || to >= self.spaces.borrow().list.len() {
             return;
         }
+        // The spaces' tabs are the first window's; another window keeps its own row.
+        if !self.first {
+            return self.toast("Spaces are switched in the first window");
+        }
         self.unsplit();
         let now = self.session();
         {

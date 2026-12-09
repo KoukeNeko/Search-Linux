@@ -12,6 +12,7 @@ mod extensions;
 mod extras;
 mod filters;
 mod float;
+mod windows;
 mod folders;
 mod fuzzy;
 mod home;
@@ -113,7 +114,7 @@ struct Browser {
     context: webkit::WebContext,
     web_settings: webkit::Settings,
     filters: webkit::UserContentFilterStore,
-    filter: RefCell<Option<webkit::UserContentFilter>>,
+    filter: Rc<RefCell<Option<webkit::UserContentFilter>>>,
     /// Pages asked for before the block list was ready wait here for it.
     held: RefCell<Option<Vec<(webkit::WebView, String)>>>,
 
@@ -121,11 +122,12 @@ struct Browser {
     closed: RefCell<Vec<store::Entry>>,
     menu_page: RefCell<Option<adw::TabPage>>,
     picking: RefCell<Option<webkit::WebView>>,
-    settings: RefCell<store::Settings>,
-    history: RefCell<Vec<store::Visit>>,
-    bookmarks: RefCell<Vec<store::Bookmark>>,
-    hidden: RefCell<store::Hidden>,
-    downloads: RefCell<Vec<store::Keep>>,
+    // Shared by every window of the profile (windows.rs).
+    settings: Rc<RefCell<store::Settings>>,
+    history: Rc<RefCell<Vec<store::Visit>>>,
+    bookmarks: Rc<RefCell<Vec<store::Bookmark>>>,
+    hidden: Rc<RefCell<store::Hidden>>,
+    downloads: Rc<RefCell<Vec<store::Keep>>>,
     /// The field is being filled by Search, not typed in.
     filling: Cell<bool>,
     typed: RefCell<String>,
@@ -136,7 +138,7 @@ struct Browser {
     next_tab: Cell<u32>,
 
     // Chrome extensions (extensions.rs).
-    exts: RefCell<Vec<extensions::Ext>>,
+    exts: Rc<RefCell<Vec<extensions::Ext>>>,
     /// The message handlers each tab's content manager has, so none is registered twice.
     ext_wired: RefCell<HashMap<webkit::UserContentManager, std::collections::HashSet<String>>>,
     native_ports: RefCell<HashMap<String, (String, gio::Subprocess)>>,
@@ -151,13 +153,13 @@ struct Browser {
     /// The right side was picked from the list: the left tab is shown with it in front.
     redirect: Cell<bool>,
     // Spaces (spaces.rs) and the Bookmarks menu's list (bookmarks.rs).
-    spaces: RefCell<store::Spaces>,
+    spaces: Rc<RefCell<store::Spaces>>,
     spaces_menu: gio::Menu,
     space_button: gtk::MenuButton,
     marks_menu: gio::Menu,
     /// Bookmarks under the tabs (home.rs), and your own CSS per site (extras.rs).
     marks_bar: gtk::Box,
-    site_styles: RefCell<HashMap<String, String>>,
+    site_styles: Rc<RefCell<HashMap<String, String>>>,
     /// The site the field searches after its name and Tab (omni.rs), and which typing the engine's answer is for.
     site_search: RefCell<Option<(String, String)>>,
     site_chip: gtk::Button,
@@ -166,6 +168,9 @@ struct Browser {
     portal_banner: adw::Banner,
     /// "example.org is sharing your screen", at the window's foot (permissions.rs).
     share_banner: adw::Banner,
+    /// The profile's first window, which keeps session.json, the extensions' pages and the timers;
+    /// another is one opened beside it (windows.rs).
+    first: bool,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -198,8 +203,11 @@ fn free_name(dir: &Path, suggested: &str) -> PathBuf {
 }
 
 impl Browser {
-    fn build(app: &adw::Application, opening: bool) -> Rc<Browser> {
-        let settings: store::Settings = store::read("settings.json");
+    /// The profile's first window, or with `twin` another beside it, sharing its settings, history,
+    /// bookmarks, spaces and pages' engine, with `session`'s tabs.
+    fn build(app: &adw::Application, opening: bool, twin: Option<(&Rc<Browser>, store::Session)>) -> Rc<Browser> {
+        let first = twin.is_none();
+        let settings = twin.as_ref().map_or_else(|| Rc::new(RefCell::new(store::read::<store::Settings>("settings.json"))), |(b, _)| b.settings.clone());
 
         // The one field.
         let field = gtk::Entry::builder().placeholder_text("Search or enter address").hexpand(true).build();
@@ -208,7 +216,7 @@ impl Browser {
         suggestions.set_parent(&field);
 
         let menu = gio::Menu::new();
-        menu.append_section(None, &menu_of(&[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab"), ("Search Tabs…", "win.switch-tab")]));
+        menu.append_section(None, &menu_of(&[("New Tab", "win.new-tab"), ("New Window", "win.new-window"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab"), ("Search Tabs…", "win.switch-tab")]));
         menu.append_section(None, &menu_of(&[("Add This Page", "win.bookmark"), ("Show Bookmarks…", "win.bookmarks"), ("Show History…", "win.history"), ("Downloads…", "win.downloads")]));
         menu.append_section(None, &menu_of(&[("Reading Mode", "win.reader"), ("Find on Page…", "win.find"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")]));
         let engines = gio::Menu::new();
@@ -220,7 +228,8 @@ impl Browser {
         menu.append_section(None, &view_menu);
         menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
         menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
-        let marks_menu = gio::Menu::new();
+        // One Bookmarks menu for every window, the menu bar's.
+        let marks_menu = twin.as_ref().map_or_else(gio::Menu::new, |(b, _)| b.marks_menu.clone());
         let spaces_menu = gio::Menu::new();
         let spaces_all = gio::Menu::new();
         spaces_all.append_section(None, &spaces_menu);
@@ -291,7 +300,7 @@ impl Browser {
         let bars = adw::ToolbarView::new();
         bars.add_top_bar(&header);
         bars.add_top_bar(&tab_bar);
-        let marks_bar = gtk::Box::builder().spacing(2).margin_start(6).margin_end(6).visible(settings.bookmarks_bar).css_classes(["toolbar"]).build();
+        let marks_bar = gtk::Box::builder().spacing(2).margin_start(6).margin_end(6).visible(settings.borrow().bookmarks_bar).css_classes(["toolbar"]).build();
         bars.add_top_bar(&marks_bar);
         bars.add_top_bar(&find_bar);
         bars.add_top_bar(&hide_banner);
@@ -320,38 +329,38 @@ impl Browser {
             .application(app)
             .title("Search")
             .icon_name(APP_ID)
-            .default_width(settings.width)
-            .default_height(settings.height)
+            .default_width(settings.borrow().width)
+            .default_height(settings.borrow().height)
             .width_request(360)
             .height_request(300)
             .content(&split)
             .build();
 
-        // Pages: cookies and site data beside the JSON files, the cache in ~/.cache.
-        let data = store::dir().join("webkit");
-        let cache = store::cache_dir();
-        let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
-        proxy::start(&settings.proxy);
-        proxy::attach(&network);
-        network.set_itp_enabled(true);
-        if let Some(cookies) = network.cookie_manager() {
-            cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
-        }
-        if let Some(manager) = network.website_data_manager() {
-            manager.set_favicons_enabled(true);
-        }
-        // WebKit's lighter cache model keeps no spare processes for closed tabs,
-        // so a tab you close is really gone. The model is global and a context
-        // sizes its process cache when it is made, so it is set first, on the
-        // default context, and the pages get a context made after.
-        if let Some(first) = webkit::WebContext::default() {
-            first.set_cache_model(webkit::CacheModel::DocumentBrowser);
-        }
-        let context = webkit::WebContext::new();
-        // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
-        // a test build has WebKit's stand-in devices, a machine without them having none.
-        let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
-
+        let (network, context, web_settings) = match &twin {
+            Some((b, _)) => (b.network.clone(), b.context.clone(), b.web_settings.clone()),
+            None => pages_engine(&settings.borrow().proxy),
+        };
+        let shared = |b: &Rc<Browser>| (b.filter.clone(), b.history.clone(), b.bookmarks.clone(), b.hidden.clone(), b.downloads.clone(), b.exts.clone(), b.spaces.clone(), b.site_styles.clone());
+        let (filter, history, bookmarks, hidden, downloads, exts, spaces, site_styles) = match &twin {
+            Some((b, _)) => shared(b),
+            None => (
+                Rc::default(),
+                Rc::new(RefCell::new(store::read("history.json"))),
+                Rc::new(RefCell::new(store::read("bookmarks.json"))),
+                Rc::new(RefCell::new(store::read("hidden.json"))),
+                Rc::new(RefCell::new(store::read("downloads.json"))),
+                Rc::default(),
+                Rc::new(RefCell::new({
+                    let mut spaces: store::Spaces = store::read("spaces.json");
+                    if spaces.list.is_empty() {
+                        spaces = store::Spaces::default();
+                    }
+                    spaces.current = spaces.current.min(spaces.list.len() - 1);
+                    spaces
+                })),
+                Rc::new(RefCell::new(store::read("styles.json"))),
+            ),
+        };
         let browser = Rc::new(Browser {
             window,
             tabs,
@@ -374,17 +383,19 @@ impl Browser {
             context,
             web_settings,
             filters: webkit::UserContentFilterStore::new(&store::dir().join("filters").to_string_lossy()),
-            filter: RefCell::default(),
-            held: RefCell::new(Some(Vec::new())),
+            filter,
+            // Pages asked for before the first window's block list is ready wait for it there; another
+            // window's go without it.
+            held: RefCell::new(first.then(Vec::new)),
             state: RefCell::default(),
             closed: RefCell::default(),
             menu_page: RefCell::default(),
             picking: RefCell::default(),
-            settings: RefCell::new(settings),
-            history: RefCell::new(store::read("history.json")),
-            bookmarks: RefCell::new(store::read("bookmarks.json")),
-            hidden: RefCell::new(store::read("hidden.json")),
-            downloads: RefCell::new(store::read("downloads.json")),
+            settings,
+            history,
+            bookmarks,
+            hidden,
+            downloads,
             filling: Cell::new(false),
             typed: RefCell::default(),
             restoring: Cell::new(false),
@@ -392,7 +403,7 @@ impl Browser {
             saving: Cell::new(false),
             history_changed: Cell::new(false),
             next_tab: Cell::new(1),
-            exts: RefCell::default(),
+            exts,
             ext_wired: RefCell::default(),
             native_ports: RefCell::default(),
             ext_box,
@@ -402,24 +413,18 @@ impl Browser {
             pair: RefCell::default(),
             focus: Cell::new(0),
             redirect: Cell::new(false),
-            spaces: RefCell::new({
-                let mut spaces: store::Spaces = store::read("spaces.json");
-                if spaces.list.is_empty() {
-                    spaces = store::Spaces::default();
-                }
-                spaces.current = spaces.current.min(spaces.list.len() - 1);
-                spaces
-            }),
+            spaces,
             spaces_menu,
             space_button,
             marks_menu,
             marks_bar,
-            site_styles: RefCell::new(store::read("styles.json")),
+            site_styles,
             site_search: RefCell::default(),
             site_chip,
             suggest_gen: Cell::new(0),
             portal_banner,
             share_banner,
+            first,
         });
         browser.connect();
         browser.stop_sharing_button();
@@ -427,6 +432,17 @@ impl Browser {
         browser.actions(app);
         browser.apply_settings();
         browser.bookmarks_changed();
+        if !first {
+            browser.spaces_changed();
+            browser.layout();
+            browser.watch_downloads(&browser.network, false);
+            browser.watch_sleep();
+            browser.watch_portal();
+            let b = browser.clone();
+            adw::StyleManager::default().connect_dark_notify(move |_| b.restyle());
+            browser.open_window(twin.map(|(_, session)| session).unwrap_or_default());
+            return browser;
+        }
         app.set_menubar(Some(&menubar(app, &browser.marks_menu, &spaces_all)));
         browser.spaces_changed();
         browser.swipe_spaces(&side);
@@ -436,6 +452,7 @@ impl Browser {
         // Before the first page: the extensions' scheme must be known to the context first.
         browser.ext_start();
         browser.restore(opening);
+        browser.restore_windows();
         let b = browser.clone();
         glib::timeout_add_seconds_local_once(30, move || b.ext_check_updates());
         let b = browser.clone();
@@ -446,7 +463,40 @@ impl Browser {
         adw::StyleManager::default().connect_dark_notify(move |_| b.restyle());
         browser
     }
+}
 
+/// The pages' engine of a profile: its network session, with cookies and site data beside the
+/// JSON files and the cache in ~/.cache, the context pages are made in, and their settings.
+fn pages_engine(proxy: &store::Proxy) -> (webkit::NetworkSession, webkit::WebContext, webkit::Settings) {
+    // Pages: cookies and site data beside the JSON files, the cache in ~/.cache.
+    let data = store::dir().join("webkit");
+    let cache = store::cache_dir();
+    let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
+    proxy::start(proxy);
+    proxy::attach(&network);
+    network.set_itp_enabled(true);
+    if let Some(cookies) = network.cookie_manager() {
+        cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
+    }
+    if let Some(manager) = network.website_data_manager() {
+        manager.set_favicons_enabled(true);
+    }
+    // WebKit's lighter cache model keeps no spare processes for closed tabs,
+    // so a tab you close is really gone. The model is global and a context
+    // sizes its process cache when it is made, so it is set first, on the
+    // default context, and the pages get a context made after.
+    if let Some(first) = webkit::WebContext::default() {
+        first.set_cache_model(webkit::CacheModel::DocumentBrowser);
+    }
+    let context = webkit::WebContext::new();
+    // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
+    // a test build has WebKit's stand-in devices, a machine without them having none.
+    let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
+
+    (network, context, web_settings)
+}
+
+impl Browser {
     // ---- Small readers of the state, so no borrow is held across a GTK call.
 
     fn tab<R>(&self, page: &adw::TabPage, read: impl FnOnce(&mut Tab) -> R) -> Option<R> {
@@ -1509,7 +1559,7 @@ impl Browser {
     }
 
     fn save(&self) {
-        store::write("session.json", &self.session());
+        self.save_tabs();
         syncing::changed();
         if self.history_changed.replace(false) {
             store::write("history.json", &*self.history.borrow());
@@ -1667,9 +1717,12 @@ impl Browser {
         self.folders_setup();
         self.column_menu();
         self.live_setup();
-        self.sync_start();
-        if self.settings.borrow().agents {
-            self.agents_listen(true);
+        // Once for the profile, by its first window.
+        if self.first {
+            self.sync_start();
+            if self.settings.borrow().agents {
+                self.agents_listen(true);
+            }
         }
         let b = self.clone();
         self.list.bind_model(Some(&self.tabs.pages()), move |object| {
@@ -1836,12 +1889,14 @@ impl Browser {
         let b = self.clone();
         self.window.connect_close_request(move |window| {
             b.closing.set(true);
-            {
+            // The first window's size is the one a new start takes.
+            if b.first {
                 let mut settings = b.settings.borrow_mut();
                 (settings.width, settings.height) = window.default_size();
             }
             b.save_settings();
             b.save();
+            b.window_closing();
             glib::Propagation::Proceed
         });
     }
@@ -1869,6 +1924,7 @@ impl Browser {
         let none: [&str; 0] = [];
 
         action!("new-tab", ["<Ctrl>t"], |b| drop(b.new_tab("", false)));
+        action!("new-window", ["<Ctrl>n"], |b| b.new_window());
         action!("new-private-tab", ["<Ctrl><Shift>n"], |b| drop(b.new_tab("", true)));
         action!("close-tab", ["<Ctrl>w"], |b| {
             if let Some(page) = b.current() {
@@ -2079,7 +2135,7 @@ impl Browser {
                 inspector.show();
             }
         });
-        action!("quit", ["<Ctrl>q"], |b| b.window.close());
+        action!("quit", ["<Ctrl>q"], |b| b.quit());
         action!("close-window", ["<Ctrl><Shift>w"], |b| b.window.close());
         action!("fullscreen", ["F11"], |b| b.window.set_fullscreened(!b.window.is_fullscreen()));
         action!("open-file", ["<Ctrl>o"], |b| {
@@ -2391,7 +2447,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     };
     let bar = gio::Menu::new();
     let file = menu(&[
-        &[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
+        &[("New Tab", "win.new-tab"), ("New Window", "win.new-window"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
         &[("Open Address…", "win.address"), ("Open File…", "win.open-file")],
         &[("Close Tab", "win.close-tab"), ("Close Window", "win.close-window")],
         &[("Save Page As…", "win.save-page"), ("Print…", "win.print")],
@@ -2473,7 +2529,7 @@ fn main() -> glib::ExitCode {
     owner::end_on_lock(&app);
     let browser: Rc<RefCell<Option<Rc<Browser>>>> = Rc::default();
     let window = move |app: &adw::Application, opening: bool| -> Rc<Browser> {
-        let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening)).clone();
+        let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening, None)).clone();
         b.window.present();
         b
     };

@@ -22,8 +22,8 @@ thread_local! {
     static FLOAT: RefCell<Option<(adw::TabPage, gtk::Widget, glib::SignalHandlerId)>> = const { RefCell::new(None) };
     /// Where the card is, and its size.
     static PLACE: Cell<Place> = const { Cell::new((16, 16, 400, 260)) };
-    /// The tab in front, to know which one was left.
-    static FRONT: RefCell<glib::WeakRef<adw::TabPage>> = RefCell::default();
+    /// Each window's tab in front, to know which one was left.
+    static FRONT: RefCell<std::collections::HashMap<adw::TabView, glib::WeakRef<adw::TabPage>>> = RefCell::default();
 }
 
 /// The largest video fills the card, as the Mac's Isolate does; `UNFILL` puts it back. Any video,
@@ -113,7 +113,7 @@ impl Browser {
     /// The tab in front changed: a video being watched in the one left floats out.
     pub fn left_tab(self: &Rc<Self>) {
         let front = self.tabs.selected_page();
-        let Some(left) = FRONT.with_borrow_mut(|f| std::mem::replace(f, front.as_ref().map(|p| p.downgrade()).unwrap_or_default()).upgrade()) else { return };
+        let Some(left) = FRONT.with_borrow_mut(|f| f.insert(self.tabs.clone(), front.as_ref().map(|p| p.downgrade()).unwrap_or_default())).and_then(|was| was.upgrade()) else { return };
         if Some(&left) == front.as_ref() || self.floating().is_some() || !self.settings.borrow().floats_on_leave || self.in_pair(&left) || !self.pages().contains(&left) {
             return;
         }
@@ -179,6 +179,10 @@ impl Browser {
 
     /// The floating page back in its tab, and that tab in front.
     pub fn land(self: &Rc<Self>) {
+        // Another window's card is that window's to land.
+        if self.floating().is_none_or(|page| !self.state.borrow().contains_key(&page)) {
+            return;
+        }
         let Some((page, card)) = take_card() else { return };
         if let Some((holder, Some(view))) = self.tab(&page, |t| (t.holder.clone(), t.view.clone())) {
             if let Some(card) = card.downcast_ref::<gtk::Box>() {

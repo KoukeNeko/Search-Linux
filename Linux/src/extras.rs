@@ -423,6 +423,10 @@ impl Browser {
     /// tab, hidden and muted behind another tab and back with its own; without, put away.
     pub fn follow_peek(&self) {
         let Some((from, dialog, view, shown)) = PEEK.with_borrow(|p| p.as_ref().map(|p| (p.from.clone(), p.dialog.clone(), p.view.clone(), p.shown))) else { return };
+        // Another window's peek is that window's to follow.
+        if from.child().ancestor(adw::TabView::static_type()).is_some_and(|tabs| tabs != *self.tabs.upcast_ref::<gtk::Widget>()) {
+            return;
+        }
         let front = self.current().as_ref() == Some(&from);
         let gone = !self.state.borrow().contains_key(&from);
         if !self.settings.borrow().peek_stays || gone {
