@@ -42,6 +42,9 @@ thread_local! {
     /// One script shared by every page, so turning it off can take it out of each.
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
     static KEYS: webkit::UserScript = webkit::UserScript::for_world(include_str!("keys.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
+    static SELECTION: webkit::UserScript = webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+    /// What selection.js said on the last right-click; the menu takes it.
+    static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
 }
 
 /// (id, name, compose address with %s for the whole mailto: link).
@@ -73,6 +76,7 @@ impl Browser {
     /// Once per page's content: the test that keeps Dusk off pages already dark.
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
         content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
+        SELECTION.with(|s| content.add_script(s));
         let s = self.settings.borrow();
         for (on, script) in [(s.autoscroll, &AUTOSCROLL), (s.single_keys, &KEYS)] {
             if on {
@@ -98,6 +102,32 @@ impl Browser {
             script.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });
             view.evaluate_javascript(if on { source } else { off }, Some(WORLD), None, NO_CANCEL, |_| {});
         }
+    }
+
+    pub fn keep_selection(&self, text: &str) {
+        SELECTED.with(|s| s.replace(text.to_string()));
+    }
+
+    /// On selected words: Go to the address they are, and Search for them, each in a new tab
+    /// (the Mac's GoToSelection), under WebKit's Copy.
+    pub fn selection_menu(&self, menu: &webkit::ContextMenu, hit: &webkit::HitTestResult) {
+        let text = SELECTED.with(|s| s.take());
+        let text = text.trim();
+        if text.is_empty() || !(hit.context_is_selection() || hit.context_is_editable()) {
+            return;
+        }
+        let Some(action) = self.window.lookup_action("open-tab") else { return };
+        let short = |s: &str, n: usize| if s.chars().count() > n { s.chars().take(n / 2).chain(['…']).chain(s.chars().skip(s.chars().count() - n / 2 + 1)).collect() } else { s.to_string() };
+        let mut at = menu.n_items().min(1);
+        if let Some(url) = address::in_selection(text) {
+            let shown = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest).trim_end_matches('/');
+            menu.insert(&webkit::ContextMenuItem::from_gaction(&action, &format!("Go to {}", short(shown, 40)), Some(&url.to_variant())), at as i32);
+            at += 1;
+        }
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let s = self.settings.borrow();
+        let search = address::search(&words, &s.engine, &s.custom_engine);
+        menu.insert(&webkit::ContextMenuItem::from_gaction(&action, &format!("Search for “{}”", short(&words, 30)), Some(&search.to_variant())), at as i32);
     }
 
     /// A single key a page let through: J, K, D, V, / or Space.

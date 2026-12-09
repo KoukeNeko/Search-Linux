@@ -565,6 +565,7 @@ impl Browser {
         });
         let b = self.clone();
         view.connect_context_menu(move |view, menu, hit| {
+            b.selection_menu(menu, hit);
             b.ext_context_menu(view, menu, hit);
             false
         });
@@ -1075,6 +1076,10 @@ impl Browser {
         // keys.js.
         if let Some(key) = said["key"].as_str() {
             return self.single_key(page, key);
+        }
+        // selection.js.
+        if let Some(text) = said["selected"].as_str() {
+            return self.keep_selection(text);
         }
         // Only while hiding, and only from the tab that is.
         if self.picking.borrow().as_ref() != self.view(page).as_ref() {
@@ -2116,6 +2121,16 @@ impl Browser {
             }
         });
         self.window.add_action(&open_url);
+        // In a new tab beside, private when the tab in front is.
+        let open_tab = gio::SimpleAction::new("open-tab", Some(glib::VariantTy::STRING));
+        let b = self.clone();
+        open_tab.connect_activate(move |_, url| {
+            if let Some(url) = url.and_then(|u| u.get::<String>()) {
+                let private = b.current().and_then(|p| b.tab(&p, |t| t.private)).unwrap_or(false);
+                b.new_tab(&url, private);
+            }
+        });
+        self.window.add_action(&open_tab);
         // The program menu's Settings, in the desktop's menu bar.
         let preferences = gio::SimpleAction::new("preferences", None);
         let b = self.clone();
