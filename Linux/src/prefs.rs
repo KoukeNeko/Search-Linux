@@ -379,7 +379,7 @@ impl Browser {
         let privacy = adw::PreferencesPage::builder().name("privacy").title("Privacy").icon_name("security-high-symbolic").build();
         let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
-        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
+        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref(), Self::button_row("Site permissions", "Camera, microphone, location and notifications, as you answered sites", "win.site-choices").upcast_ref()]));
         let card = self.open_row("Your card…", "Offered under a form's name, email, phone and address boxes", |b| b.edit_me_card());
         let address = self.open_row("Add an address…", "Another address of yours, offered beside your card", |b| b.add_address());
         let cards = self.switch("Save and fill payment cards", "In the keyring: the number, name and expiry, never the security code. Only on https pages", s.cards, |b, on| b.settings.borrow_mut().cards = on);

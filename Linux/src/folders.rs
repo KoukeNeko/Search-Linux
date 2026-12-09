@@ -17,10 +17,11 @@ thread_local! {
     static KEPT: RefCell<HashMap<adw::TabPage, gdk::Texture>> = RefCell::default();
 }
 
-/// A tab's line in the sidebar (mark, icon, title, pin, close) with its title or as its icon only.
+/// A tab's line in the sidebar (letter, icon, title, camera and microphone, pin, close) with its
+/// title or as its icon only.
 pub fn tab_line(line: &gtk::Widget, icons: bool, pinned: bool) {
     let parts: Vec<gtk::Widget> = std::iter::successors(line.first_child(), gtk::Widget::next_sibling).collect();
-    let [_, _, title, pin, close] = parts.as_slice() else { return };
+    let [_, _, title, _, pin, close] = parts.as_slice() else { return };
     title.set_visible(!icons);
     pin.set_visible(pinned && !icons);
     close.set_visible(!pinned && !icons);

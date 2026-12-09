@@ -1,0 +1,216 @@
+//! A site's questions (the Mac's PageQuestions and CaptureChoices): a page asking for the camera,
+//! the microphone, the screen, your location or to send notifications asks you first, naming the
+//! site, where WebKitGTK alone says no to all of them. The answer can be kept for that site, a
+//! screen never; Settings › Privacy › Site permissions forgets one. Pointer lock, which WebKit
+//! gives only on a click and Escape ends, is let be. While a page has the camera or the
+//! microphone, its tab's row says so, and a click on either pauses it or brings it back (the
+//! Mac's CaptureSign).
+//! shortcut: a background tab's question shows over the tab in front; on its own tab when asked.
+
+use crate::{Browser, Item};
+use adw::prelude::*;
+use gtk::glib;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use webkit::prelude::*;
+use webkit::MediaCaptureState as Capture;
+
+thread_local! {
+    /// Each tab row's place for its camera and microphone marks.
+    static MARKS: RefCell<HashMap<adw::TabPage, glib::WeakRef<gtk::Box>>> = RefCell::default();
+}
+
+/// A page's origin, scheme://host[:port], which its answers are kept by.
+fn origin(uri: &str) -> Option<String> {
+    let parsed = glib::Uri::parse(uri, glib::UriFlags::NONE).ok()?;
+    let host = parsed.host()?;
+    Some(match parsed.port() {
+        -1 => format!("{}://{host}", parsed.scheme()),
+        port => format!("{}://{host}:{port}", parsed.scheme()),
+    })
+}
+
+/// What a request wants, in the question's words; None for one WebKit may answer itself.
+fn wants(request: &webkit::PermissionRequest) -> Option<&'static str> {
+    if let Some(media) = request.downcast_ref::<webkit::UserMediaPermissionRequest>() {
+        return Some(match (media.is_for_video_device(), media.is_for_audio_device()) {
+            (true, true) => "camera and microphone",
+            (true, false) => "camera",
+            (false, true) => "microphone",
+            (false, false) => "screen",
+        });
+    }
+    if request.is::<webkit::GeolocationPermissionRequest>() {
+        Some("location")
+    } else if request.is::<webkit::NotificationPermissionRequest>() {
+        Some("notifications")
+    } else {
+        None
+    }
+}
+
+/// The question, as the Mac puts it.
+fn question(host: &str, want: &str) -> String {
+    match want {
+        "location" => format!("{host} wants to know your location"),
+        "notifications" => format!("{host} wants to send you notifications"),
+        "screen" => format!("{host} wants to share your screen"),
+        _ => format!("{host} wants to use your {want}"),
+    }
+}
+
+#[test]
+fn site_questions() {
+    assert_eq!(origin("https://meet.example.org/abc?x=1").as_deref(), Some("https://meet.example.org"));
+    assert_eq!(origin("http://127.0.0.1:8771/perm.html").as_deref(), Some("http://127.0.0.1:8771"));
+    assert_eq!(origin("about:blank"), None);
+    assert_eq!(question("meet.example.org", "camera and microphone"), "meet.example.org wants to use your camera and microphone");
+}
+
+/// Forgets a closed tab's row.
+pub fn forget(page: &adw::TabPage) {
+    MARKS.with_borrow_mut(|marks| marks.remove(page));
+}
+
+impl Browser {
+    /// WebKit's permission-request: answered from what was kept for the site, or asked.
+    pub fn permission(self: &Rc<Self>, view: &webkit::WebView, request: &webkit::PermissionRequest, private: bool) -> bool {
+        if request.is::<webkit::PointerLockPermissionRequest>() {
+            request.allow();
+            return true;
+        }
+        let Some(want) = wants(request) else { return false };
+        let Some(site) = view.uri().and_then(|u| origin(&u)) else {
+            request.deny();
+            return true;
+        };
+        let kinds: Vec<&'static str> = want.split(" and ").collect();
+        let kept: Vec<Option<bool>> = kinds.iter().map(|k| self.site_choice(&site, k)).collect();
+        if want != "screen" {
+            if kept.contains(&Some(false)) {
+                request.deny();
+                return true;
+            }
+            if kept.iter().all(|k| *k == Some(true)) {
+                request.allow();
+                return true;
+            }
+        }
+        let host = site.split_once("://").map_or(site.as_str(), |(_, h)| h).to_string();
+        let dialog = adw::AlertDialog::builder().heading(question(&host, want)).build();
+        if want == "screen" {
+            dialog.set_body("You pick the screen or the window next.");
+        }
+        // A private tab's answers go with it.
+        let keep = gtk::CheckButton::builder().label("Remember for this site").active(true).build();
+        if want != "screen" && !private {
+            dialog.set_extra_child(Some(&keep));
+        }
+        dialog.add_responses(&[("deny", "Don't Allow"), ("allow", "Allow")]);
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("deny");
+        let (b, request) = (self.clone(), request.clone());
+        dialog.connect_response(None, move |_, answer| {
+            let yes = answer == "allow";
+            if yes {
+                request.allow();
+            } else {
+                request.deny();
+            }
+            if keep.is_active() && keep.parent().is_some() {
+                for kind in &kinds {
+                    b.set_site_choice(&site, kind, Some(yes));
+                }
+                b.save_settings();
+            }
+        });
+        dialog.present(Some(&self.window));
+        true
+    }
+
+    fn site_choice(&self, site: &str, kind: &str) -> Option<bool> {
+        let key = format!("{site} {kind}");
+        self.settings.borrow().site_choices.iter().find(|(k, _)| *k == key).map(|(_, allowed)| *allowed)
+    }
+
+    fn set_site_choice(&self, site: &str, kind: &str, allowed: Option<bool>) {
+        let key = format!("{site} {kind}");
+        let mut settings = self.settings.borrow_mut();
+        settings.site_choices.retain(|(k, _)| *k != key);
+        if let Some(allowed) = allowed {
+            settings.site_choices.push((key, allowed));
+        }
+    }
+
+    /// Settings › Privacy › Site permissions: the answers kept, each forgotten with its button.
+    pub fn show_site_choices(self: &Rc<Self>) {
+        self.panel(
+            "Site Permissions",
+            "No answers kept. Remember for this site, ticked when a site asks, keeps one",
+            |b| {
+                b.settings.borrow().site_choices.iter().map(|(key, allowed)| {
+                    let (site, kind) = key.split_once(' ').unwrap_or((key, ""));
+                    Item { title: site.to_string(), subtitle: format!("{}: {}", kind, if *allowed { "allowed" } else { "not allowed" }), key: key.clone() }
+                }).collect()
+            },
+            |_, _| {},
+            Some(Rc::new(|b: &Rc<Browser>, gone: &str| {
+                b.settings.borrow_mut().site_choices.retain(|(k, _)| k != gone);
+                b.save_settings();
+            })),
+        );
+    }
+
+    /// A tab row's camera and microphone marks, drawn now and again as its page's capture changes.
+    pub fn capture_marks(&self, page: &adw::TabPage, marks: &gtk::Box) {
+        MARKS.with_borrow_mut(|all| all.insert(page.clone(), marks.downgrade()));
+        self.draw_capture(page);
+    }
+
+    /// Watches a page's camera and microphone for its row.
+    pub fn watch_capture(self: &Rc<Self>, view: &webkit::WebView, page: &adw::TabPage) {
+        for device in ["camera-capture-state", "microphone-capture-state"] {
+            let (b, p) = (Rc::downgrade(self), page.downgrade());
+            view.connect_notify_local(Some(device), move |_, _| {
+                if let (Some(b), Some(p)) = (b.upgrade(), p.upgrade()) {
+                    b.draw_capture(&p);
+                }
+            });
+        }
+    }
+
+    fn draw_capture(&self, page: &adw::TabPage) {
+        let Some(marks) = MARKS.with_borrow(|all| all.get(page).and_then(glib::WeakRef::upgrade)) else { return };
+        while let Some(child) = marks.first_child() {
+            marks.remove(&child);
+        }
+        let Some(view) = self.view(page) else { return };
+        // Live, each in the colour of the Mac's own dot for it: green the camera, orange the microphone.
+        for camera in [true, false] {
+            let (state, on, off, name, colour) = if camera {
+                (view.camera_capture_state(), "camera-web-symbolic", "camera-disabled-symbolic", "Camera", "success")
+            } else {
+                (view.microphone_capture_state(), "audio-input-microphone-symbolic", "microphone-disabled-symbolic", "Microphone", "warning")
+            };
+            if state == Capture::None {
+                continue;
+            }
+            let live = state == Capture::Active;
+            let mark = gtk::Button::builder()
+                .icon_name(if live { on } else { off })
+                .tooltip_text(if live { format!("Pause {name}") } else { format!("Resume {name}") })
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular", if live { colour } else { "dim-label" }])
+                .build();
+            let view = view.clone();
+            mark.connect_clicked(move |_| {
+                let to = if live { Capture::Muted } else { Capture::Active };
+                if camera {
+                    view.set_camera_capture_state(to);
+                } else {
+                    view.set_microphone_capture_state(to);
+                }
+            });
+            marks.append(&mark);
+        }
+    }
+}

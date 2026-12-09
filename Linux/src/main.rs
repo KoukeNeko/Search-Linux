@@ -17,6 +17,7 @@ mod home;
 mod live;
 mod omni;
 mod passwords;
+mod permissions;
 mod prefs;
 mod proxy;
 mod secrets;
@@ -341,7 +342,9 @@ impl Browser {
             first.set_cache_model(webkit::CacheModel::DocumentBrowser);
         }
         let context = webkit::WebContext::new();
-        let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).build();
+        // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
+        // a test build has WebKit's stand-in devices, a machine without them having none.
+        let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
 
         let browser = Rc::new(Browser {
             window,
@@ -590,6 +593,9 @@ impl Browser {
         });
         let b = self.clone();
         view.connect_authenticate(move |view, request| b.ext_auth(view, request));
+        let b = self.clone();
+        view.connect_permission_request(move |view, request| b.permission(view, request, private));
+        self.watch_capture(&view, page);
         let b = self.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {
             let link = hit.link_uri().filter(|_| hit.context_is_link());
@@ -1598,6 +1604,7 @@ impl Browser {
             }
             if closes {
                 b.forget_picture(page);
+                permissions::forget(page);
             }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop
@@ -1668,6 +1675,9 @@ impl Browser {
             close.connect_clicked(move |_| b2.close(&p));
             line.append(&icon);
             line.append(&title);
+            let marks = gtk::Box::builder().spacing(2).build();
+            b.capture_marks(&page, &marks);
+            line.append(&marks);
             line.append(&pin);
             line.append(&close);
             // Its pin and close shown as it is pinned or not, and the title as icons-only says.
@@ -1954,6 +1964,7 @@ impl Browser {
         action!("import-passwords", none, |b| b.import_passwords());
         action!("cards", none, |b| b.show_cards());
         action!("addresses", none, |b| b.show_addresses());
+        action!("site-choices", none, |b| b.show_site_choices());
         action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
         action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
         action!("split-stack", none, false, |b| b.toggle_stacked());
