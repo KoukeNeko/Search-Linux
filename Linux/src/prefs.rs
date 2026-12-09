@@ -162,7 +162,7 @@ impl Browser {
             });
         });
         folder.add_suffix(&choose);
-        let general = adw::PreferencesPage::builder().title("General").icon_name("preferences-system-symbolic").build();
+        let general = adw::PreferencesPage::builder().name("general").title("General").icon_name("preferences-system-symbolic").build();
         let keywords = self.open_row("Keywords…", "A word before what you type sends it to a site of your choice", |b| b.edit_keywords());
         let sleep = adw::SpinRow::builder().title("Sleep tabs not looked at for").subtitle("Minutes; 0 never. Tabs playing sound stay awake").adjustment(&gtk::Adjustment::new(f64::from(s.sleep_after), 0.0, 1440.0, 5.0, 30.0, 0.0)).build();
         let b = self.clone();
@@ -236,7 +236,7 @@ impl Browser {
             b.settings.borrow_mut().captive_portal = on;
             b.portal_banner.set_revealed(on && gio::NetworkMonitor::default().connectivity() == gio::NetworkConnectivity::Portal);
         });
-        let privacy = adw::PreferencesPage::builder().title("Privacy").icon_name("security-high-symbolic").build();
+        let privacy = adw::PreferencesPage::builder().name("privacy").title("Privacy").icon_name("security-high-symbolic").build();
         let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
         privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), portal.upcast_ref()]));
@@ -267,7 +267,7 @@ impl Browser {
                 b.save_settings();
             }
         });
-        let pages = adw::PreferencesPage::builder().title("Pages").icon_name("web-browser-symbolic").build();
+        let pages = adw::PreferencesPage::builder().name("pages").title("Pages").icon_name("web-browser-symbolic").build();
         pages.add(&group("Content", &[javascript.upcast_ref(), autoplay.upcast_ref(), zoom.upcast_ref()]));
         pages.add(&group("Bookmarks", &[Self::button_row("Import bookmarks…", "From an HTML file any browser exports", "win.import-bookmarks").upcast_ref(), Self::button_row("Export bookmarks…", "", "win.export-bookmarks").upcast_ref()]));
         pages.add(&group("Extensions", &[Self::button_row("Manage extensions…", "", "win.extensions").upcast_ref(), Self::button_row("Chrome Web Store", "", "win.web-store").upcast_ref()]));

@@ -2131,6 +2131,17 @@ impl Browser {
             b.save_settings();
         });
         self.window.add_action(&engine);
+
+        // A Settings page by its name, for the field's commands: win.settings-page::privacy.
+        let page = gio::SimpleAction::new("settings-page", Some(glib::VariantTy::STRING));
+        let b = self.clone();
+        page.connect_activate(move |_, name| {
+            b.show_settings();
+            if let (Some(name), Some(dialog)) = (name.and_then(|n| n.get::<String>()), b.window.visible_dialog().and_downcast::<adw::PreferencesDialog>()) {
+                dialog.set_visible_page_name(&name);
+            }
+        });
+        self.window.add_action(&page);
     }
 }
 
