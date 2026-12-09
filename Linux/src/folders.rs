@@ -197,6 +197,7 @@ impl Browser {
         let menu = gio::Menu::new();
         menu.append(Some("New Tab"), Some("win.new-tab"));
         menu.append(Some("Paste and Go"), Some("win.paste-go"));
+        menu.append(Some("New Live Folder…"), Some("win.live-new"));
         let own = gio::Menu::new();
         own.append(Some("Tabs in the Sidebar"), Some("win.tabs-in-sidebar"));
         own.append(Some("Icons Only"), Some("win.tabs-icons"));

@@ -14,6 +14,7 @@ mod filters;
 mod folders;
 mod fuzzy;
 mod home;
+mod live;
 mod omni;
 mod passwords;
 mod prefs;
@@ -1639,6 +1640,7 @@ impl Browser {
         self.split_on_drop(&self.tabs);
         self.folders_setup();
         self.column_menu();
+        self.live_setup();
         self.sync_start();
         if self.settings.borrow().agents {
             self.agents_listen(true);
@@ -1907,6 +1909,7 @@ impl Browser {
             b.layout();
             b.save_settings();
         });
+        action!("live-new", none, |b| b.live_new());
         action!("tabs-icons", none, self.settings.borrow().tabs_icons, |b| {
             let icons = {
                 let mut settings = b.settings.borrow_mut();
