@@ -790,6 +790,7 @@ impl Browser {
                 Err(trouble) => eprintln!("search: extension {} does not open: {trouble}", info.id),
             }
         }
+        crate::proxy::extension_restore(|id| self.exts.borrow().iter().any(|e| e.info.id == id && e.info.enabled && e.has("proxy")));
         let ids: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled).map(|e| e.info.id.clone()).collect();
         for id in ids {
             self.ext_run(&id);
