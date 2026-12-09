@@ -25,6 +25,7 @@ mod snap;
 mod spaces;
 mod split;
 mod store;
+mod syncing;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -1479,6 +1480,7 @@ impl Browser {
 
     fn save_settings(&self) {
         store::write("settings.json", &*self.settings.borrow());
+        syncing::changed();
     }
 
     fn save(&self) {
@@ -1620,6 +1622,7 @@ impl Browser {
         // The row of tabs down the left is the same row, drawn as a list; a tab dragged from it onto the page splits.
         self.split_on_drop(&self.tabs);
         self.folders_setup();
+        self.sync_start();
         if self.settings.borrow().agents {
             self.agents_listen(true);
         }

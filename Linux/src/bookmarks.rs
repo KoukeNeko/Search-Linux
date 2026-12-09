@@ -11,6 +11,7 @@ impl Browser {
     pub fn bookmarks_changed(&self) {
         let marks = self.bookmarks.borrow();
         store::write("bookmarks.json", &*marks);
+        crate::syncing::changed();
         self.marks_menu.remove_all();
         let item = |b: &Bookmark| {
             let item = gio::MenuItem::new(Some(&b.title.replace('_', "__")), None);

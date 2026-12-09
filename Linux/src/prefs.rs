@@ -291,6 +291,31 @@ impl Browser {
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
         general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
+        // Sync (syncing.rs): a folder each computer chooses, carried between them by something else.
+        const SYNC_OFF: &str = "Off. Choose the same folder, in Dropbox, Nextcloud, Syncthing or on a shared disk, on each computer: bookmarks and settings follow you";
+        let sync = adw::ActionRow::builder().title("Sync through a folder").subtitle(if s.sync_folder.is_empty() { SYNC_OFF } else { &s.sync_folder }).subtitle_lines(3).build();
+        let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+        let stop = gtk::Button::builder().label("Stop").valign(gtk::Align::Center).visible(!s.sync_folder.is_empty()).build();
+        let (b, row, st) = (self.clone(), sync.clone(), stop.clone());
+        choose.connect_clicked(move |_| {
+            let (b, row, st) = (b.clone(), row.clone(), st.clone());
+            gtk::FileDialog::builder().title("Sync Through a Folder").modal(true).build().select_folder(Some(&b.window.clone()), NO_CANCEL, move |chosen| {
+                if let Some(path) = chosen.ok().and_then(|c| c.path()) {
+                    row.set_subtitle(&path.to_string_lossy());
+                    st.set_visible(true);
+                    b.set_sync_folder(path.to_string_lossy().into());
+                }
+            });
+        });
+        let (b, row) = (self.clone(), sync.clone());
+        stop.connect_clicked(move |stop| {
+            row.set_subtitle(SYNC_OFF);
+            stop.set_visible(false);
+            b.set_sync_folder(String::new());
+        });
+        sync.add_suffix(&stop);
+        sync.add_suffix(&choose);
+        general.add(&group("Sync", &[sync.upcast_ref()]));
 
         // Privacy.
         let shield = self.switch("Block ads and trackers", "Turn it off for one site from the View menu", s.shield, |b, on| {

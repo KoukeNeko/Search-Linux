@@ -248,6 +248,8 @@ pub struct Settings {
     pub cards: bool,
     /// A peek stays with the tab it came from, hidden behind others (extras.rs); off, another tab puts it away.
     pub peek_stays: bool,
+    /// Sync through this folder (syncing.rs); empty, off.
+    pub sync_folder: String,
 }
 
 /// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
@@ -352,6 +354,7 @@ impl Default for Settings {
             proxy: Proxy::default(),
             cards: false,
             peek_stays: false,
+            sync_folder: String::new(),
         }
     }
 }
