@@ -1,6 +1,6 @@
 //! The settings window (the Mac app's Settings.swift, the parts WebKitGTK can do).
 
-use crate::{address, Browser, NO_CANCEL};
+use crate::{address, Browser, Item, NO_CANCEL};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::rc::Rc;
@@ -110,7 +110,49 @@ impl Browser {
 
     /// Your details for forms, as Contacts' "My Card" gives them on the Mac.
     fn edit_me_card(self: &Rc<Self>) {
-        let mut card = self.settings.borrow().me_card.clone();
+        let card = self.settings.borrow().me_card.clone();
+        self.card_dialog("Your Card", "Offered under a form's boxes, and put in only when you pick it. A second street line goes after a comma.", card, |b, card| {
+            b.settings.borrow_mut().me_card = card;
+            b.save_settings();
+        });
+    }
+
+    /// Another address of yours, offered beside your card; an empty one isn't kept.
+    pub fn add_address(self: &Rc<Self>) {
+        self.card_dialog("Add an Address", "Offered under a form's address boxes beside your card.", crate::store::MeCard::default(), |b, card| {
+            if !card.fields().is_empty() {
+                b.settings.borrow_mut().addresses.push(card);
+                b.save_settings();
+            }
+        });
+    }
+
+    /// The addresses kept: picked, one is edited; removed, it goes.
+    pub fn show_addresses(self: &Rc<Self>) {
+        let key = |a: &crate::store::MeCard| serde_json::to_string(a).unwrap_or_default();
+        self.panel(
+            "Saved Addresses",
+            "No saved addresses. Settings › Privacy › Add an address… keeps one",
+            move |b| b.settings.borrow().addresses.iter().map(|a| Item { title: a.one_line(), subtitle: [a.name.as_str(), a.organization.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), key: key(a) }).collect(),
+            move |b, picked| {
+                let Some(at) = b.settings.borrow().addresses.iter().position(|a| key(a) == picked) else { return };
+                let card = b.settings.borrow().addresses[at].clone();
+                b.card_dialog("Edit Address", "", card, move |b, card| {
+                    if let Some(old) = b.settings.borrow_mut().addresses.get_mut(at) {
+                        *old = card;
+                    }
+                    b.save_settings();
+                });
+            },
+            Some(Rc::new(move |b: &Rc<Browser>, gone: &str| {
+                b.settings.borrow_mut().addresses.retain(|a| key(a) != gone);
+                b.save_settings();
+            })),
+        );
+    }
+
+    /// Name, company, email, phone and address to edit, handed to `done` when saved.
+    fn card_dialog(self: &Rc<Self>, heading: &str, body: &str, mut card: crate::store::MeCard, done: impl Fn(&Rc<Browser>, crate::store::MeCard) + 'static) {
         card.street = card.street.replace('\n', ", ");
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
         let rows: Vec<adw::EntryRow> = [("Name", &card.name), ("Company", &card.organization), ("Email", &card.email), ("Phone", &card.tel), ("Street", &card.street), ("City", &card.city), ("State or region", &card.region), ("Postal code", &card.postal), ("Country", &card.country)]
@@ -121,16 +163,15 @@ impl Browser {
                 row
             })
             .collect();
-        let dialog = adw::AlertDialog::builder().heading("Your Card").body("Offered under a form's boxes, and put in only when you pick it. A second street line goes after a comma.").extra_child(&list).build();
+        let dialog = adw::AlertDialog::builder().heading(heading).body(body).extra_child(&list).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
         dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
         let b = self.clone();
         dialog.connect_response(Some("save"), move |_, _| {
             let text: Vec<String> = rows.iter().map(|r| r.text().trim().to_string()).collect();
             // "1 Main St, Apt 2" is two lines of the street.
-            let street = text[4].split(',').map(str::trim).collect::<Vec<_>>().join("\n");
-            b.settings.borrow_mut().me_card = crate::store::MeCard { name: text[0].clone(), organization: text[1].clone(), email: text[2].clone(), tel: text[3].clone(), street, city: text[5].clone(), region: text[6].clone(), postal: text[7].clone(), country: text[8].clone() };
-            b.save_settings();
+            let street = text[4].split(',').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+            done(&b, crate::store::MeCard { name: text[0].clone(), organization: text[1].clone(), email: text[2].clone(), tel: text[3].clone(), street, city: text[5].clone(), region: text[6].clone(), postal: text[7].clone(), country: text[8].clone() });
         });
         dialog.present(Some(&self.window));
     }
@@ -340,8 +381,9 @@ impl Browser {
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
         privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
         let card = self.open_row("Your card…", "Offered under a form's name, email, phone and address boxes", |b| b.edit_me_card());
+        let address = self.open_row("Add an address…", "Another address of yours, offered beside your card", |b| b.add_address());
         let cards = self.switch("Save and fill payment cards", "In the keyring: the number, name and expiry, never the security code. Only on https pages", s.cards, |b, on| b.settings.borrow_mut().cards = on);
-        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(), cards.upcast_ref(), Self::button_row("Saved cards", "", "win.cards").upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
+        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(), address.upcast_ref(), Self::button_row("Saved addresses", "", "win.addresses").upcast_ref(), cards.upcast_ref(), Self::button_row("Saved cards", "", "win.cards").upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
         let agents = self.switch("Let coding agents use Search", "Each asks you first, then works only in tabs of its own. search-mcp connects them", s.agents, |b, on| {
             b.settings.borrow_mut().agents = on;
             b.agents_listen(on);

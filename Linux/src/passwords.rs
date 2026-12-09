@@ -132,15 +132,26 @@ impl Browser {
     /// Your card under a box a form asks your details in (the Mac's MeCard): what the box takes
     /// on the line, with the rest beside it; picked, the form's empty boxes that take a part of it
     /// get it. Nothing of it goes into the page before that.
+    /// Your other addresses under it too, each with something for the box (the Mac's SavedAddress).
     fn card_under(&self, view: &webkit::WebView, spot: &serde_json::Value) {
         Self::asked_anew();
-        let fields = self.settings.borrow().me_card.fields();
         let kind = spot["kind"].as_str().unwrap_or("");
-        let shown = |k: &str| fields.get(k).and_then(|v| v.as_str()).map(|v| v.replace('\n', ", "));
-        let Some(title) = shown(if kind == "country" { "country-name" } else { kind }) else { return };
-        let detail = [shown("name"), shown("email")].into_iter().flatten().find(|d| *d != title).unwrap_or_else(|| "Your card".into());
-        let (view2, fill) = (view.clone(), serde_json::Value::Object(fields).to_string());
-        Self::hang(view, spot, &[(title, detail)], move |_| {
+        let cards: Vec<(serde_json::Map<String, serde_json::Value>, &str)> = {
+            let s = self.settings.borrow();
+            std::iter::once((s.me_card.fields(), "Your card")).chain(s.addresses.iter().take(4).map(|a| (a.fields(), "Saved in Search"))).collect()
+        };
+        let mut rows = vec![];
+        let mut fills = vec![];
+        for (fields, whose) in cards {
+            let shown = |k: &str| fields.get(k).and_then(|v| v.as_str()).map(|v| v.replace('\n', ", "));
+            let Some(title) = shown(if kind == "country" { "country-name" } else { kind }) else { continue };
+            let detail = [shown("name"), shown("email"), shown("street-address")].into_iter().flatten().find(|d| *d != title).map_or_else(|| whose.to_string(), |d| format!("{d} · {whose}"));
+            rows.push((title, detail));
+            fills.push(serde_json::Value::Object(fields).to_string());
+        }
+        let view2 = view.clone();
+        Self::hang(view, spot, &rows, move |i| {
+            let Some(fill) = fills.get(i) else { return };
             view2.evaluate_javascript(&format!("window.__searchCardFill && window.__searchCardFill({fill})"), Some(WORLD), None, NO_CANCEL, |_| {});
         });
     }

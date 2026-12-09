@@ -252,6 +252,8 @@ pub struct Settings {
     pub home_intensity: f64,
     /// Your own details, offered under a form's boxes (passwords.rs); empty, never offered.
     pub me_card: MeCard,
+    /// Other addresses of yours, offered beside your card (the Mac's SavedAddress).
+    pub addresses: Vec<MeCard>,
     pub proxy: Proxy,
     /// Payment cards kept in the keyring and offered under a card box (cards.rs); off at first.
     pub cards: bool,
@@ -288,6 +290,11 @@ pub struct MeCard {
 }
 
 impl MeCard {
+    /// "1 Main St, Springfield": what a list says of an address.
+    pub fn one_line(&self) -> String {
+        [self.street.lines().next().unwrap_or(""), self.city.as_str()].into_iter().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
     /// Everything for a form, by kind as autocomplete names it.
     pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let name = self.name.trim();
@@ -360,6 +367,7 @@ impl Default for Settings {
             home_picture: String::new(),
             home_intensity: 1.0,
             me_card: MeCard::default(),
+            addresses: vec![],
             proxy: Proxy::default(),
             cards: false,
             peek_stays: false,
