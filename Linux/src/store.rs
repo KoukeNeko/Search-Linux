@@ -4,10 +4,91 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
 
-pub fn dir() -> PathBuf {
-    let dir = gtk::glib::user_data_dir().join("search");
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The profile this Search is (`--profile NAME`, the Mac's Profiles): a folder of its own under
+/// profiles/, so its own spaces, tabs, history, bookmarks, cookies and site data. Empty for
+/// Personal, which stays where everything was before profiles.
+pub fn profile() -> &'static str {
+    PROFILE.get().map_or("", String::as_str)
+}
+
+pub fn set_profile(name: &str) {
+    let name = profile_name(name);
+    if !name.is_empty() {
+        let _ = PROFILE.set(name);
+    }
+}
+
+/// A name fit for a folder and a launcher's command line: no slashes, quotes, $, ` or %, no dot
+/// first, no control characters; Personal is no profile.
+pub fn profile_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '"' | '\'' | '`' | '$' | '%')).take(40).collect();
+    let name = name.trim().trim_start_matches('.').trim();
+    if name.eq_ignore_ascii_case("personal") { String::new() } else { name.to_string() }
+}
+
+/// Another profile is another program to the desktop: its own window, icon in the Dock and instance.
+pub fn app_id(base: &str) -> String {
+    app_id_for(base, profile())
+}
+
+fn app_id_for(base: &str, profile: &str) -> String {
+    match profile {
+        "" => base.to_string(),
+        name => format!("{base}.Profile_{}", name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("_{b:02x}") }).collect::<String>()),
+    }
+}
+
+fn place(base: PathBuf) -> PathBuf {
+    let dir = match profile() {
+        "" => base,
+        name => base.join("profiles").join(name),
+    };
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+pub fn dir() -> PathBuf {
+    place(gtk::glib::user_data_dir().join("search"))
+}
+
+pub fn cache_dir() -> PathBuf {
+    place(gtk::glib::user_cache_dir().join("search"))
+}
+
+/// A new profile's folder, so it is listed before it first runs.
+pub fn make_profile(name: &str) {
+    let _ = fs::create_dir_all(gtk::glib::user_data_dir().join("search").join("profiles").join(name));
+}
+
+/// The profile's own launcher, as Chrome makes one for each: so the desktop names its window
+/// "Search – Work", gives it Search's icon, and can start it from the app grid. Written when the
+/// profile runs; Personal has the one Search is installed with.
+pub fn profile_launcher(exe: &std::path::Path, base: &str) {
+    let name = profile();
+    if name.is_empty() {
+        return;
+    }
+    let id = app_id(base);
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Search – {name}\nComment=Search with the {name} profile's tabs, history and cookies\nExec=\"{}\" --profile \"{name}\" %U\nIcon={base}\nTerminal=false\nCategories=Network;WebBrowser;\nStartupNotify=true\nStartupWMClass={id}\n",
+        exe.display()
+    );
+    let place = gtk::glib::user_data_dir().join("applications");
+    let file = place.join(format!("{id}.desktop"));
+    if fs::read_to_string(&file).ok().as_deref() != Some(entry.as_str()) {
+        let _ = fs::create_dir_all(&place);
+        let _ = fs::write(file, entry);
+    }
+}
+
+/// The profiles there are besides Personal, by name.
+pub fn profiles() -> Vec<String> {
+    let Ok(all) = fs::read_dir(gtk::glib::user_data_dir().join("search").join("profiles")) else { return vec![] };
+    let mut names: Vec<String> = all.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| profile_name(n) == *n && !n.is_empty()).collect();
+    names.sort();
+    names
 }
 
 pub fn now() -> u64 {
@@ -221,4 +302,22 @@ pub fn visit(history: &mut Vec<Visit>, url: &str, title: &str) {
     let count = history.iter().position(|v| v.url == url).map_or(0, |i| history.remove(i).count);
     history.insert(0, Visit { url: url.into(), title: title.into(), count: count + 1, last: now() });
     history.truncate(5000);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_names_and_ids() {
+        assert_eq!(profile_name("  Work "), "Work");
+        assert_eq!(profile_name("../etc"), "etc");
+        assert_eq!(profile_name("a/b\\c"), "abc");
+        assert_eq!(profile_name("Personal"), "");
+        assert_eq!(profile_name("."), "");
+        assert_eq!(profile_name("a\"b$c`d%e'f"), "abcdef");
+        assert_eq!(app_id_for("app.x", ""), "app.x");
+        assert_eq!(app_id_for("app.x", "Work 2"), "app.x.Profile_Work_202");
+        assert_eq!(app_id_for("app.x", "家"), "app.x.Profile__e5_ae_b6");
+    }
 }

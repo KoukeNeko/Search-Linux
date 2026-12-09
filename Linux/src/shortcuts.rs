@@ -149,12 +149,17 @@ impl Browser {
             let names: Vec<_> = all.into_iter().filter(|c| taken.contains(&c.2)).map(|c| c.1).collect();
             dialog.add_toast(adw::Toast::new(&format!("Taken from {}", names.join(", "))));
         }
-        // The bar shows each item's keys as it was made: made again, with the same live menus in it.
-        if let (Some(app), Some(bar)) = (app.downcast_ref::<adw::Application>(), app.menubar()) {
-            let sub = |name: &str| (0..bar.n_items()).find(|&i| bar.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>()).as_deref() == Some(name)).and_then(|i| bar.item_link(i, "submenu")).and_downcast::<gio::Menu>();
-            if let Some(spaces) = sub("Spaces") {
-                app.set_menubar(Some(&crate::menubar(app, &self.marks_menu, &spaces)));
-            }
+        // The bar shows each item's keys as it was made.
+        self.remake_menubar();
+    }
+
+    /// The menu bar made again, with the same live menus in it.
+    pub fn remake_menubar(&self) {
+        let Some(app) = self.window.application().and_downcast::<adw::Application>() else { return };
+        let Some(bar) = app.menubar() else { return };
+        let sub = |name: &str| (0..bar.n_items()).find(|&i| bar.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>()).as_deref() == Some(name)).and_then(|i| bar.item_link(i, "submenu")).and_downcast::<gio::Menu>();
+        if let Some(spaces) = sub("Spaces") {
+            app.set_menubar(Some(&crate::menubar(&app, &self.marks_menu, &spaces)));
         }
     }
 }

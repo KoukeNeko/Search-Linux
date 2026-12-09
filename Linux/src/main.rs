@@ -297,7 +297,7 @@ impl Browser {
 
         // Pages: cookies and site data beside the JSON files, the cache in ~/.cache.
         let data = store::dir().join("webkit");
-        let cache = glib::user_cache_dir().join("search");
+        let cache = store::cache_dir();
         let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
         network.set_itp_enabled(true);
         if let Some(cookies) = network.cookie_manager() {
@@ -1872,6 +1872,19 @@ impl Browser {
         action!("new-space", none, |b| b.new_space());
         action!("rename-space", none, |b| b.rename_space());
         action!("delete-space", none, |b| b.delete_space());
+        action!("new-profile", none, |b| b.new_profile());
+        let here = match store::profile() {
+            "" => "Personal",
+            name => name,
+        };
+        let profile = gio::SimpleAction::new_stateful("profile", Some(glib::VariantTy::STRING), &here.to_variant());
+        let b = self.clone();
+        profile.connect_activate(move |_, name| {
+            if let Some(name) = name.and_then(|n| n.get::<String>()) {
+                b.open_profile(&name);
+            }
+        });
+        self.window.add_action(&profile);
         action!("bookmarks", ["<Ctrl><Shift>o"], |b| b.show_bookmarks());
         action!("history", ["<Ctrl>y"], |b| b.show_history());
         action!("downloads", ["<Ctrl><Shift>j"], |b| b.show_downloads());
@@ -2209,15 +2222,24 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         menu
     };
     let bar = gio::Menu::new();
-    bar.append_submenu(
-        Some("File"),
-        &menu(&[
-            &[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
-            &[("Open Address…", "win.address"), ("Open File…", "win.open-file")],
-            &[("Close Tab", "win.close-tab"), ("Close Window", "win.close-window")],
-            &[("Save Page As…", "win.save-page"), ("Print…", "win.print")],
-        ]),
-    );
+    let file = menu(&[
+        &[("New Tab", "win.new-tab"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
+        &[("Open Address…", "win.address"), ("Open File…", "win.open-file")],
+        &[("Close Tab", "win.close-tab"), ("Close Window", "win.close-window")],
+        &[("Save Page As…", "win.save-page"), ("Print…", "win.print")],
+    ]);
+    // Each profile opens as a window of its own; this one is ticked by the action's state.
+    let profiles = gio::Menu::new();
+    for name in std::iter::once("Personal".to_string()).chain(store::profiles()) {
+        let item = gio::MenuItem::new(Some(&name), None);
+        item.set_action_and_target_value(Some("win.profile"), Some(&name.to_variant()));
+        profiles.append_item(&item);
+    }
+    let all = gio::Menu::new();
+    all.append_section(None, &profiles);
+    all.append_section(None, &menu(&[&[("New Profile…", "win.new-profile")]]));
+    file.insert_submenu(1, Some("Profiles"), &all);
+    bar.append_submenu(Some("File"), &file);
     bar.append_submenu(
         Some("Edit"),
         &menu(&[
@@ -2267,8 +2289,19 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
 }
 
 fn main() -> glib::ExitCode {
+    // --profile NAME: that profile, as a Search of its own. Taken off before GTK reads the rest.
+    let mut args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|a| a == "--profile") {
+        if let Some(name) = args.get(at + 1) {
+            store::set_profile(name);
+        }
+        args.drain(at..(at + 2).min(args.len()));
+        if let Ok(me) = std::env::current_exe() {
+            store::profile_launcher(&me, APP_ID);
+        }
+    }
     // --gapplication-app-id runs a second Search beside the first, as for trying a build.
-    let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::CAN_OVERRIDE_APP_ID).build();
+    let app = adw::Application::builder().application_id(store::app_id(APP_ID)).flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::CAN_OVERRIDE_APP_ID).build();
     let browser: Rc<RefCell<Option<Rc<Browser>>>> = Rc::default();
     let window = move |app: &adw::Application, opening: bool| -> Rc<Browser> {
         let b = browser.borrow_mut().get_or_insert_with(|| Browser::build(app, opening)).clone();
@@ -2284,5 +2317,5 @@ fn main() -> glib::ExitCode {
             b.open(&file.uri());
         }
     });
-    app.run()
+    app.run_with_args(&args)
 }

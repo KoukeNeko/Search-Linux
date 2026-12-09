@@ -21,7 +21,12 @@ impl Browser {
         let name = spaces.list.get(spaces.current).map_or("Search", |s| s.name.as_str()).to_string();
         self.space_button.set_label(&name);
         self.space_button.set_visible(spaces.list.len() > 1);
-        self.window.set_title(Some(if spaces.list.len() > 1 { name.as_str() } else { "Search" }));
+        let title = if spaces.list.len() > 1 { name.as_str() } else { "Search" };
+        // Which profile a window is, as Chrome's title says.
+        match store::profile() {
+            "" => self.window.set_title(Some(title)),
+            profile => self.window.set_title(Some(&format!("{title} — {profile}"))),
+        }
         if let Some(action) = self.window.lookup_action("space").and_downcast::<gio::SimpleAction>() {
             action.set_state(&(spaces.current as i32).to_variant());
         }
@@ -107,6 +112,36 @@ impl Browser {
                 spaces.list[current].name = name;
             }
             b.spaces_changed();
+        });
+    }
+
+    /// A profile's window: its own Search, started if it isn't running; if it is, the desktop
+    /// brings it forward. Personal is the one with no --profile.
+    pub fn open_profile(&self, name: &str) {
+        let name = store::profile_name(name);
+        if name == store::profile() {
+            return self.window.present();
+        }
+        let Ok(me) = std::env::current_exe() else { return };
+        let mut argv = vec![me.into_os_string()];
+        if !name.is_empty() {
+            argv.extend(["--profile".into(), name.into()]);
+        }
+        let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
+        if let Err(trouble) = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE) {
+            self.toast(&format!("Couldn't open the profile: {trouble}"));
+        }
+    }
+
+    pub fn new_profile(self: &Rc<Self>) {
+        self.name_space("New Profile", "", |b, name| {
+            let name = store::profile_name(&name);
+            if name.is_empty() || store::profiles().contains(&name) {
+                return b.toast("There is a profile of that name");
+            }
+            store::make_profile(&name);
+            b.remake_menubar();
+            b.open_profile(&name);
         });
     }
 
