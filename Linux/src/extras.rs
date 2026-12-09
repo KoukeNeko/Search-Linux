@@ -38,6 +38,11 @@ const DUSK_TEST: &str = r#"(() => {
   html.toggleAttribute("data-search-dark", dark >= 5);
 })()"#;
 
+thread_local! {
+    /// One script shared by every page, so turning it off can take it out of each.
+    static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
+}
+
 /// (id, name, compose address with %s for the whole mailto: link).
 pub const WEBMAIL: [(&str, &str, &str); 4] = [
     ("", "The desktop's mail program", ""),
@@ -67,6 +72,20 @@ impl Browser {
     /// Once per page's content: the test that keeps Dusk off pages already dark.
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
         content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
+        if self.settings.borrow().autoscroll {
+            AUTOSCROLL.with(|s| content.add_script(s));
+        }
+    }
+
+    /// Scrolling with the middle button, turned on or off for every open page and its next loads.
+    pub fn set_autoscroll(&self, on: bool) {
+        let views: Vec<_> = self.state.borrow().values().filter_map(|t| t.view.clone()).collect();
+        for view in views {
+            let Some(content) = view.user_content_manager() else { continue };
+            AUTOSCROLL.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });
+            let now = if on { include_str!("autoscroll.js") } else { "window.__searchAutoScrollOff = true;" };
+            view.evaluate_javascript(now, Some(WORLD), None, NO_CANCEL, |_| {});
+        }
     }
 
     /// Every open page's styles again, after one changed.

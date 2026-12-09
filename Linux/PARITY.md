@@ -13,10 +13,10 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 
 | Mac | Linux |
 |---|---|
-| `Omnibox`, `Address`, `History`, `Fuzzy`, `Engine` | Here: one field, places or words, completion from history and bookmarks (typo-tolerant matching: not yet), eight engines. Custom engine templates: not yet. |
-| `AddressCommands` (menu commands typed in the field) | Here, the exact words (settings, new tab, private tab, new space, bookmarks, history, downloads, passwords, sidebar), offered as the first line while typing; Settings can turn it off. Fuzzy matching of every menu item: not yet. |
+| `Omnibox`, `Address`, `History`, `Fuzzy`, `Engine` | Here: one field, places or words, completion from history and bookmarks, every typed word in any order, a word with a letter wrong, missing or swapped still found below the exact matches (`fuzzy.rs`, as `Fuzzy.swift`), eight engines. Custom engine templates: not yet. |
+| `AddressCommands` (menu commands typed in the field) | Here, the exact words (settings, new tab, private tab, new space, bookmarks, history, downloads, passwords, sidebar), offered as the first line while typing; Settings can turn it off. Part of one, an abbreviation or a typo (`down`, `dwn`, `downlaods`) is offered lower, never run on Return; and every enabled menu command, found by the words of its name in any order (`priv tab`, `hide el`, `zapper`), with its shortcut. Settings pages by name: not yet. |
 | `Keyword` (`yt cats`) | Here: Settings → General → Keywords. A word, then an `https` address with `%s`. |
-| `SiteSearch` (Tab to search a site) | Here: the Mac's sixteen sites and their aliases (`yt`, `gh`, `wiki`…) and your keywords; type a name, Tab, then what to search. Sites learned from their OpenSearch files: not yet. |
+| `SiteSearch` (Tab to search a site) | Here: the Mac's sixteen sites and their aliases (`yt`, `gh`, `wiki`…) and your keywords; type a name, Tab, then what to search. And sites learned as on the Mac: a site's https home page that names an OpenSearch description joins the list, named by its address (the description read from that site only, 64 KB at most, no cookies or redirects; never from a private tab; forty at most; forgotten with the history). |
 | `EngineSuggest` | Here: the same eight endpoints, off until turned on in Settings, never in a private tab, never for an address, an email or what looks like a secret, no cookies, no redirects. |
 | `AddressLine`, `AtRest`, `AtRestLine`, `SiteCard` | Here, differently: the field always shows the address; there is no site card. |
 | `Side`, `TabBar`, `Fold`, `Toolbar`, `Tab`, `Session`, `Sleep` | Here: tabs down the left or across the top, folded away with `Ctrl+S`, last session back and asleep until clicked, put to sleep by hand, and by themselves after an hour not looked at (Settings; tabs playing sound and those in front stay awake). |
@@ -56,7 +56,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Float`, `NativePiP`, `MeetPiP` | Not possible as on the Mac: WebKitGTK has no picture-in-picture, and on Wayland a window can't keep itself above other programs or move itself. A floating window inside Search: not yet. |
 | `Player`, `MediaKeys`, `VideoKeys`, `LiveRate` | Here, differently: `Ctrl+Shift+M` mutes; media keys are the desktop's (MPRIS through WebKitGTK). |
 | `FullScreenEscape`, `FullScreenLights`, `FullScreenReturn`, `FullScreenReveal`, `FullScreenTitle`, `FullScreenTransition` | Here, differently: `F11`, and a video in full screen takes the window. |
-| `Swipe`, `WheelGlide`, `AutoScroll`, `Scrollbars`, `ModernKeys` | Here, differently: WebKitGTK's back/forward gesture and GTK's scrolling. Middle-click autoscroll, single-key shortcuts: not yet. |
+| `Swipe`, `WheelGlide`, `AutoScroll`, `Scrollbars`, `ModernKeys` | Here, differently: WebKitGTK's back/forward gesture and GTK's scrolling; scrolling with the middle button as on Windows, the Mac's own script, off until turned on in Settings. Single-key shortcuts: not yet. |
 | `FrameRate` | Not possible: WebKitGTK follows the display. |
 | `Substitutions`, `CompositionReturn`, `KeyLayout`, `SecureInput` | Here, differently: GTK's input methods; shortcuts already work on any layout. |
 | `CleanLink` | Here: Edit › Copy Clean Link. |

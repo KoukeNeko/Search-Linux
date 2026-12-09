@@ -126,6 +126,8 @@ pub struct Settings {
     pub suggest: bool,
     /// Typing "settings", "history" and the like runs that command.
     pub commands: bool,
+    /// A click of the middle button on a page scrolls it towards the pointer, as on Windows.
+    pub autoscroll: bool,
     /// Telling when a Wi-Fi network wants you to sign in first.
     pub captive_portal: bool,
     /// Hours before a tab left alone closes, kept in the archive; 0 never.
@@ -168,6 +170,7 @@ impl Default for Settings {
             bookmarks_bar: false,
             suggest: false,
             commands: true,
+            autoscroll: false,
             captive_portal: false,
             close_after: 0,
             home_theme: String::new(),

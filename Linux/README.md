@@ -31,7 +31,8 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 - **Spaces.** Named sets of tabs, one shown at a time: New Space in the Spaces menu, `Ctrl+Alt+1`–`9` to go between them. Each keeps its tabs for when you come back; the sidebar's button names the one you are in.
 - **Passwords.** When you sign in, Search offers to save the password, in your desktop's keyring (GNOME Keyring, KeePassXC, anything that speaks the Secret Service), never in its own files. Next time the page comes filled in, only on the very site it was saved for and only while the keyring is open; Fill Saved Password (`Ctrl+Shift+L`) unlocks it and fills. Settings lists them: click one to copy it, or remove it. Never in a private tab.
 - **Bookmarks, history, downloads.** Each a searchable panel. Bookmarks go in folders (Edit Bookmark, `Ctrl+Alt+B`; a folder in a folder is written `Work / Docs`), the Bookmarks menu lists them, and they import from and export to the HTML file every browser reads. Clear History and Clear Browsing Data (`Ctrl+Shift+Delete`) are in the History menu.
-- **Keywords and site search.** `yt cats` searches YouTube once `yt` is set up in Settings; any word, any site. Type a site's name (Reddit, `gh`, `wiki`…) and Tab to search it. Typing `history`, `settings` and the like runs them. The search engine's suggestions can be turned on in Settings.
+- **Keywords and site search.** `yt cats` searches YouTube once `yt` is set up in Settings; any word, any site. Type a site's name (Reddit, `gh`, `wiki`…) and Tab to search it; a site whose home page says where its search is (OpenSearch) joins them by itself. Typing `history`, `settings` and the like runs them, and every menu command is offered by the words of its name (`priv tab`, `hide el`). A typo (`githbu`, `downlaods`) still finds what it meant. The search engine's suggestions can be turned on in Settings.
+- **Scroll with the middle button,** as on Windows: turn it on in Settings, click the wheel on a page, and it scrolls towards the pointer.
 - **Peek.** Shift-click a link and it opens over the page; Open as Tab keeps it.
 - **Split View of up to four tabs**, tabs that close by themselves after a while into History → Archived Tabs, a background for new tabs, and a bar when Wi-Fi wants a sign-in, each in Settings.
 - **Your own filters.** Add EasyList or any AdBlock-style list in Settings, or write rules of your own; they join the built-in block list.
@@ -66,10 +67,10 @@ Left out of this port, on purpose or for now. [PARITY.md](PARITY.md) goes throug
 - The Mac app's own DevTools. WebKit's Web Inspector is there instead.
 - Self-update. The package manager, or downloading the `.deb` again, updates it.
 - The AI engine, page summaries and questions.
-- Profiles, tab groups, pin folders, small windows, more than one window, Split View of more than two tabs.
-- Floating video, the themes behind a blank tab, translation.
+- Profiles, tab groups, pin folders, small windows, more than one window.
+- Floating video, translation.
 - The Mac app's YouTube and SoundCloud page scripts. Their network rules are in the block list; what only a script can skip is not skipped.
-- The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first, Wi-Fi sign-in detection, and the like.
+- The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first, Global Privacy Control, and the like.
 
 Reading mode is a small article finder, not the Mac app's.
 

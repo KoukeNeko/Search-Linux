@@ -173,7 +173,11 @@ impl Browser {
             }
         });
         let suggest = self.switch("Search engine suggestions", "What you type goes to the engine as you type. Never in a private tab", s.suggest, |b, on| b.settings.borrow_mut().suggest = on);
-        let commands = self.switch("Commands in the field", "Typing “settings” or “history” and Return opens it", s.commands, |b, on| b.settings.borrow_mut().commands = on);
+        let commands = self.switch("Commands in the field", "Typing “settings” or “history” and Return opens it; the menus’ commands are offered as you type", s.commands, |b, on| b.settings.borrow_mut().commands = on);
+        let autoscroll = self.switch("Scroll with the middle button", "A click of the wheel on a page scrolls towards the pointer, as on Windows", s.autoscroll, |b, on| {
+            b.settings.borrow_mut().autoscroll = on;
+            b.set_autoscroll(on);
+        });
         const CLOSING: [(u32, &str); 5] = [(0, "Never"), (12, "After 12 hours"), (24, "After a day"), (168, "After a week"), (720, "After 30 days")];
         let names: Vec<&str> = CLOSING.iter().map(|c| c.1).collect();
         let closing = adw::ComboRow::builder().title("Close tabs left alone").subtitle("Kept in History → Archived Tabs. Never pinned, renamed or private tabs").model(&gtk::StringList::new(&names)).build();
@@ -196,7 +200,7 @@ impl Browser {
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.

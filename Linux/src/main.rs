@@ -7,6 +7,7 @@ mod crx;
 mod extensions;
 mod extras;
 mod filters;
+mod fuzzy;
 mod home;
 mod omni;
 mod passwords;
@@ -598,6 +599,15 @@ impl Browser {
                     b.history_changed.set(true);
                     b.save_soon();
                 }
+                // A site's home page that says where its search is (OpenSearch) joins the sites searched from the field.
+                let home = url.strip_prefix("https://").and_then(|r| r.split(['?', '#']).next()).is_some_and(|r| !r.trim_end_matches('/').contains('/'));
+                if !private && home {
+                    view.evaluate_javascript(omni::LOOKUP, Some(WORLD), None, NO_CANCEL, move |found| {
+                        if let Some(description) = found.ok().map(|f| f.to_str()).filter(|d| !d.is_empty()) {
+                            omni::learn(&url, &description);
+                        }
+                    });
+                }
             } else {
                 // A new page: the block list follows the site it is on.
                 b.tune(&p, None);
@@ -809,7 +819,7 @@ impl Browser {
         // A command's line under the field, or its words typed.
         let ran = match typed.strip_prefix("command:") {
             Some(action) => {
-                ActionGroupExt::activate_action(&self.window, action, None);
+                self.run_command(action);
                 Some(String::new())
             }
             None => self.omni_go(typed),
@@ -836,18 +846,21 @@ impl Browser {
     /// the computer for this: it is your own history and bookmarks.
     fn matches(&self, typed: &str) -> Vec<(String, String)> {
         let needle = typed.to_lowercase();
-        let mut found: Vec<(bool, u32, String, String)> = Vec::new();
+        let words: Vec<&str> = needle.split_whitespace().collect();
+        // (begins the address, every word as typed, visits): a typo only ranks below.
+        let mut found: Vec<(bool, bool, u32, String, String)> = Vec::new();
         let bookmarks = self.bookmarks.borrow();
         let history = self.history.borrow();
         let places = bookmarks.iter().map(|b| (&b.title, &b.url, u32::MAX)).chain(history.iter().map(|v| (&v.title, &v.url, v.count)));
         for (title, url, count) in places {
             let starts = bare(url).to_lowercase().starts_with(&needle);
-            if (starts || url.to_lowercase().contains(&needle) || title.to_lowercase().contains(&needle)) && !found.iter().any(|f| &f.3 == url) {
-                found.push((starts, count, title.clone(), url.clone()));
+            let exact = if starts { Some(true) } else { fuzzy::matches(&words, &format!("{} {}", url.to_lowercase(), title.to_lowercase())) };
+            if let Some(exact) = exact.filter(|_| !found.iter().any(|f| &f.4 == url)) {
+                found.push((starts, exact, count, title.clone(), url.clone()));
             }
         }
-        found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        found.into_iter().take(6).map(|f| (f.2, f.3)).collect()
+        found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+        found.into_iter().take(6).map(|f| (f.3, f.4)).collect()
     }
 
     /// The rest of the address being typed, from the place most often gone to.
@@ -871,6 +884,14 @@ impl Browser {
             .map(|found| found.1)
     }
 
+    /// The lines under the field, sized again to what they hold: GTK 4.22 closes an open
+    /// popover whose lines outgrow it rather than asking for more room, unless presented again.
+    pub fn show_suggestions(&self) {
+        self.suggestions.set_size_request(self.field.width(), -1);
+        self.suggestions.popup();
+        self.suggestions.present();
+    }
+
     fn typing(self: &Rc<Self>) {
         if self.filling.get() {
             return;
@@ -885,7 +906,10 @@ impl Browser {
             self.suggestion_list.remove(&row);
         }
         for (title, url) in &found {
-            let detail = if url.starts_with("command:") { "Command".to_string() } else { address::editable(url) };
+            let detail = match url.strip_prefix("command:") {
+                Some(action) => self.command_key(action),
+                None => address::editable(url),
+            };
             self.suggestion_row(if title.is_empty() { url } else { title }, &detail);
         }
         self.ask_engine(&text);
@@ -893,8 +917,7 @@ impl Browser {
         if found.is_empty() {
             self.suggestions.popdown();
         } else {
-            self.suggestions.set_size_request(self.field.width(), -1);
-            self.suggestions.popup();
+            self.show_suggestions();
         }
         // Finishing the address waits until the keystroke is over: the field
         // puts its cursor after what was typed once this handler returns.
@@ -1913,6 +1936,7 @@ impl Browser {
             dialog.connect_response(Some("clear"), move |_, _| {
                 b2.history.borrow_mut().clear();
                 store::write("history.json", &*b2.history.borrow());
+                omni::forget_learned();
                 b2.closed.borrow_mut().clear();
                 if let Some(manager) = b2.network.website_data_manager() {
                     use glib::translate::{IntoGlib, ToGlibPtr};
@@ -1939,6 +1963,7 @@ impl Browser {
             dialog.connect_response(Some("clear"), move |_, _| {
                 b2.history.borrow_mut().clear();
                 store::write("history.json", &*b2.history.borrow());
+                omni::forget_learned();
             });
             dialog.present(Some(&b.window));
         });
