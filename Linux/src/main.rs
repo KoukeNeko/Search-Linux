@@ -411,6 +411,7 @@ impl Browser {
         browser.bookmarks_changed();
         app.set_menubar(Some(&menubar(app, &browser.marks_menu, &spaces_all)));
         browser.spaces_changed();
+        browser.swipe_spaces(&side);
         browser.layout();
         browser.watch_downloads(&browser.network, false);
         browser.prepare_shield();

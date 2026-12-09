@@ -2,7 +2,7 @@
 
 use crate::{store, Browser};
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 use std::rc::Rc;
 
 /// The Mac's space colours, picked to read on a light ground and a dark one; the first is none.
@@ -58,7 +58,83 @@ pub fn space_for(url: &str, spaces: &[store::Space]) -> Option<usize> {
     sites.filter(|(_, site)| host == **site || (!host.contains(':') && host.ends_with(&format!(".{site}")))).max_by_key(|(_, site)| site.len()).map(|(i, _)| i)
 }
 
+/// A trackpad stroke over the tabs (the Mac's SpaceSwipe): one step to the space beside once it
+/// has gone this far sideways, clearly more sideways than up or down, and none more until the
+/// fingers lift; a stroke that turns up or down starts counting again, so scrolling the tabs stays.
+#[derive(Default)]
+struct Stroke {
+    sideways: f64,
+    taken: bool,
+}
+
+impl Stroke {
+    const FAR: f64 = 60.0;
+
+    fn moved(&mut self, dx: f64, dy: f64) -> Option<i32> {
+        if self.taken {
+            return None;
+        }
+        if dy.abs() * 2.0 >= dx.abs() {
+            self.sideways = 0.0;
+            return None;
+        }
+        self.sideways += dx;
+        (self.sideways.abs() >= Self::FAR).then(|| {
+            self.taken = true;
+            if self.sideways > 0.0 { 1 } else { -1 }
+        })
+    }
+}
+
 impl Browser {
+    /// The space before or after this one, if there is one.
+    fn step_space(self: &Rc<Self>, by: i32) {
+        let (now, count) = (self.spaces.borrow().current as i32, self.spaces.borrow().list.len() as i32);
+        if (0..count).contains(&(now + by)) {
+            self.switch_space((now + by) as usize);
+        }
+    }
+
+    /// Paging through spaces over the tab column: two fingers sideways, a mouse wheel tilted
+    /// sideways a notch a space, and the mouse's back and forward buttons.
+    pub fn swipe_spaces(self: &Rc<Self>, side: &impl IsA<gtk::Widget>) {
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let stroke = Rc::new(std::cell::RefCell::new(Stroke::default()));
+        let s = stroke.clone();
+        scroll.connect_scroll_begin(move |_| *s.borrow_mut() = Stroke::default());
+        let s = stroke.clone();
+        scroll.connect_scroll_end(move |_| *s.borrow_mut() = Stroke::default());
+        let b = self.clone();
+        scroll.connect_scroll(move |c, dx, dy| {
+            let step = if c.unit() == gtk::gdk::ScrollUnit::Wheel {
+                // Shift turns a wheel sideways, as everywhere on Linux.
+                let (dx, dy) = if c.current_event_state().contains(gtk::gdk::ModifierType::SHIFT_MASK) { (dy, 0.0) } else { (dx, dy) };
+                (dx.abs() > dy.abs()).then(|| if dx > 0.0 { 1 } else { -1 })
+            } else {
+                stroke.borrow_mut().moved(dx, dy)
+            };
+            match step {
+                Some(by) => {
+                    b.step_space(by);
+                    glib::Propagation::Stop
+                }
+                // The rest of a stroke that brought a space goes nowhere else either.
+                None if stroke.borrow().taken => glib::Propagation::Stop,
+                None => glib::Propagation::Proceed,
+            }
+        });
+        side.add_controller(scroll);
+        let buttons = gtk::GestureClick::builder().button(0).build();
+        let b = self.clone();
+        buttons.connect_pressed(move |g, _, _, _| match g.current_button() {
+            8 => b.step_space(-1),
+            9 => b.step_space(1),
+            _ => {}
+        });
+        side.add_controller(buttons);
+    }
+
     /// Another space whose sites name this link, which it should open in; None to stay.
     pub fn routed(&self, url: &str) -> Option<usize> {
         let spaces = self.spaces.borrow();
@@ -315,6 +391,17 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strokes() {
+        let mut s = Stroke::default();
+        assert_eq!(s.moved(0.0, 30.0), None);
+        assert_eq!(s.moved(30.0, 2.0), None);
+        assert_eq!(s.moved(25.0, 20.0), None, "mostly down: counting starts again");
+        assert_eq!(s.moved(-40.0, 1.0), None);
+        assert_eq!(s.moved(-30.0, 0.0), Some(-1));
+        assert_eq!(s.moved(-90.0, 0.0), None, "one space a stroke");
+    }
 
     #[test]
     fn routes() {
