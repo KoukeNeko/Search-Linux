@@ -11,6 +11,7 @@ mod crx;
 mod extensions;
 mod extras;
 mod filters;
+mod float;
 mod folders;
 mod fuzzy;
 mod home;
@@ -778,6 +779,9 @@ impl Browser {
             return;
         }
         self.follow_peek();
+        if let Some(page) = self.tabs.selected_page() {
+            self.float_follows(&page, false);
+        }
         // In Split View, any side picked shows them all, with that side in front.
         let pages = self.pair.borrow().clone();
         if let (Some(at), Some(picked)) = (self.tabs.selected_page().and_then(|p| pages.iter().position(|s| *s == p)), self.tabs.selected_page()) {
@@ -843,7 +847,7 @@ impl Browser {
 
     /// Its page and process go; the tab stays, and loads again when looked at.
     fn sleep_tab(&self, page: &adw::TabPage) {
-        if self.current().as_ref() == Some(page) || self.in_pair(page) {
+        if self.current().as_ref() == Some(page) || self.in_pair(page) || self.floating().as_ref() == Some(page) {
             return self.toast("The tab in front can't sleep");
         }
         let Some((holder, Some(view))) = self.tab(page, |t| (t.holder.clone(), t.view.take())) else { return };
@@ -1605,6 +1609,7 @@ impl Browser {
             if closes {
                 b.forget_picture(page);
                 permissions::forget(page);
+                b.float_follows(page, true);
             }
             tabs.close_page_finish(page, closes);
             glib::Propagation::Stop
@@ -1965,6 +1970,7 @@ impl Browser {
         action!("cards", none, |b| b.show_cards());
         action!("addresses", none, |b| b.show_addresses());
         action!("site-choices", none, |b| b.show_site_choices());
+        action!("float", ["<Ctrl><Shift>p"], |b| b.toggle_float());
         action!("fill-password", ["<Ctrl><Shift>l"], |b| b.fill_password());
         action!("split", ["<Ctrl><Shift>backslash"], |b| b.toggle_split());
         action!("split-stack", none, false, |b| b.toggle_stacked());
@@ -2387,7 +2393,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     );
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
-        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader")],
+        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],

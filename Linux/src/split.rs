@@ -115,6 +115,9 @@ impl Browser {
 
     fn split_of(self: &Rc<Self>, pages: Vec<adw::TabPage>) {
         self.unsplit();
+        if self.floating().is_some_and(|f| pages.contains(&f)) {
+            self.land();
+        }
         if pages.len() < 2 {
             return;
         }
