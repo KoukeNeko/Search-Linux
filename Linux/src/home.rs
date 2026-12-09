@@ -1,36 +1,60 @@
 //! A new tab's page of the places you go most, and the bookmarks bar
 //! (the Mac app's NewTabView.swift and BookmarksBar.swift).
 
-use crate::{address, store::Bookmark, Browser};
+use crate::{address, store::{Bookmark, Settings}, Browser};
 use adw::prelude::*;
 use gtk::{gio, pango};
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
-/// The Mac app's gradients behind a blank tab (HomeTheme.swift): (id, name, from, to, angle).
-pub const THEMES: [(&str, &str, u32, u32, u32); 6] = [
+/// The Mac app's backgrounds behind a blank tab (HomeTheme.swift): (id, name, from, to, angle);
+/// a solid colour and your own picture are the settings' own.
+pub const THEMES: [(&str, &str, u32, u32, u32); 8] = [
     ("", "None", 0, 0, 0),
     ("dusk", "Dusk", 0xE9B8A0, 0x8E86B8, 150),
     ("sea", "Sea", 0xBFE0DC, 0x5E8FA8, 160),
     ("peach", "Peach", 0xFBE0C8, 0xF0A58F, 135),
     ("mint", "Mint", 0xDDF0DC, 0x8FC7AA, 140),
     ("mono", "Mono", 0xF1EFEB, 0xB9B5AE, 90),
+    ("solid", "Solid colour", 0, 0, 0),
+    ("image", "Your picture", 0, 0, 0),
 ];
 
-/// Each gradient as a style class, light, and dimmed to .42 for a dark desktop, as on the Mac.
-fn theme_css() -> String {
+thread_local!(static STYLE: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() });
+
+/// Each background as a style class, light, and dimmed to .42 for a dark desktop, as on the Mac;
+/// under a veil of the plain ground as thick as the intensity is short of 100%.
+fn theme_css(s: &Settings) -> String {
     let colour = |c: u32, k: f64| format!("rgb({},{},{})", (f64::from(c >> 16) * k) as u8, (f64::from((c >> 8) & 255) * k) as u8, (f64::from(c & 255) * k) as u8);
-    THEMES[1..].iter().flat_map(|(id, _, a, b, angle)| [(format!("home-{id}"), 1.0, a, b, angle), (format!("home-{id}-dark"), 0.42, a, b, angle)].map(|(class, k, a, b, angle)| format!(".{class}{{background:linear-gradient({angle}deg,{},{});}}", colour(*a, k), colour(*b, k)))).collect()
+    let veil = |dark: bool| {
+        let (a, g) = (1.0 - s.home_intensity.clamp(0.0, 1.0), if dark { "36,36,36" } else { "250,250,250" });
+        format!("linear-gradient(rgba({g},{a:.2}),rgba({g},{a:.2}))")
+    };
+    let solid = u32::from_str_radix(s.home_solid.trim_start_matches('#'), 16).unwrap_or(0xE8DFD0);
+    let mut css = String::new();
+    for (dark, k, suffix) in [(false, 1.0, ""), (true, 0.42, "-dark")] {
+        for (id, _, a, b, angle) in THEMES.iter().filter(|t| t.2 != 0) {
+            css += &format!(".home-{id}{suffix}{{background-image:{},linear-gradient({angle}deg,{},{});}}", veil(dark), colour(*a, k), colour(*b, k));
+        }
+        css += &format!(".home-solid{suffix}{{background-image:{},linear-gradient({c},{c});}}", veil(dark), c = colour(solid, k));
+        if !s.home_picture.is_empty() {
+            let at = gio::File::for_path(&s.home_picture).uri();
+            css += &format!(".home-image{suffix}{{background-image:{},url(\"{at}\");background-size:auto,cover;background-position:center;background-repeat:no-repeat;}}", veil(dark));
+        }
+    }
+    css
 }
 
 impl Browser {
     /// An empty tab shows your most visited places until it goes somewhere.
     pub fn show_home(&self, page: &adw::TabPage) {
-        thread_local!(static STYLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-        if !STYLED.replace(true) {
-            let provider = gtk::CssProvider::new();
-            provider.load_from_string(&theme_css());
-            gtk::style_context_add_provider_for_display(&gtk::prelude::WidgetExt::display(&self.window), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        }
+        STYLE.with(|style| {
+            style.get_or_init(|| {
+                let provider = gtk::CssProvider::new();
+                provider.load_from_string(&theme_css(&self.settings.borrow()));
+                gtk::style_context_add_provider_for_display(&gtk::prelude::WidgetExt::display(&self.window), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+                provider
+            });
+        });
         let theme = self.settings.borrow().home_theme.clone();
         let Some(holder) = self.tab(page, |t| t.holder.clone()) else { return };
         let mut top: Vec<_> = self.history.borrow().iter().map(|v| (v.count, v.title.clone(), v.url.clone())).collect();
@@ -68,6 +92,47 @@ impl Browser {
             home.add_css_class(&format!("home-{theme}{dark}"));
         }
         holder.set_child(Some(&home));
+    }
+
+    /// The background as the settings now say, on every new tab open.
+    pub fn restyle_home(&self) {
+        STYLE.with(|style| {
+            if let Some(provider) = style.get() {
+                provider.load_from_string(&theme_css(&self.settings.borrow()));
+            }
+        });
+        for page in self.pages() {
+            if self.tab(&page, |t| t.url.is_empty() && !t.private && t.view.is_none()) == Some(true) {
+                self.show_home(&page);
+            }
+        }
+    }
+
+    /// A picture of yours, copied into Search's folder, behind new tabs.
+    pub fn choose_home_picture(self: &Rc<Self>, then: impl Fn(&str) + 'static) {
+        let images = gtk::FileFilter::new();
+        images.add_mime_type("image/*");
+        images.set_name(Some("Pictures"));
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&images);
+        let b = self.clone();
+        gtk::FileDialog::builder().title("Choose a Picture").modal(true).filters(&filters).build().open(Some(&self.window), crate::NO_CANCEL, move |chosen| {
+            let Some(from) = chosen.ok().and_then(|f| f.path()) else { return };
+            let folder = crate::store::dir().join("Theme");
+            // One picture at a time: the old one goes, so none pile up.
+            let _ = std::fs::remove_dir_all(&folder);
+            let to = folder.join(format!("home.{}", from.extension().and_then(|e| e.to_str()).unwrap_or("img")));
+            if let Err(trouble) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::copy(&from, &to)) {
+                return b.toast(&format!("Couldn't keep the picture: {trouble}"));
+            }
+            let mut s = b.settings.borrow_mut();
+            s.home_picture = to.to_string_lossy().into();
+            s.home_theme = "image".into();
+            drop(s);
+            b.save_settings();
+            b.restyle_home();
+            then(&to.to_string_lossy());
+        });
     }
 
     /// The bookmarks outside folders as buttons, then each top folder as a menu.

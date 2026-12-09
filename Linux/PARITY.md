@@ -32,7 +32,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Launcher`, `HotKey` | Not possible as such: a global hotkey is the desktop's to give. |
 | `Stage`, `Stuck`, `DNSRetry`, `LoadTurns`, `KeptScroll`, `FrameZoom` | Here, differently: a page whose process ends is loaded again; WebKitGTK handles the rest itself. A site whose name didn't resolve is tried twice more, 2 and 4 seconds later. |
 | `HomeGrid`, `HomeTiles` | Here, differently: a new tab shows your eight most visited sites as tiles. |
-| `HomeTheme`, `ThemesPage` | Here, differently: the Mac's five gradients behind a new tab, dimmed in a dark desktop (Settings → New tab background). Solid colours, your own picture and intensity: not yet. |
+| `HomeTheme`, `ThemesPage` | Here, differently: the Mac's five gradients behind a new tab, a solid colour of yours, or a picture of yours copied into Search's folder, dimmed in a dark desktop, and an intensity that blends any of them into the plain page (Settings → New tab background). The Mac's own photographs and stickers: not yet. |
 | `InternalPages` (`search://` pages) | Here, differently: Settings, history and the rest are windows, not tabs. |
 
 ## Pages

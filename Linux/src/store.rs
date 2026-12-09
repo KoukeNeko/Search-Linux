@@ -233,6 +233,11 @@ pub struct Settings {
     pub folded_folders: Vec<String>,
     /// Coding agents may connect to agent.sock (agent.rs), each asking you first.
     pub agents: bool,
+    /// The new tab's solid colour (#RRGGBB), picture (kept in Theme/), and how far either, or a
+    /// gradient, is from the plain ground, 0 to 1 (the Mac's HomeTuning).
+    pub home_solid: String,
+    pub home_picture: String,
+    pub home_intensity: f64,
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -279,6 +284,9 @@ impl Default for Settings {
             shortcuts: vec![],
             folded_folders: vec![],
             agents: false,
+            home_solid: "#E8DFD0".into(),
+            home_picture: String::new(),
+            home_intensity: 1.0,
         }
     }
 }

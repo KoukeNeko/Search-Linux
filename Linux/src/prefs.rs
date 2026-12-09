@@ -211,15 +211,53 @@ impl Browser {
         let names: Vec<&str> = crate::home::THEMES.iter().map(|t| t.1).collect();
         let theme = adw::ComboRow::builder().title("New tab background").model(&gtk::StringList::new(&names)).build();
         theme.set_selected(crate::home::THEMES.iter().position(|t| t.0 == s.home_theme).unwrap_or(0) as u32);
+        // The solid colour, the picture and the intensity under it, each shown when it counts.
+        let colour = gtk::ColorDialogButton::builder().dialog(&gtk::ColorDialog::builder().with_alpha(false).build()).valign(gtk::Align::Center).build();
+        if let Ok(rgba) = gtk::gdk::RGBA::parse(&s.home_solid) {
+            colour.set_rgba(&rgba);
+        }
         let b = self.clone();
+        colour.connect_rgba_notify(move |button| {
+            let c = button.rgba();
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            b.settings.borrow_mut().home_solid = format!("#{:02X}{:02X}{:02X}", byte(c.red()), byte(c.green()), byte(c.blue()));
+            b.save_settings();
+            b.restyle_home();
+        });
+        let solid = adw::ActionRow::builder().title("Colour").build();
+        solid.add_suffix(&colour);
+        let named = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "None chosen".into());
+        let picture = self.open_row("Picture…", &named(&s.home_picture), |_| {});
+        let (b, p) = (self.clone(), picture.clone());
+        picture.connect_activated(move |_| {
+            let p = p.clone();
+            b.choose_home_picture(move |path| p.set_subtitle(&path.rsplit('/').next().unwrap_or(path).to_string()));
+        });
+        let intensity = adw::SpinRow::builder().title("Intensity").subtitle("Percent; less blends it into the plain page").adjustment(&gtk::Adjustment::new((s.home_intensity * 100.0).round(), 0.0, 100.0, 5.0, 10.0, 0.0)).build();
+        let b = self.clone();
+        intensity.connect_value_notify(move |row| {
+            b.settings.borrow_mut().home_intensity = row.value() / 100.0;
+            b.save_settings();
+            b.restyle_home();
+        });
+        let shown = |id: &str, solid: &adw::ActionRow, picture: &adw::ActionRow, intensity: &adw::SpinRow| {
+            solid.set_visible(id == "solid");
+            picture.set_visible(id == "image");
+            intensity.set_visible(!id.is_empty());
+        };
+        shown(&s.home_theme, &solid, &picture, &intensity);
+        let b = self.clone();
+        let (r1, r2, r3) = (solid.clone(), picture.clone(), intensity.clone());
         theme.connect_selected_notify(move |row| {
             if let Some((id, ..)) = crate::home::THEMES.get(row.selected() as usize) {
                 b.settings.borrow_mut().home_theme = id.to_string();
                 b.save_settings();
+                shown(id, &r1, &r2, &r3);
+                b.restyle_home();
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.
