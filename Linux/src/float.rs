@@ -1,21 +1,77 @@
 //! Float Video (the Mac's Float, `Ctrl+Shift+P`): the tab in front comes out into a small card in
 //! the corner of the page, over whatever tab is shown, playing on; its own tab says where it went.
 //! Going back to that tab, the card's button or the keys again put it back. Wayland lets no
-//! window keep itself above others, so the card stays inside Search's window.
-//! shortcut: the card sits bottom right at one size; dragged and sized when asked.
+//! window keep itself above others, so the card stays inside Search's window. Its title bar drags
+//! it anywhere over the page, and the grip at its start sizes it, the other corner staying put.
+//! shortcut: where it was and its size are kept only while Search runs.
 
 use crate::Browser;
 use adw::prelude::*;
 use gtk::glib;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 thread_local! {
     /// The floating tab, its card, and what places the card.
     static FLOAT: RefCell<Option<(adw::TabPage, gtk::Widget, glib::SignalHandlerId)>> = const { RefCell::new(None) };
+    /// Where the card is, and its size.
+    static PLACE: Cell<Place> = const { Cell::new((16, 16, 400, 260)) };
 }
 
-/// The card's size, and its gap from the corner.
-const CARD: (i32, i32, i32) = (400, 260, 16);
+/// The card's gap from the page's right and bottom edges, then its width and height.
+type Place = (i32, i32, i32, i32);
+
+/// The smallest the card is sized to.
+const LEAST: (i32, i32) = (240, 150);
+
+/// A place for the card, kept inside the page: `(right, bottom, width, height)` within `area`'s size.
+fn within(place: Place, area: (i32, i32)) -> Place {
+    let (right, bottom, width, height) = place;
+    let (width, height) = (width.clamp(LEAST.0.min(area.0), area.0.max(0)), height.clamp(LEAST.1.min(area.1), area.1.max(0)));
+    (right.clamp(0, area.0 - width), bottom.clamp(0, area.1 - height), width, height)
+}
+
+#[test]
+fn card_places() {
+    assert_eq!(within((16, 16, 400, 260), (1000, 700)), (16, 16, 400, 260));
+    // Dragged past the left and top edges, it stops at them.
+    assert_eq!(within((900, 650, 400, 260), (1000, 700)), (600, 440, 400, 260));
+    // Sized below the least, or beyond the page.
+    assert_eq!(within((16, 16, 100, 2000), (1000, 700)), (16, 0, 240, 700));
+    // A page smaller than the least.
+    assert_eq!(within((16, 16, 400, 260), (200, 100)), (0, 0, 200, 100));
+}
+
+/// A drag on `handle` that changes the card's place from where it was when the drag began.
+fn dragging(handle: &impl IsA<gtk::Widget>, area: &gtk::Overlay, cursor: &str, step: fn(Place, i32, i32) -> Place) {
+    let drag = gtk::GestureDrag::new();
+    // Where the card was, and where the pointer began over the page: the handle moves as it is
+    // dragged, so the pointer is measured on the page.
+    let start = Rc::new(Cell::new((PLACE.get(), (0.0, 0.0))));
+    let on_page = |drag: &gtk::GestureDrag, area: &gtk::Overlay, x: f64, y: f64| {
+        drag.widget().and_then(|w| w.compute_point(area, &gtk::graphene::Point::new(x as f32, y as f32))).map(|p| (p.x() as f64, p.y() as f64))
+    };
+    let (s, a) = (start.clone(), area.downgrade());
+    drag.connect_drag_begin(move |drag, x, y| {
+        // The grip's drag, not the title bar's under it.
+        drag.set_state(gtk::EventSequenceState::Claimed);
+        if let Some(at) = a.upgrade().and_then(|a| on_page(drag, &a, x, y)) {
+            s.set((PLACE.get(), at));
+        }
+    });
+    let area = area.downgrade();
+    drag.connect_drag_update(move |drag, dx, dy| {
+        let Some(area) = area.upgrade() else { return };
+        let (Some((sx, sy)), (place, (px, py))) = (drag.start_point(), start.get()) else { return };
+        let Some((x, y)) = on_page(drag, &area, sx + dx, sy + dy) else { return };
+        PLACE.set(within(step(place, (x - px) as i32, (y - py) as i32), (area.width(), area.height())));
+        area.queue_allocate();
+    });
+    handle.set_cursor_from_name(Some(cursor));
+    handle.add_controller(drag);
+}
 
 fn take_card() -> Option<(adw::TabPage, gtk::Widget)> {
     let (page, card, placing) = FLOAT.take()?;
@@ -50,7 +106,11 @@ impl Browser {
         let home = gtk::Button::builder().icon_name("view-restore-symbolic").tooltip_text("Back in Its Tab (Ctrl+Shift+P)").css_classes(["flat", "circular"]).build();
         let b = self.clone();
         home.connect_clicked(move |_| b.land());
-        let top = gtk::Box::builder().spacing(6).margin_start(10).margin_end(4).margin_top(4).margin_bottom(4).build();
+        let grip = gtk::Image::builder().icon_name("list-drag-handle-symbolic").tooltip_text("Drag to Size").css_classes(["dim-label"]).build();
+        let top = gtk::Box::builder().spacing(6).margin_start(6).margin_end(4).margin_top(4).margin_bottom(4).build();
+        dragging(&top, &area, "move", |(right, bottom, width, height), dx, dy| (right - dx, bottom - dy, width, height));
+        dragging(&grip, &area, "nw-resize", |(right, bottom, width, height), dx, dy| (right, bottom, width - dx, height - dy));
+        top.append(&grip);
         top.append(&title);
         top.append(&home);
         let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).overflow(gtk::Overflow::Hidden).css_classes(["card"]).build();
@@ -58,11 +118,12 @@ impl Browser {
         view.set_vexpand(true);
         card.append(&view);
         area.add_overlay(&card);
-        // At its size in the corner, whatever size the page would like.
+        // At its place and size, whatever size the page would like.
         let placed = card.clone().upcast::<gtk::Widget>();
         let placing = area.connect_get_child_position(move |area, child| {
-            let (width, height, gap) = CARD;
-            (child == &placed).then(|| gtk::gdk::Rectangle::new((area.width() - width - gap).max(0), (area.height() - height - gap).max(0), width.min(area.width()), height.min(area.height())))
+            let (aw, ah) = (area.width(), area.height());
+            let (right, bottom, width, height) = within(PLACE.get(), (aw, ah));
+            (child == &placed).then(|| gtk::gdk::Rectangle::new(aw - width - right, ah - height - bottom, width, height))
         });
         FLOAT.set(Some((page.clone(), card.upcast(), placing)));
         // Something else in front, as the Mac's lifts it beside another tab.
