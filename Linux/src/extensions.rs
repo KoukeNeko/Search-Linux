@@ -22,6 +22,28 @@ pub const SCHEME: &str = "chrome-extension";
 const API: &str = include_str!("ext_api.js");
 /// The message handler an extension's own pages talk through, in their main world.
 const PAGE_HANDLER: &str = "searchExtension";
+/// chrome.runtime.sendMessage(extensionId, message[, options][, callback]) for a listed website.
+// shortcut: sendMessage only; runtime.connect from a website (a long-lived port) isn't there yet.
+const EXTERNAL: &str = r#"(() => {
+  if (window.chrome && window.chrome.runtime) return;
+  const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.HANDLER;
+  if (!handler) return;
+  const runtime = {};
+  runtime.sendMessage = (id, message, ...rest) => {
+    const callback = typeof rest[rest.length - 1] === "function" ? rest.pop() : null;
+    const sent = handler.postMessage(JSON.stringify({ call: "external.sendMessage", args: [id, message === undefined ? null : message] })).then((text) => {
+      const said = JSON.parse(text);
+      if ("error" in said) throw new Error(said.error);
+      return said.ok;
+    });
+    if (!callback) return sent;
+    sent.then((v) => callback(v), (e) => {
+      runtime.lastError = { message: e.message };
+      try { callback(); } finally { delete runtime.lastError; }
+    });
+  };
+  window.chrome = Object.assign(window.chrome || {}, { runtime });
+})();"#;
 const WEB_STORE: &str = "https://chromewebstore.google.com/category/extensions";
 /// Pages no extension may script, as in Chrome (and WebKit's web process falls over
 /// when one does to the Web Store's page).
@@ -914,6 +936,13 @@ impl Browser {
         if private {
             return;
         }
+        // Pages an extension lists in externally_connectable get chrome.runtime.sendMessage to it;
+        // no other page gets a `chrome` that would tell it this is Chrome.
+        let listed: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled).flat_map(|e| strings(&e.manifest["externally_connectable"]["matches"])).filter_map(|p| webkit_pattern(&p)).collect();
+        if !listed.is_empty() {
+            let allow: Vec<&str> = listed.iter().map(String::as_str).collect();
+            content.add_script(&webkit::UserScript::new(&EXTERNAL.replace("HANDLER", PAGE_HANDLER), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, &allow, &[]));
+        }
         let exts: Vec<(String, Vec<Value>, String, Vec<Value>, Option<webkit::UserContentFilter>)> = self
             .exts
             .borrow()
@@ -1123,6 +1152,9 @@ impl Browser {
             reply.return_value(&javascriptcore::Value::new_string(&js, Some(&text)));
         });
         let Ok(said) = serde_json::from_str::<Value>(&value.to_str()) else { return answer(Err("unreadable call".into())) };
+        if let (None, "external.sendMessage", Ctx::Page(view, Some(page))) = (from, said["call"].as_str().unwrap_or(""), &ctx) {
+            return self.ext_external(view, page, &said["args"], answer);
+        }
         // An extension's own page says who it is by its token; a content script by its world.
         let id = match from {
             Some(id) => Some(id.to_string()),
@@ -1135,6 +1167,22 @@ impl Browser {
         let call = said["call"].as_str().unwrap_or("").to_string();
         let args = said["args"].as_array().cloned().unwrap_or_default();
         self.ext_call(&id, ctx, &call, args, answer);
+    }
+
+    /// A website's chrome.runtime.sendMessage(extensionId, message) (the Mac's ExtensionExternal):
+    /// heard by the extension's runtime.onMessageExternal only if its externally_connectable lists
+    /// the tab's address, which Search reads from the tab itself; anything else fails as in Chrome.
+    fn ext_external(self: &Rc<Self>, view: &webkit::WebView, page: &adw::TabPage, args: &Value, answer: Reply) {
+        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        let id = args[0].as_str().unwrap_or("").to_string();
+        let listed = self.ext(&id, |e| e.info.enabled && strings(&e.manifest["externally_connectable"]["matches"]).iter().any(|m| matches(m, &url))).unwrap_or(false);
+        if !listed || !(url.starts_with("https://") || url.starts_with("http://")) {
+            return answer(Err("Could not establish connection. Receiving end does not exist.".into()));
+        }
+        let mut sender = self.sender(&id, &Ctx::Content(page.clone()));
+        sender.as_object_mut().map(|s| s.remove("id"));
+        let message = json!({"event": "runtime.onMessage", "args": [args[1].clone(), sender], "as": "runtime.onMessageExternal"});
+        self.ext_ask(self.ext_places(&id, false), message, move |reply| answer(Ok(reply.unwrap_or(Value::Null))));
     }
 
     /// Everything of an extension's that hears its events: background and pages, and
@@ -1257,7 +1305,10 @@ impl Browser {
             Ctx::Content(page) => {
                 let tab = self.tab_info(page);
                 let url = tab["url"].clone();
-                let origin = url.as_str().and_then(|u| glib::Uri::parse(u, glib::UriFlags::NONE).ok()).map(|u| format!("{}://{}", u.scheme(), u.host().unwrap_or_default())).unwrap_or_default();
+                let origin = url.as_str().and_then(|u| glib::Uri::parse(u, glib::UriFlags::NONE).ok()).map(|u| match u.port() {
+                    -1 => format!("{}://{}", u.scheme(), u.host().unwrap_or_default()),
+                    port => format!("{}://{}:{port}", u.scheme(), u.host().unwrap_or_default()),
+                }).unwrap_or_default();
                 json!({"id": id, "url": url, "tab": tab, "frameId": 0, "origin": origin, "documentId": "", "documentLifecycle": "active"})
             }
             Ctx::Page(view, page) => {
