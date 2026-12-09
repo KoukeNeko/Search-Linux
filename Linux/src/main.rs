@@ -8,6 +8,7 @@ mod extensions;
 mod extras;
 mod filters;
 mod home;
+mod omni;
 mod passwords;
 mod prefs;
 mod secrets;
@@ -112,8 +113,8 @@ struct Browser {
     store_banner: adw::Banner,
 
     /// Split View (split.rs): the two tabs side by side, and whether the right one has the keyboard.
-    pair: RefCell<Option<(adw::TabPage, adw::TabPage)>>,
-    right_focus: Cell<bool>,
+    pair: RefCell<Vec<adw::TabPage>>,
+    focus: Cell<usize>,
     /// The right side was picked from the list: the left tab is shown with it in front.
     redirect: Cell<bool>,
     // Spaces (spaces.rs) and the Bookmarks menu's list (bookmarks.rs).
@@ -124,6 +125,11 @@ struct Browser {
     /// Bookmarks under the tabs (home.rs), and your own CSS per site (extras.rs).
     marks_bar: gtk::Box,
     site_styles: RefCell<HashMap<String, String>>,
+    /// The site the field searches after its name and Tab (omni.rs), and which typing the engine's answer is for.
+    site_search: RefCell<Option<(String, String)>>,
+    suggest_gen: Cell<u32>,
+    /// "Wi-Fi sign-in required" (extras.rs).
+    portal_banner: adw::Banner,
 }
 
 fn icon_button(icon: &str, tip: &str, action: &str) -> gtk::Button {
@@ -239,6 +245,8 @@ impl Browser {
         bars.add_top_bar(&find_bar);
         bars.add_top_bar(&hide_banner);
         bars.add_top_bar(&store_banner);
+        let portal_banner = adw::Banner::builder().title("Wi-Fi sign-in required").button_label("Open Login Page").build();
+        bars.add_top_bar(&portal_banner);
         bars.set_content(Some(&beside));
 
         // Tabs down the left.
@@ -333,7 +341,7 @@ impl Browser {
             side_panel,
             store_banner,
             pair: RefCell::default(),
-            right_focus: Cell::new(false),
+            focus: Cell::new(0),
             redirect: Cell::new(false),
             spaces: RefCell::new({
                 let mut spaces: store::Spaces = store::read("spaces.json");
@@ -348,6 +356,9 @@ impl Browser {
             marks_menu,
             marks_bar,
             site_styles: RefCell::new(store::read("styles.json")),
+            site_search: RefCell::default(),
+            suggest_gen: Cell::new(0),
+            portal_banner,
         });
         browser.connect();
         browser.actions(app);
@@ -366,6 +377,9 @@ impl Browser {
         let b = browser.clone();
         glib::timeout_add_seconds_local_once(10, move || b.update_filter_lists(false));
         browser.watch_sleep();
+        browser.watch_portal();
+        let b = browser.clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| b.restyle());
         browser
     }
 
@@ -382,8 +396,9 @@ impl Browser {
     /// The tab in front; in Split View, the side with the keyboard.
     fn current(&self) -> Option<adw::TabPage> {
         let page = self.tabs.selected_page()?;
-        match &*self.pair.borrow() {
-            Some((left, right)) if left == &page && self.right_focus.get() => Some(right.clone()),
+        let pages = self.pair.borrow();
+        match pages.get(self.focus.get()) {
+            Some(focused) if pages[0] == page => Some(focused.clone()),
             _ => Some(page),
         }
     }
@@ -509,6 +524,7 @@ impl Browser {
         self.ext_attach(&content, page, private);
         self.add_logins(&content, private);
         self.style(&content);
+        self.dusk_test(&content);
         self.retry_dns(&view);
         view.set_zoom_level(self.settings.borrow().zoom);
         let (b, p) = (self.clone(), page.clone());
@@ -661,17 +677,17 @@ impl Browser {
         if self.restoring.get() {
             return;
         }
-        // In Split View, either side picked shows the two, with that side in front.
-        let pair = self.pair.borrow().clone();
-        if let (Some((left, right)), Some(picked)) = (pair, self.tabs.selected_page()) {
-            if picked == right {
-                self.right_focus.set(true);
+        // In Split View, any side picked shows them all, with that side in front.
+        let pages = self.pair.borrow().clone();
+        if let (Some(at), Some(picked)) = (self.tabs.selected_page().and_then(|p| pages.iter().position(|s| *s == p)), self.tabs.selected_page()) {
+            if at > 0 {
+                self.focus.set(at);
                 self.redirect.set(true);
-                self.tabs.set_selected_page(&left);
+                self.tabs.set_selected_page(&pages[0]);
                 return;
             }
-            if picked == left && !self.redirect.replace(false) {
-                self.right_focus.set(false);
+            if picked == pages[0] && !self.redirect.replace(false) {
+                self.focus.set(0);
             }
         }
         let Some(page) = self.current() else { return };
@@ -751,6 +767,7 @@ impl Browser {
         if !always && self.field.has_focus() {
             return;
         }
+        self.site_off();
         self.fill(&address::editable(&self.current_url()));
         self.suggestions.popdown();
     }
@@ -776,10 +793,21 @@ impl Browser {
         if typed.is_empty() {
             return;
         }
+        // A command's line under the field, or its words typed.
+        let ran = match typed.strip_prefix("command:") {
+            Some(action) => {
+                ActionGroupExt::activate_action(&self.window, action, None);
+                Some(String::new())
+            }
+            None => self.omni_go(typed),
+        };
+        if ran.as_ref().is_some_and(String::is_empty) {
+            self.suggestions.popdown();
+            return self.show_address(true);
+        }
         let file = typed.strip_prefix("~/").map(|rest| glib::home_dir().join(rest)).or_else(|| typed.starts_with('/').then(|| PathBuf::from(typed)));
-        let url = file
-            .filter(|path| path.is_file())
-            .and_then(|path| glib::filename_to_uri(path, None).ok().map(String::from))
+        let url = ran
+            .or_else(|| file.filter(|path| path.is_file()).and_then(|path| glib::filename_to_uri(path, None).ok().map(String::from)))
             .or_else(|| address::keyword(typed, &self.settings.borrow().keywords))
             .or_else(|| address::url(typed))
             .unwrap_or_else(|| address::search(typed, &self.settings.borrow().engine));
@@ -836,16 +864,18 @@ impl Browser {
         }
         let text = self.field.text().to_string();
         let before = self.typed.replace(text.clone());
-        let found = if text.trim().is_empty() { Vec::new() } else { self.matches(text.trim()) };
+        let mut found = if text.trim().is_empty() { Vec::new() } else { self.matches(text.trim()) };
+        if !text.trim().is_empty() {
+            self.omni_rows(&text, &mut found);
+        }
         while let Some(row) = self.suggestion_list.row_at_index(0) {
             self.suggestion_list.remove(&row);
         }
         for (title, url) in &found {
-            let line = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).margin_top(8).margin_bottom(8).margin_start(12).margin_end(12).build();
-            line.append(&gtk::Label::builder().label(if title.is_empty() { url } else { title }).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build());
-            line.append(&gtk::Label::builder().label(address::editable(url)).css_classes(["dim-label"]).ellipsize(pango::EllipsizeMode::Middle).max_width_chars(36).build());
-            self.suggestion_list.append(&gtk::ListBoxRow::builder().child(&line).can_focus(false).build());
+            let detail = if url.starts_with("command:") { "Command".to_string() } else { address::editable(url) };
+            self.suggestion_row(if title.is_empty() { url } else { title }, &detail);
         }
+        self.ask_engine(&text);
         self.suggested.replace(found.iter().map(|f| f.1.clone()).collect());
         if found.is_empty() {
             self.suggestions.popdown();
@@ -1410,7 +1440,7 @@ impl Browser {
             // Pinned tabs stay until they are unpinned, as in the tab bar.
             let closes = !page.is_pinned();
             if closes && b.in_pair(page) {
-                b.unsplit();
+                b.leave_split(page);
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
@@ -1546,6 +1576,11 @@ impl Browser {
                     let next = if key == gdk::Key::Down { at + 1 } else { at - 1 };
                     // Past either end is back in the field, with nothing chosen.
                     b.suggestion_list.select_row(b.suggestion_list.row_at_index(next).filter(|_| next < count).as_ref());
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Tab if b.site_tab() => glib::Propagation::Stop,
+                gdk::Key::BackSpace if b.field.text().is_empty() && b.site_search.borrow().is_some() => {
+                    b.site_off();
                     glib::Propagation::Stop
                 }
                 gdk::Key::Escape => {
@@ -1758,6 +1793,7 @@ impl Browser {
         action!("shield", none, true, |b| b.toggle_shield());
         action!("dusk", ["<Ctrl><Shift>k"], false, |b| b.toggle_dusk());
         action!("site-style", none, |b| b.edit_site_style());
+        action!("archive", none, |b| b.show_archive());
         action!("bookmarks-bar", none, self.settings.borrow().bookmarks_bar, |b| {
             let on = {
                 let mut settings = b.settings.borrow_mut();
@@ -2104,7 +2140,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     ]);
     bookmarks.append_section(None, marks);
     bar.append_submenu(Some("Bookmarks"), &bookmarks);
-    bar.append_submenu(Some("History"), &menu(&[&[("Show History…", "win.history"), ("Downloads…", "win.downloads")], &[("Clear History…", "win.clear-history"), ("Clear Browsing Data…", "win.clear-data")]]));
+    bar.append_submenu(Some("History"), &menu(&[&[("Show History…", "win.history"), ("Archived Tabs…", "win.archive"), ("Downloads…", "win.downloads")], &[("Clear History…", "win.clear-history"), ("Clear Browsing Data…", "win.clear-data")]]));
     bar.append_submenu(Some("Extensions"), &menu(&[&[("Manage Extensions…", "win.extensions")], &[("Chrome Web Store", "win.web-store"), ("Load Unpacked…", "win.load-unpacked")]]));
     bar
 }

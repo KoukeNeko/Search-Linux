@@ -11,8 +11,31 @@ use webkit::prelude::*;
 const JSON_VIEW: &str = include_str!("json.js");
 
 /// Dark for a page drawn light: everything turned over, pictures turned back.
-const DUSK: &str = "html{filter:invert(.92) hue-rotate(180deg)!important;background:#fff!important}\
-img,video,picture,canvas,iframe,embed,object,svg image,[style*=\"background-image\"]{filter:invert(1) hue-rotate(180deg)!important}";
+/// Not on a page already dark: DUSK_TEST marks those first.
+const DUSK: &str = "html:not([data-search-dark]){filter:invert(1) hue-rotate(180deg) contrast(.85)!important;background:#fff}\
+html:not([data-search-dark]) :is(img,video,picture,canvas,iframe,embed,object,svg image,[style*=\"background-image\"]){filter:contrast(1.1765) hue-rotate(180deg) invert(1)!important}";
+
+/// The Mac app's test (Dusk.swift): the first solid background under nine points of the page;
+/// most of them dark (linear luminance under .35), the page is dark already. Only where Dusk is on.
+const DUSK_TEST: &str = r#"(() => {
+  const html = document.documentElement;
+  if (!html || !/invert/.test(getComputedStyle(html).filter)) return;
+  const lin = c => (c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  const solid = el => {
+    for (; el; el = el.parentElement) {
+      const m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+      if (m && (m[3] === undefined || +m[3] >= 0.5)) return m.map(Number);
+    }
+    return null;
+  };
+  const scheme = /dark/.test(getComputedStyle(html).colorScheme) ? [0, 0, 0] : [255, 255, 255];
+  let dark = 0;
+  for (const fx of [1/6, 1/2, 5/6]) for (const fy of [1/6, 1/2, 5/6]) {
+    const c = solid(document.elementFromPoint(innerWidth * fx, innerHeight * fy)) || solid(document.body) || scheme;
+    if (0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]) <= 0.35) dark++;
+  }
+  html.toggleAttribute("data-search-dark", dark >= 5);
+})()"#;
 
 /// (id, name, compose address with %s for the whole mailto: link).
 pub const WEBMAIL: [(&str, &str, &str); 4] = [
@@ -29,12 +52,20 @@ impl Browser {
             let allow = [format!("*://{site}/*"), format!("*://*.{site}/*")];
             webkit::UserStyleSheet::new(css, webkit::UserContentInjectedFrames::TopFrame, webkit::UserStyleLevel::User, &[&allow[0], &allow[1]], &[])
         };
-        for site in &self.settings.borrow().dusk {
-            content.add_style_sheet(&sheet(site, DUSK));
+        // As on the Mac, only while the desktop is dark: a light page in a light desktop is as meant.
+        if adw::StyleManager::default().is_dark() {
+            for site in &self.settings.borrow().dusk {
+                content.add_style_sheet(&sheet(site, DUSK));
+            }
         }
         for (site, css) in self.site_styles.borrow().iter().filter(|(_, css)| !css.trim().is_empty()) {
             content.add_style_sheet(&sheet(site, css));
         }
+    }
+
+    /// Once per page's content: the test that keeps Dusk off pages already dark.
+    pub fn dusk_test(&self, content: &webkit::UserContentManager) {
+        content.add_script(&webkit::UserScript::for_world(DUSK_TEST, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]));
     }
 
     /// Every open page's styles again, after one changed.
@@ -94,10 +125,11 @@ impl Browser {
             let minutes = b.settings.borrow().sleep_after;
             let now = store::now();
             // The tabs being looked at are seen now.
-            let front: Vec<adw::TabPage> = b.current().into_iter().chain(b.pair.borrow().clone().into_iter().flat_map(|(l, r)| [l, r])).collect();
+            let front: Vec<adw::TabPage> = b.current().into_iter().chain(b.pair.borrow().clone()).collect();
             for page in &front {
                 b.tab(page, |t| t.seen = now);
             }
+            b.close_idle(&front, now);
             if minutes > 0 {
                 let idle: Vec<adw::TabPage> = b
                     .state
@@ -112,6 +144,82 @@ impl Browser {
             }
             glib::ControlFlow::Continue
         });
+    }
+
+    /// A Wi-Fi network that wants a sign-in first (CaptivePortal.swift): NetworkManager already
+    /// asks the internet each time the network changes, and GIO says what it found.
+    pub fn watch_portal(self: &Rc<Self>) {
+        let monitor = gio::NetworkMonitor::default();
+        let b = Rc::downgrade(self);
+        let check = move |monitor: &gio::NetworkMonitor| {
+            let Some(b) = b.upgrade() else { return };
+            let portal = b.settings.borrow().captive_portal && monitor.connectivity() == gio::NetworkConnectivity::Portal;
+            b.portal_banner.set_revealed(portal);
+        };
+        check(&monitor);
+        let again = check.clone();
+        monitor.connect_connectivity_notify(move |m| again(m));
+        monitor.connect_network_changed(move |m, _| check(m));
+        let b = self.clone();
+        // Any plain http address: the network answers it with its sign-in page.
+        self.portal_banner.connect_button_clicked(move |banner| {
+            banner.set_revealed(false);
+            b.new_tab("http://captive.apple.com/", false);
+        });
+    }
+
+    /// Tabs left alone for longer than Settings says close by themselves, into the archive (Closing.swift).
+    /// Never the ones in front, pinned, renamed, private, blank, or playing sound.
+    fn close_idle(&self, front: &[adw::TabPage], now: u64) {
+        let hours = u64::from(self.settings.borrow().close_after);
+        if hours == 0 {
+            return;
+        }
+        let gone: Vec<(adw::TabPage, String)> = self
+            .state
+            .borrow()
+            .iter()
+            .filter(|(p, t)| !front.contains(p) && !p.is_pinned() && !t.named && !t.private && !t.url.is_empty() && now.saturating_sub(t.seen) > hours * 3600)
+            .filter(|(_, t)| t.view.as_ref().is_none_or(|v| !v.is_playing_audio()))
+            .map(|(p, t)| (p.clone(), t.url.clone()))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut archive: Vec<store::Archived> = store::read("archive.json");
+        for (page, url) in &gone {
+            archive.insert(0, store::Archived { url: url.clone(), title: page.title().into(), closed: now });
+        }
+        // Thirty days, five hundred at most, as on the Mac.
+        archive.retain(|a| now.saturating_sub(a.closed) < 30 * 86_400);
+        archive.truncate(500);
+        store::write("archive.json", &archive);
+        for (page, _) in gone {
+            self.tabs.close_page(&page);
+        }
+    }
+
+    /// History → Archived Tabs: what Search closed by itself; a click opens it again.
+    pub fn show_archive(self: &Rc<Self>) {
+        self.panel(
+            "Archived Tabs",
+            "Tabs Search closes by itself show here for 30 days. Turn that on in Settings.",
+            |_| {
+                let archive: Vec<store::Archived> = store::read("archive.json");
+                archive.iter().map(|a| crate::Item { title: if a.title.is_empty() { a.url.clone() } else { a.title.clone() }, subtitle: address::editable(&a.url), key: a.url.clone() }).collect()
+            },
+            |b, url| {
+                let mut archive: Vec<store::Archived> = store::read("archive.json");
+                archive.retain(|a| a.url != url);
+                store::write("archive.json", &archive);
+                b.open(url);
+            },
+            Some(Rc::new(|_: &Rc<Browser>, url: &str| {
+                let mut archive: Vec<store::Archived> = store::read("archive.json");
+                archive.retain(|a| a.url != url);
+                store::write("archive.json", &archive);
+            })),
+        );
     }
 
     /// A page whose site's name didn't resolve is tried again twice, as the network may just be waking.

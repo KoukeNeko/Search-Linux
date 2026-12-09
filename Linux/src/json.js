@@ -42,5 +42,7 @@
   const bar = el("div", "j-bar");
   bar.append(toggle);
   document.head.append(style);
+  // It follows the desktop's light or dark itself: Dusk leaves it alone.
+  document.documentElement.setAttribute("data-search-dark", "");
   document.body.replaceChildren(bar, tree, raw);
 })();

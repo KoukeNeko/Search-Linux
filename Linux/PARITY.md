@@ -14,24 +14,25 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | Mac | Linux |
 |---|---|
 | `Omnibox`, `Address`, `History`, `Fuzzy`, `Engine` | Here: one field, places or words, completion from history and bookmarks (typo-tolerant matching: not yet), eight engines. Custom engine templates: not yet. |
-| `AddressCommands` (menu commands typed in the field) | Not yet. |
+| `AddressCommands` (menu commands typed in the field) | Here, the exact words (settings, new tab, private tab, new space, bookmarks, history, downloads, passwords, sidebar), offered as the first line while typing; Settings can turn it off. Fuzzy matching of every menu item: not yet. |
 | `Keyword` (`yt cats`) | Here: Settings → General → Keywords. A word, then an `https` address with `%s`. |
-| `SiteSearch` (Tab to search a site), `EngineSuggest` | Not yet. |
+| `SiteSearch` (Tab to search a site) | Here: the Mac's sixteen sites and their aliases (`yt`, `gh`, `wiki`…) and your keywords; type a name, Tab, then what to search. Sites learned from their OpenSearch files: not yet. |
+| `EngineSuggest` | Here: the same eight endpoints, off until turned on in Settings, never in a private tab, never for an address, an email or what looks like a secret, no cookies, no redirects. |
 | `AddressLine`, `AtRest`, `AtRestLine`, `SiteCard` | Here, differently: the field always shows the address; there is no site card. |
 | `Side`, `TabBar`, `Fold`, `Toolbar`, `Tab`, `Session`, `Sleep` | Here: tabs down the left or across the top, folded away with `Ctrl+S`, last session back and asleep until clicked, put to sleep by hand, and by themselves after an hour not looked at (Settings; tabs playing sound and those in front stay awake). |
 | `Pins`, `PinIconHome` | Here: pinned tabs. |
 | `PinFolders`, `PinFolderViews`, `PinDrop`, `FolderPeek`, `MovePicked`, `LiveFolders` | Not yet. |
-| `Split`, `SplitView`, `SplitControls`, `SplitTabItem`, `PaneStage`, `MergeHint` | Here, for two tabs side by side (`split.rs`). Three or four, and dropping a tab on another to split: not yet. |
+| `Split`, `SplitView`, `SplitControls`, `SplitTabItem`, `PaneStage`, `MergeHint` | Here, two to four tabs side by side (`split.rs`): Show Beside This Tab adds one while there is room. One above the other, and dropping a tab on another to split: not yet. |
 | `Spaces`, `SpaceSwipe`, `SpaceWheel`, `SpaceGradient`, `WashMix`, `SpacesSpread`, `SpacesExport`, `SpaceRoutes`, `LinkChooser`, `LinkChooserPanel` | Here: named spaces with their own tabs, `Ctrl+Alt+1`–`9` (`spaces.rs`). Each space's own cookies, colours, swiping between them, routing links to a space: not yet. |
 | `Profiles`, `OneWindow`, `Windows`, `Twins`, `Little`, `PeekBeyond`, `ColumnCarry` | Not yet: one window, one profile. |
 | `TabSwitcher`, `TabJumps`, `TabShortcutHint` | Here, differently: `Ctrl+K` lists tabs by name; `Ctrl+1`–`9` jump. |
-| `Closing`, `Archive` | Not yet. |
+| `Closing`, `Archive` | Here: Settings → Close tabs left alone (12 hours to 30 days), into History → Archived Tabs for 30 days. Differently: the clock starts again when Search opens. |
 | `PinPreview`, `TabMemory`, `UnreadBadge`, `TabLift`, `TabOffers`, `ColumnMenu`, `SideIcons`, `IconBackdrop`, `LiquidTab`, `Glass`, `WindowCorners`, `Lights`, `WindowTitle` | Not yet, or the desktop's own job (window corners, buttons and title are libadwaita's). |
 | `Peek` | Not yet. |
 | `Launcher`, `HotKey` | Not possible as such: a global hotkey is the desktop's to give. |
 | `Stage`, `Stuck`, `DNSRetry`, `LoadTurns`, `KeptScroll`, `FrameZoom` | Here, differently: a page whose process ends is loaded again; WebKitGTK handles the rest itself. A site whose name didn't resolve is tried twice more, 2 and 4 seconds later. |
 | `HomeGrid`, `HomeTiles` | Here, differently: a new tab shows your eight most visited sites as tiles. |
-| `HomeTheme`, `ThemesPage` | Not yet. |
+| `HomeTheme`, `ThemesPage` | Here, differently: the Mac's five gradients behind a new tab, dimmed in a dark desktop (Settings → New tab background). Solid colours, your own picture and intensity: not yet. |
 | `InternalPages` (`search://` pages) | Here, differently: Settings, history and the rest are windows, not tabs. |
 
 ## Pages
@@ -43,16 +44,16 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Curtain`, `Hidden` | Here: hide anything, for good, per site. |
 | `Reader`, `Markdown` | Here: reading mode (a smaller article finder). |
 | `Find` | Here. |
-| `Dusk`, `SiteStyles` | Here, differently: View → Dark Pages on This Site (`Ctrl+Shift+K`) turns a light site dark with an invert filter, pictures turned back; View → Style This Site… keeps CSS of your own per site. |
+| `Dusk`, `SiteStyles` | Here, differently: View → Dark Pages on This Site (`Ctrl+Shift+K`) turns a light site dark with the Mac's fallback filter, pictures turned back, only while the desktop is dark and never on a page already dark (the Mac's nine-point test); View → Style This Site… keeps CSS of your own per site. |
 | `DuskColours` | Not yet: Dusk inverts rather than repainting colour by colour. |
-| `Translate`, `TidyTitles` | Not possible: Apple's on-device models. |
+| `Translate`, `TidyTitles` | Not possible as on the Mac: Apple's on-device Translation framework, and Linux has no system translator. Sending pages to a web translator would break the Mac's “nothing is sent anywhere”. |
 | `DataPages` | Here: JSON is shown as a tree to fold, with Raw to see it as sent. |
 | `LocalText`, `ImageBackdrop`, `ImageMenu`, `GoToSelection` | Not yet. |
 | `PDFUnclip`, `Snap` | Here, differently: Print to PDF, and Save Page As `.mhtml`. Screenshots of an area: not yet. |
 | `StatusLine` | Here: where a link goes, in the page's corner. |
 | `Dialogs`, `HTTPAuthentication`, `ClientCertificates` | Here, differently: WebKitGTK's own alert, file and sign-in dialogs. |
 | `Notifications`, `SiteLocation`, `PageQuestions`, `CaptureSign`, `PointerLock` | Here, differently: WebKitGTK asks for permissions itself; no per-tab camera indicator. |
-| `Float`, `NativePiP`, `MeetPiP` | Not yet. |
+| `Float`, `NativePiP`, `MeetPiP` | Not possible as on the Mac: WebKitGTK has no picture-in-picture, and on Wayland a window can't keep itself above other programs or move itself. A floating window inside Search: not yet. |
 | `Player`, `MediaKeys`, `VideoKeys`, `LiveRate` | Here, differently: `Ctrl+Shift+M` mutes; media keys are the desktop's (MPRIS through WebKitGTK). |
 | `FullScreenEscape`, `FullScreenLights`, `FullScreenReturn`, `FullScreenReveal`, `FullScreenTitle`, `FullScreenTransition` | Here, differently: `F11`, and a video in full screen takes the window. |
 | `Swipe`, `WheelGlide`, `AutoScroll`, `Scrollbars`, `ModernKeys` | Here, differently: WebKitGTK's back/forward gesture and GTK's scrolling. Middle-click autoscroll, single-key shortcuts: not yet. |
@@ -60,7 +61,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Substitutions`, `CompositionReturn`, `KeyLayout`, `SecureInput` | Here, differently: GTK's input methods; shortcuts already work on any layout. |
 | `CleanLink` | Here: Edit › Copy Clean Link. |
 | `Privacy`, `SessionCookies`, `Proxy` | Here, differently: third-party cookies blocked, WebKit's tracking prevention on, the desktop's proxy. Global Privacy Control, a proxy of Search's own: not yet. |
-| `CaptivePortal`, `CaptivePortalBar` | Not yet (NetworkManager knows; WebKitGTK doesn't). |
+| `CaptivePortal`, `CaptivePortalBar` | Here, differently: off at first as on the Mac; turned on, a bar says “Wi-Fi sign-in required” when NetworkManager (through GIO) finds a portal, and opens the login page. |
 | `Inspector`, `DevMode` | Here: WebKit's Web Inspector, `Ctrl+Shift+I`. |
 | `DevToolsPackages`, and `Sources/DevToolsFull`, `DevToolsLite`, `DevToolsShared`, `SearchPluginAPI` | Not possible as such: the packages are macOS bundles. WebKit's Web Inspector covers Elements, Console, Sources, Network, Storage and Timelines. |
 | `UserScripts` | Here, differently: extensions' `userScripts`; no userscript manager of Search's own. |
@@ -103,4 +104,4 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Links`, `AppSites`, `Webmail` | Here, differently: Search can be the default browser; links to other apps go to the desktop. `mailto:` links open in Gmail, Outlook or Fastmail when chosen in Settings. |
 | `Sharing`, `Scripting` | Not possible as such (macOS Share sheet, AppleScript). |
 | `Updater`, `UpdateNotice`, `WhatsNew`, `Welcome`, `About`, `OptIn`, `IPhoneAsk` | Here, differently: About; updates come from the package. |
-| `AI`, `AIAssist`, `AIClient`, `AIEngine`, `AIPage`, `AISignIn` | Not yet. |
+| `AI`, `AIAssist`, `AIClient`, `AIEngine`, `AIPage`, `AISignIn` | Not shipped on the Mac either: `AI.shipped = false` hides all of it there (“held back from 1.0.5”). Left out until the Mac ships it. |

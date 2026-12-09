@@ -172,8 +172,31 @@ impl Browser {
                 b.save_settings();
             }
         });
-        general.add(&group("Search", &[engine.upcast_ref(), keywords.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), sleep.upcast_ref(), bar.upcast_ref()]));
+        let suggest = self.switch("Search engine suggestions", "What you type goes to the engine as you type. Never in a private tab", s.suggest, |b, on| b.settings.borrow_mut().suggest = on);
+        let commands = self.switch("Commands in the field", "Typing “settings” or “history” and Return opens it", s.commands, |b, on| b.settings.borrow_mut().commands = on);
+        const CLOSING: [(u32, &str); 5] = [(0, "Never"), (12, "After 12 hours"), (24, "After a day"), (168, "After a week"), (720, "After 30 days")];
+        let names: Vec<&str> = CLOSING.iter().map(|c| c.1).collect();
+        let closing = adw::ComboRow::builder().title("Close tabs left alone").subtitle("Kept in History → Archived Tabs. Never pinned, renamed or private tabs").model(&gtk::StringList::new(&names)).build();
+        closing.set_selected(CLOSING.iter().position(|c| c.0 == s.close_after).unwrap_or(0) as u32);
+        let b = self.clone();
+        closing.connect_selected_notify(move |row| {
+            if let Some((hours, _)) = CLOSING.get(row.selected() as usize) {
+                b.settings.borrow_mut().close_after = *hours;
+                b.save_settings();
+            }
+        });
+        let names: Vec<&str> = crate::home::THEMES.iter().map(|t| t.1).collect();
+        let theme = adw::ComboRow::builder().title("New tab background").model(&gtk::StringList::new(&names)).build();
+        theme.set_selected(crate::home::THEMES.iter().position(|t| t.0 == s.home_theme).unwrap_or(0) as u32);
+        let b = self.clone();
+        theme.connect_selected_notify(move |row| {
+            if let Some((id, ..)) = crate::home::THEMES.get(row.selected() as usize) {
+                b.settings.borrow_mut().home_theme = id.to_string();
+                b.save_settings();
+            }
+        });
+        general.add(&group("Search", &[engine.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref()]));
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
 
         // Privacy.
@@ -186,10 +209,14 @@ impl Browser {
         });
         let cookies = self.switch("Block third-party cookies", "Sites can't follow you from one to another", !s.third_party_cookies, |b, on| b.settings.borrow_mut().third_party_cookies = !on);
         let offer = self.switch("Offer to save passwords", "Kept in your desktop's keyring", s.offer_passwords, |b, on| b.settings.borrow_mut().offer_passwords = on);
+        let portal = self.switch("Tell when Wi-Fi wants a sign-in", "From what NetworkManager finds", s.captive_portal, |b, on| {
+            b.settings.borrow_mut().captive_portal = on;
+            b.portal_banner.set_revealed(on && gio::NetworkMonitor::default().connectivity() == gio::NetworkConnectivity::Portal);
+        });
         let privacy = adw::PreferencesPage::builder().title("Privacy").icon_name("security-high-symbolic").build();
         let lists = self.open_row("Filter lists…", "AdBlock-style lists added to the built-in one", |b| b.edit_filter_lists());
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
-        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref()]));
+        privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), portal.upcast_ref()]));
         privacy.add(&group("Passwords", &[offer.upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref()]));
         privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 

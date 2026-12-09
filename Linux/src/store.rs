@@ -122,6 +122,24 @@ pub struct Settings {
     /// Where mailto: links go: empty for the desktop's mail program.
     pub webmail: String,
     pub bookmarks_bar: bool,
+    /// The search engine's suggestions under the field: what you type goes to it, so off at first.
+    pub suggest: bool,
+    /// Typing "settings", "history" and the like runs that command.
+    pub commands: bool,
+    /// Telling when a Wi-Fi network wants you to sign in first.
+    pub captive_portal: bool,
+    /// Hours before a tab left alone closes, kept in the archive; 0 never.
+    pub close_after: u32,
+    /// The new tab's background: empty, or a gradient's name (home.rs).
+    pub home_theme: String,
+}
+
+/// archive.json: tabs Search closed by itself, for 30 days.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Archived {
+    pub url: String,
+    pub title: String,
+    pub closed: u64,
 }
 
 impl Default for Settings {
@@ -148,6 +166,11 @@ impl Default for Settings {
             sleep_after: 60,
             webmail: String::new(),
             bookmarks_bar: false,
+            suggest: false,
+            commands: true,
+            captive_portal: false,
+            close_after: 0,
+            home_theme: String::new(),
         }
     }
 }
