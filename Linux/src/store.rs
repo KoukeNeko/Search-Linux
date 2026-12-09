@@ -409,6 +409,9 @@ pub struct Space {
     /// SpaceGradient); empty for the colour alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gradient: Vec<usize>,
+    /// Its stops as any colours, "#rrggbb", in `gradient`'s place when there are two or three.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gradient_colours: Vec<String>,
     /// The way the gradient runs, in degrees as CSS has them (0 up, 90 right); None the Mac's 135.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient_angle: Option<u16>,

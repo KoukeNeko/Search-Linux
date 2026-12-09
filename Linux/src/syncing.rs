@@ -133,6 +133,7 @@ fn merged_spaces(live: &BTreeMap<String, String>, local: &[store::Space], front:
                 space.name = v["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Space").into();
                 space.colour = (v["colour"].as_u64().unwrap_or(0) as usize).min(crate::spaces::COLOURS.len() - 1);
                 space.gradient = serde_json::from_value(v["gradient"].clone()).unwrap_or_default();
+                space.gradient_colours = serde_json::from_value(v["colours"].clone()).unwrap_or_default();
                 space.gradient_angle = v["angle"].as_u64().and_then(|a| u16::try_from(a % 360).ok());
                 space.grain = v["grain"].as_bool().unwrap_or(false);
                 space.sites = serde_json::from_value(v["sites"].clone()).unwrap_or_default();
@@ -287,7 +288,7 @@ impl Browser {
         let spaces = self.spaces.borrow();
         out.insert("order:spaces".into(), json!(spaces.list.iter().map(|s| &s.id).collect::<Vec<_>>()).to_string());
         for (i, space) in spaces.list.iter().enumerate() {
-            out.insert(format!("space:{}", space.id), json!({"name": space.name, "colour": space.colour, "gradient": space.gradient, "angle": space.gradient_angle, "grain": space.grain, "sites": space.sites}).to_string());
+            out.insert(format!("space:{}", space.id), json!({"name": space.name, "colour": space.colour, "gradient": space.gradient, "colours": space.gradient_colours, "angle": space.gradient_angle, "grain": space.grain, "sites": space.sites}).to_string());
             let tabs = if i == spaces.current { &now.tabs } else { &space.tabs };
             let mut homes: Vec<&str> = Vec::new();
             for pin in tabs.iter().filter(|t| t.pin.is_some()) {

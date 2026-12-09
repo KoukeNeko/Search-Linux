@@ -423,6 +423,7 @@ impl Browser {
         });
         browser.connect();
         browser.stop_sharing_button();
+        browser.follow_gradient();
         browser.actions(app);
         browser.apply_settings();
         browser.bookmarks_changed();

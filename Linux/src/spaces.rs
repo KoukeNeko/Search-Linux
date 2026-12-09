@@ -12,15 +12,31 @@ thread_local! {
     static WASH: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
     /// The gradient of the space in front, made again as it changes.
     static GRADIENT: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
+    /// Where each washed part sits in the window, for the gradient to run across it as one.
+    static PLACING: std::cell::OnceCell<(gtk::CssProvider, std::cell::RefCell<String>)> = const { std::cell::OnceCell::new() };
+}
+
+/// The gradient of each washed part, the column and the bars above the page, drawn the size of the
+/// whole window and moved by where the part is in it: one gradient across the window, as the
+/// Mac's. A grain's tile, the first layer, keeps its own size.
+fn placing_css(window: (f32, f32), parts: [(&str, (f32, f32)); 2], grain: bool) -> String {
+    let size = format!("{:.0}px {:.0}px", window.0, window.1);
+    parts
+        .iter()
+        .map(|(part, (x, y))| {
+            let at = format!("{:.0}px {:.0}px", -x, -y);
+            let (size, at) = if grain { (format!("auto, {size}"), format!("0 0, {at}")) } else { (size.clone(), at) };
+            format!("window.space-gradient {part} {{ background-size: {size}; background-position: {at}; }}\n")
+        })
+        .collect()
 }
 
 /// A space's gradient as CSS, at the plain wash's strength in light and dark, at `angle` and with
 /// the grain tile at `grain` over it; nothing unless two or three of its colours are real ones.
 /// Mixed in OKLab as the Mac's, each stop as coloured as its ends, so blue to orange doesn't go
 /// grey in the middle; twelve stops, close enough that GTK's blending between them doesn't show.
-// shortcut: drawn over the column and the bars each, where the Mac runs one across the window; the five colours, where the Mac's editor offers any.
-fn gradient_css(gradient: &[usize], angle: u16, grain: Option<&str>) -> String {
-    let colours: Vec<[f64; 3]> = gradient.iter().filter(|&&i| (1..COLOURS.len()).contains(&i)).take(3).map(|&i| oklab(COLOURS[i].1)).collect();
+fn gradient_css(gradient: &[(u8, u8, u8)], angle: u16, grain: Option<&str>) -> String {
+    let colours: Vec<[f64; 3]> = gradient.iter().take(3).map(|&c| oklab(c)).collect();
     if colours.len() < 2 {
         return String::new();
     }
@@ -47,6 +63,22 @@ fn linear(c: f64) -> f64 {
 
 fn gamma(c: f64) -> f64 {
     if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// "#rrggbb" as its three channels.
+fn hex(colour: &str) -> Option<(u8, u8, u8)> {
+    let digits = colour.strip_prefix('#').filter(|d| d.len() == 6 && d.is_ascii())?;
+    let channel = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+    Some((channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// A space's gradient stops: its own colours where it has two or more, else those of the five it names.
+fn stops(space: &store::Space) -> Vec<(u8, u8, u8)> {
+    let own: Vec<(u8, u8, u8)> = space.gradient_colours.iter().filter_map(|c| hex(c)).collect();
+    if own.len() >= 2 {
+        return own;
+    }
+    space.gradient.iter().filter(|&&i| (1..COLOURS.len()).contains(&i)).map(|&i| COLOURS[i].1).collect()
 }
 
 /// sRGB to OKLab (Björn Ottosson's).
@@ -296,7 +328,7 @@ impl Browser {
         self.window.remove_css_class("space-gradient");
         self.window.remove_css_class("space-gradient-dark");
         let dark = adw::StyleManager::default().is_dark();
-        let (colour, gradient, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or((0, vec![], None, false), |s| (s.colour, s.gradient.clone(), s.gradient_angle, s.grain));
+        let (colour, gradient, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map_or((0, vec![], None, false), |s| (s.colour, stops(s), s.gradient_angle, s.grain));
         let tile = grain.then(grain_tile).flatten();
         let css = gradient_css(&gradient, angle.unwrap_or(135), tile.as_deref());
         GRADIENT.with(|g| {
@@ -313,27 +345,85 @@ impl Browser {
             if dark {
                 self.window.add_css_class("space-gradient-dark");
             }
+            self.place_gradient();
         } else if (1..COLOURS.len()).contains(&colour) {
             let dark = if dark { "-dark" } else { "" };
             self.window.add_css_class(&format!("space-{colour}{dark}"));
         }
     }
 
+    /// The gradient's parts placed again, frame by frame while the window lays itself out (the
+    /// column slides in and out), until three frames go by without a change.
+    pub fn place_gradient(&self) {
+        if !self.window.has_css_class("space-gradient") {
+            return;
+        }
+        let grain = self.spaces.borrow().list.get(self.spaces.borrow().current).is_some_and(|s| s.grain);
+        let (side, bars) = (self.split.sidebar(), self.bars.clone().upcast::<gtk::Widget>());
+        let frames = std::cell::Cell::new(3);
+        self.window.add_tick_callback(move |window, _| {
+            let at = |part: Option<&gtk::Widget>| part.and_then(|p| p.compute_point(window, &gtk::graphene::Point::zero())).map_or((0.0, 0.0), |p| (p.x(), p.y()));
+            let css = placing_css((window.width() as f32, window.height() as f32), [(".space-side", at(side.as_ref())), (".space-bars > .top-bar", at(Some(&bars)))], grain);
+            PLACING.with(|placing| {
+                let (provider, loaded) = placing.get_or_init(|| {
+                    let provider = gtk::CssProvider::new();
+                    gtk::style_context_add_provider_for_display(&WidgetExt::display(window), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+                    (provider, std::cell::RefCell::default())
+                });
+                if *loaded.borrow() != css {
+                    provider.load_from_string(&css);
+                    loaded.replace(css);
+                    frames.set(3);
+                }
+            });
+            frames.set(frames.get() - 1);
+            if frames.get() == 0 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+
+    /// Places the gradient again whenever the window or its column changes size.
+    pub fn follow_gradient(self: &Rc<Self>) {
+        for property in ["default-width", "default-height", "maximized", "fullscreened"] {
+            let b = Rc::downgrade(self);
+            self.window.connect_notify_local(Some(property), move |_, _| {
+                if let Some(b) = b.upgrade() {
+                    b.place_gradient();
+                }
+            });
+        }
+        for property in ["show-sidebar", "collapsed", "sidebar-width-fraction"] {
+            let b = Rc::downgrade(self);
+            self.split.connect_notify_local(Some(property), move |_, _| {
+                if let Some(b) = b.upgrade() {
+                    b.place_gradient();
+                }
+            });
+        }
+    }
+
     /// Spaces › Colour › Gradient…: two or three colours washing the space in its colour's place.
     /// Removing it gives the space back its colour.
     pub fn edit_space_gradient(self: &Rc<Self>) {
-        let (now, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| (s.gradient.clone(), s.gradient_angle, s.grain)).unwrap_or_default();
-        let names: Vec<&str> = COLOURS.iter().map(|c| c.0).collect();
+        let (now, angle, grain) = self.spaces.borrow().list.get(self.spaces.borrow().current).map(|s| (stops(s), s.gradient_angle, s.grain)).unwrap_or_default();
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
-        // First and second from the colours; the third may be none.
-        let rows: Vec<adw::ComboRow> = ["From", "Through", "To"]
+        // Any colours, as the Mac's editor offers: the first two, and a third when ticked.
+        let picker = gtk::ColorDialog::builder().with_alpha(false).title("Gradient Colour").build();
+        let rows: Vec<(gtk::ColorDialogButton, Option<gtk::CheckButton>)> = ["From", "To", "Then"]
             .iter()
             .enumerate()
             .map(|(n, title)| {
-                let row = adw::ComboRow::builder().title(*title).model(&gtk::StringList::new(&names)).build();
-                row.set_selected(now.get(n).copied().unwrap_or(if n < 2 { n + 1 } else { 0 }) as u32);
+                let (r, g, b) = now.get(n).copied().unwrap_or(COLOURS[[1, 3, 5][n]].1);
+                let button = gtk::ColorDialogButton::builder().dialog(&picker).valign(gtk::Align::Center).build();
+                button.set_rgba(&gtk::gdk::RGBA::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0));
+                let row = adw::ActionRow::builder().title(*title).build();
+                let third = (n == 2).then(|| gtk::CheckButton::builder().active(now.len() > 2).valign(gtk::Align::Center).build());
+                if let Some(third) = &third {
+                    row.add_prefix(third);
+                    third.bind_property("active", &button, "sensitive").sync_create().build();
+                }
+                row.add_suffix(&button);
                 list.append(&row);
-                row
+                (button, third)
             })
             .collect();
         let turn = adw::SpinRow::with_range(0.0, 345.0, 15.0);
@@ -343,7 +433,7 @@ impl Browser {
         list.append(&turn);
         let speckled = adw::SwitchRow::builder().title("Grain").active(grain).build();
         list.append(&speckled);
-        let dialog = adw::AlertDialog::builder().heading("Gradient").body("Two or three colours across the space, in its colour's place. None for the last makes it two.").extra_child(&list).build();
+        let dialog = adw::AlertDialog::builder().heading("Gradient").body("Two or three colours across the space, in its colour's place.").extra_child(&list).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove"), ("apply", "Apply")]);
         dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
         dialog.set_response_enabled("remove", !now.is_empty());
@@ -351,19 +441,25 @@ impl Browser {
         dialog.set_close_response("cancel");
         let b = self.clone();
         dialog.connect_response(None, move |_, response| {
-            let gradient: Vec<usize> = match response {
-                "apply" => rows.iter().map(|r| r.selected() as usize).filter(|&i| i > 0).collect(),
+            let colours: Vec<String> = match response {
+                "apply" => rows
+                    .iter()
+                    .filter(|(_, third)| third.as_ref().is_none_or(gtk::CheckButton::is_active))
+                    .map(|(button, _)| {
+                        let c = button.rgba();
+                        let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        format!("#{:02x}{:02x}{:02x}", channel(c.red()), channel(c.green()), channel(c.blue()))
+                    })
+                    .collect(),
                 "remove" => vec![],
                 _ => return,
             };
-            if response == "apply" && gradient.len() < 2 {
-                return b.toast("A gradient needs two colours at least");
-            }
             {
                 let mut spaces = b.spaces.borrow_mut();
                 let current = spaces.current;
                 if let Some(space) = spaces.list.get_mut(current) {
-                    space.gradient = gradient;
+                    space.gradient = vec![];
+                    space.gradient_colours = colours;
                     space.gradient_angle = Some(turn.value() as u16).filter(|a| *a != 135);
                     space.grain = speckled.is_active();
                 }
@@ -566,14 +662,39 @@ mod tests {
 
     #[test]
     fn gradients() {
+        let [blue, green, orange, red] = [1, 2, 3, 4].map(|i| COLOURS[i].1);
         assert_eq!(gradient_css(&[], 135, None), "");
-        assert_eq!(gradient_css(&[1, 0, 9], 135, None), "", "one real colour is no gradient");
-        let css = gradient_css(&[1, 3], 90, None);
+        assert_eq!(gradient_css(&[blue], 135, None), "", "one colour is no gradient");
+        let css = gradient_css(&[blue, orange], 90, None);
         assert!(css.contains("linear-gradient(90deg, rgba(66,133,245,0.07) 0.0%, "), "{css}");
         assert!(css.contains("rgba(245,158,51,0.07) 100.0%)"), "{css}");
         assert!(css.contains("window.space-gradient.space-gradient-dark .space-side"));
-        assert_eq!(gradient_css(&[1, 2, 3, 4], 135, None).matches("rgba").count(), 24, "twelve stops, light and dark");
-        assert!(gradient_css(&[1, 3], 135, Some("/g.png")).contains("background-image: url(\"file:///g.png\"), linear-gradient(135deg"));
+        assert_eq!(gradient_css(&[blue, green, orange, red], 135, None).matches("rgba").count(), 24, "twelve stops, light and dark");
+        assert!(gradient_css(&[blue, orange], 135, Some("/g.png")).contains("background-image: url(\"file:///g.png\"), linear-gradient(135deg"));
+    }
+
+    #[test]
+    fn one_gradient_across() {
+        let css = placing_css((1200.0, 800.0), [(".space-side", (0.0, 0.0)), (".space-bars > .top-bar", (280.0, 0.0))], false);
+        assert!(css.contains("window.space-gradient .space-side { background-size: 1200px 800px; background-position: -0px -0px; }") || css.contains("background-position: 0px 0px"), "{css}");
+        assert!(css.contains(".space-bars > .top-bar { background-size: 1200px 800px; background-position: -280px -0px; }"), "{css}");
+        // The grain's tile keeps its size, and the gradient under it is placed.
+        assert!(placing_css((1200.0, 800.0), [(".a", (10.0, 20.0)), (".b", (0.0, 0.0))], true).contains(".a { background-size: auto, 1200px 800px; background-position: 0 0, -10px -20px; }"));
+    }
+
+    #[test]
+    fn any_colours() {
+        assert_eq!(hex("#1a2B3c"), Some((0x1a, 0x2b, 0x3c)));
+        assert_eq!(hex("1a2b3c"), None);
+        assert_eq!(hex("#1a2b"), None);
+        assert_eq!(hex("#ééé"), None);
+        // Its own colours where it has two, else the five's it names; an old file names only those.
+        let named = store::Space { gradient: vec![1, 0, 3], ..store::Space::default() };
+        assert_eq!(stops(&named), vec![COLOURS[1].1, COLOURS[3].1]);
+        let own = store::Space { gradient: vec![1, 3], gradient_colours: vec!["#102030".into(), "#ffffff".into()], ..store::Space::default() };
+        assert_eq!(stops(&own), vec![(16, 32, 48), (255, 255, 255)]);
+        let old: store::Space = serde_json::from_str(r#"{"name":"Work","gradient":[2,5]}"#).unwrap();
+        assert_eq!(stops(&old), vec![COLOURS[2].1, COLOURS[5].1]);
     }
 
     #[test]
