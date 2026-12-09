@@ -118,8 +118,9 @@ impl Browser {
         let Some((name, template)) = site(&self.field.text(), &self.settings.borrow().keywords) else { return false };
         self.fill("");
         self.field.set_placeholder_text(Some(&format!("Search {name}")));
-        self.field.set_primary_icon_name(Some("system-search-symbolic"));
-        self.field.set_primary_icon_tooltip_text(Some(&format!("Searching {name}; Backspace to stop")));
+        // A chip before the field, as the Mac's: a click on it, or Backspace, and the field is itself again.
+        self.site_chip.set_label(&name);
+        self.site_chip.set_visible(true);
         self.site_search.replace(Some((name, template)));
         self.suggestions.popdown();
         true
@@ -128,13 +129,14 @@ impl Browser {
     pub fn site_off(&self) {
         if self.site_search.take().is_some() {
             self.field.set_placeholder_text(Some("Search or enter address"));
-            self.field.set_primary_icon_name(None);
+            self.site_chip.set_visible(false);
         }
     }
 
     /// Where Return goes from the field, when not to an address or a search: a site's search, or a command.
     pub fn omni_go(&self, typed: &str) -> Option<String> {
-        if let Some((_, template)) = self.site_search.borrow().clone() {
+        let chosen = self.site_search.borrow().clone();
+        if let Some((_, template)) = chosen {
             self.site_off();
             return Some(template.replace("%s", &address::escape(typed.trim())));
         }
@@ -184,7 +186,7 @@ impl Browser {
             let b2 = b.clone();
             session.send_and_read_async(&message, glib::Priority::DEFAULT, crate::NO_CANCEL, move |got| {
                 let Ok(body) = got else { return };
-                if b2.suggest_gen.get() != generation || b2.field.text() != typed.as_str() || !b2.field.has_focus() {
+                if b2.suggest_gen.get() != generation || b2.field.text() != typed.as_str() {
                     return;
                 }
                 let words = suggestions(&typed, &body);

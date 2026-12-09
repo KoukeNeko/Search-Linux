@@ -28,7 +28,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `TabSwitcher`, `TabJumps`, `TabShortcutHint` | Here, differently: `Ctrl+K` lists tabs by name; `Ctrl+1`–`9` jump. |
 | `Closing`, `Archive` | Here: Settings → Close tabs left alone (12 hours to 30 days), into History → Archived Tabs for 30 days. Differently: the clock starts again when Search opens. |
 | `PinPreview`, `TabMemory`, `UnreadBadge`, `TabLift`, `TabOffers`, `ColumnMenu`, `SideIcons`, `IconBackdrop`, `LiquidTab`, `Glass`, `WindowCorners`, `Lights`, `WindowTitle` | Not yet, or the desktop's own job (window corners, buttons and title are libadwaita's). |
-| `Peek` | Not yet. |
+| `Peek` | Here, differently: a Shift-clicked link opens over the page (82% by 86% of the window, the page dimmed); Escape or the close button ends it, Open as Tab (`Ctrl+Return`) keeps it as a tab beside, loaded again there. Pinch to grow it, and peeks that stay with their tab: not yet. |
 | `Launcher`, `HotKey` | Not possible as such: a global hotkey is the desktop's to give. |
 | `Stage`, `Stuck`, `DNSRetry`, `LoadTurns`, `KeptScroll`, `FrameZoom` | Here, differently: a page whose process ends is loaded again; WebKitGTK handles the rest itself. A site whose name didn't resolve is tried twice more, 2 and 4 seconds later. |
 | `HomeGrid`, `HomeTiles` | Here, differently: a new tab shows your eight most visited sites as tiles. |

@@ -127,6 +127,7 @@ struct Browser {
     site_styles: RefCell<HashMap<String, String>>,
     /// The site the field searches after its name and Tab (omni.rs), and which typing the engine's answer is for.
     site_search: RefCell<Option<(String, String)>>,
+    site_chip: gtk::Button,
     suggest_gen: Cell<u32>,
     /// "Wi-Fi sign-in required" (extras.rs).
     portal_banner: adw::Banner,
@@ -196,7 +197,11 @@ impl Browser {
         header.pack_start(&icon_button("go-previous-symbolic", "Back", "win.back"));
         header.pack_start(&icon_button("go-next-symbolic", "Forward", "win.forward"));
         header.pack_start(&icon_button("view-refresh-symbolic", "Reload Page", "win.reload"));
-        header.set_title_widget(Some(&adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field).build()));
+        let site_chip = gtk::Button::builder().visible(false).valign(gtk::Align::Center).tooltip_text("Stop searching this site").css_classes(["suggested-action"]).build();
+        let field_line = gtk::Box::builder().spacing(6).build();
+        field_line.append(&site_chip);
+        field_line.append(&field);
+        header.set_title_widget(Some(&adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field_line).build()));
         // Where the desktop has a menu bar of its own, the menus are there and not in the window.
         if !global_menu_bar() {
             header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Main Menu").primary(true).menu_model(&menu).build());
@@ -357,6 +362,7 @@ impl Browser {
             marks_bar,
             site_styles: RefCell::new(store::read("styles.json")),
             site_search: RefCell::default(),
+            site_chip,
             suggest_gen: Cell::new(0),
             portal_banner,
         });
@@ -632,6 +638,13 @@ impl Browser {
                 let mail = action.request().and_then(|r| r.uri()).filter(|u| u.starts_with("mailto:"));
                 if mail.is_some_and(|u| b.mail_link(&u)) {
                     decision.ignore();
+                    return true;
+                }
+                // Shift-click: a peek at the link, over the page.
+                let shift = action.modifiers() & gdk::ModifierType::SHIFT_MASK.bits() != 0;
+                if let Some(url) = action.request().and_then(|r| r.uri()).filter(|u| link && shift && !control && action.mouse_button() != 2 && u.starts_with("http")) {
+                    decision.ignore();
+                    b.peek(&url, private);
                     return true;
                 }
                 if let Some(url) = action.request().and_then(|r| r.uri()).filter(|_| link && (control || action.mouse_button() == 2)) {
@@ -1554,6 +1567,11 @@ impl Browser {
         let b = self.clone();
         self.field.connect_changed(move |_| b.typing());
         let b = self.clone();
+        self.site_chip.connect_clicked(move |_| {
+            b.site_off();
+            b.field.grab_focus();
+        });
+        let b = self.clone();
         self.field.connect_activate(move |field| {
             let chosen = b.suggestion_list.selected_row().filter(|_| b.suggestions.is_visible()).and_then(|row| b.suggested.borrow().get(row.index() as usize).cloned());
             b.go(&chosen.unwrap_or_else(|| field.text().to_string()));
@@ -1579,7 +1597,7 @@ impl Browser {
                     glib::Propagation::Stop
                 }
                 gdk::Key::Tab if b.site_tab() => glib::Propagation::Stop,
-                gdk::Key::BackSpace if b.field.text().is_empty() && b.site_search.borrow().is_some() => {
+                gdk::Key::BackSpace if b.field.text().is_empty() && { let on = b.site_search.borrow().is_some(); on } => {
                     b.site_off();
                     glib::Propagation::Stop
                 }

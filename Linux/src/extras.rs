@@ -4,6 +4,7 @@
 //! Webmail.swift, DataPages.swift).
 
 use crate::{address, store, Browser, NO_CANCEL, WORLD};
+use adw::prelude::AdwDialogExt;
 use gtk::{gio, glib, prelude::*};
 use std::{cell::Cell, rc::Rc};
 use webkit::prelude::*;
@@ -144,6 +145,50 @@ impl Browser {
             }
             glib::ControlFlow::Continue
         });
+    }
+
+    /// Peek (Peek.swift): a Shift-clicked link opens over the page, 82% by 86% of the window,
+    /// the page dimmed behind; Escape or a click outside closes it, Open as Tab keeps it.
+    pub fn peek(self: &Rc<Self>, url: &str, private: bool) {
+        let network = if private { webkit::NetworkSession::new_ephemeral() } else { self.network.clone() };
+        let view = webkit::WebView::builder().web_context(&self.context).settings(&self.web_settings).network_session(&network).vexpand(true).build();
+        if let Some(filter) = self.filter.borrow().as_ref().filter(|_| self.settings.borrow().shield) {
+            if let Some(content) = view.user_content_manager() {
+                content.add_filter(filter);
+            }
+        }
+        view.load_uri(url);
+        let title = adw::WindowTitle::new(&address::pretty(url), "");
+        let header = adw::HeaderBar::builder().title_widget(&title).build();
+        let keep = gtk::Button::builder().label("Open as Tab").tooltip_text("Ctrl+Return").css_classes(["suggested-action"]).build();
+        header.pack_start(&keep);
+        view.connect_title_notify(move |v| title.set_title(&v.title().unwrap_or_default()));
+        let bars = adw::ToolbarView::new();
+        bars.add_top_bar(&header);
+        bars.set_content(Some(&view));
+        let (w, h) = (self.window.width(), self.window.height());
+        let dialog = adw::Dialog::builder().child(&bars).content_width(w * 82 / 100).content_height(h * 86 / 100).build();
+        let (b, d, v) = (self.clone(), dialog.clone(), view.clone());
+        let open = Rc::new(move || {
+            let url = v.uri().map(String::from).unwrap_or_default();
+            d.close();
+            if !url.is_empty() {
+                let page = b.add_page(&url, None, private, b.current().as_ref());
+                b.tabs.set_selected_page(&page);
+            }
+        });
+        let o = open.clone();
+        keep.connect_clicked(move |_| o());
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            if key == gtk::gdk::Key::Return && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                open();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        dialog.add_controller(keys);
+        dialog.present(Some(&self.window));
     }
 
     /// A Wi-Fi network that wants a sign-in first (CaptivePortal.swift): NetworkManager already
