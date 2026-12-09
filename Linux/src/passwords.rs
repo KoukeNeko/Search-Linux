@@ -30,7 +30,8 @@ impl Browser {
 
     /// What logins.js says: a page with a password field, a sign-in sent, or the caret in a sign-in box.
     pub fn login_said(self: &Rc<Self>, page: &adw::TabPage, said: &serde_json::Value) {
-        if !self.settings.borrow().offer_passwords || self.tab(page, |t| t.private) != Some(false) {
+        // An agent's tab is never offered your logins, nor offers to keep one.
+        if !self.settings.borrow().offer_passwords || self.tab(page, |t| t.private) != Some(false) || crate::agent::is_agents(page) {
             return;
         }
         let Some(view) = self.view(page) else { return };

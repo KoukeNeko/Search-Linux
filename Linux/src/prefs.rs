@@ -245,6 +245,11 @@ impl Browser {
         let mine = self.open_row("My filters…", "Rules of your own", |b| b.edit_my_filters());
         privacy.add(&group("Blocking", &[shield.upcast_ref(), lists.upcast_ref(), mine.upcast_ref(), cookies.upcast_ref(), signal.upcast_ref(), portal.upcast_ref()]));
         privacy.add(&group("Passwords", &[offer.upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
+        let agents = self.switch("Let coding agents use Search", "Each asks you first, then works only in tabs of its own. search-mcp connects them", s.agents, |b, on| {
+            b.settings.borrow_mut().agents = on;
+            b.agents_listen(on);
+        });
+        privacy.add(&group("Coding Agents", &[agents.upcast_ref()]));
         privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 
         // Pages.

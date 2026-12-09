@@ -2,6 +2,7 @@
 //! A GTK 4 / libadwaita window around WebKitGTK, after the Mac app.
 
 mod address;
+mod agent;
 mod bookmarks;
 mod crx;
 mod extensions;
@@ -1454,8 +1455,8 @@ impl Browser {
         let front = self.current();
         for page in self.pages() {
             let Some((url, private, touched, folder)) = self.tab(&page, |t| (t.url.clone(), t.private, t.seen, t.folder.clone())) else { continue };
-            // Private tabs are never written down.
-            if private || url.is_empty() {
+            // Private tabs and an agent's are never written down.
+            if private || url.is_empty() || agent::is_agents(&page) {
                 continue;
             }
             let mut touched = touched;
@@ -1580,6 +1581,9 @@ impl Browser {
         // The row of tabs down the left is the same row, drawn as a list; a tab dragged from it onto the page splits.
         self.split_on_drop(&self.tabs);
         self.folders_setup();
+        if self.settings.borrow().agents {
+            self.agents_listen(true);
+        }
         let b = self.clone();
         self.list.bind_model(Some(&self.tabs.pages()), move |object| {
             let page = object.downcast_ref::<adw::TabPage>().expect("a tab").clone();

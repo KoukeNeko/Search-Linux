@@ -231,6 +231,8 @@ pub struct Settings {
     pub shortcuts: Vec<(String, String)>,
     /// Folders of pinned tabs drawn folded in the sidebar.
     pub folded_folders: Vec<String>,
+    /// Coding agents may connect to agent.sock (agent.rs), each asking you first.
+    pub agents: bool,
 }
 
 /// archive.json: tabs Search closed by itself, for 30 days.
@@ -276,6 +278,7 @@ impl Default for Settings {
             privacy_signal: true,
             shortcuts: vec![],
             folded_folders: vec![],
+            agents: false,
         }
     }
 }

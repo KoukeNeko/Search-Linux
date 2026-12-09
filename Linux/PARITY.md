@@ -68,7 +68,7 @@ Plumbing with nothing to see (`App`, `Browser`, `Design`, `Prefs`, `Store`, `Reg
 | `Inspector`, `DevMode` | Here: WebKit's Web Inspector, `Ctrl+Shift+I`. |
 | `DevToolsPackages`, and `Sources/DevToolsFull`, `DevToolsLite`, `DevToolsShared`, `SearchPluginAPI` | Not possible as such: the packages are macOS bundles. WebKit's Web Inspector covers Elements, Console, Sources, Network, Storage and Timelines. |
 | `UserScripts` | Here, differently: extensions' `userScripts`; no userscript manager of Search's own. |
-| `PageOutline`, `AgentControl`, `AgentTrust`, `AgentBanner` | Not yet. |
+| `PageOutline`, `AgentControl`, `AgentTrust`, `AgentBanner` | Done: Settings › Privacy › "Let coding agents use Search" opens `agent.sock` in Search's folder (folder 0700, socket 0600, this user's programs only), and `./search-mcp` (the Mac's, with the Linux folder) speaks to it. Each connection asks Allow / Don't Allow, naming the program; allowed, a toast says so with Stop. Agents work only in tabs of their own (marked, never saved, never offered your logins), with the Mac's page scripts unchanged: outline, read, find, fill, click, type, press, scroll, wait, screenshot with secret fields and frames left out, secrets taken out of addresses, the Mac's selector rule. Not: seeing the person's tabs, "Always allow", spaces in hello. A click is the element's click() and keys are the page's own events, as GTK gives a program no way to press. |
 
 ## Bookmarks, history, downloads, data
 
