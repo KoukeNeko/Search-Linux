@@ -110,7 +110,7 @@ impl Browser {
             let step = if c.unit() == gtk::gdk::ScrollUnit::Wheel {
                 // Shift turns a wheel sideways, as everywhere on Linux.
                 let (dx, dy) = if c.current_event_state().contains(gtk::gdk::ModifierType::SHIFT_MASK) { (dy, 0.0) } else { (dx, dy) };
-                (dx.abs() > dy.abs()).then(|| if dx > 0.0 { 1 } else { -1 })
+                (dx.abs() > dy.abs()).then_some(if dx > 0.0 { 1 } else { -1 })
             } else {
                 stroke.borrow_mut().moved(dx, dy)
             };
