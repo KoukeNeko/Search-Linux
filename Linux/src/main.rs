@@ -577,7 +577,7 @@ impl Browser {
         self.add_logins(&content, private);
         self.style(&content);
         self.dusk_test(&content);
-        extras::dusk_relay(&view, &content);
+        self.dusk_relay(&view, &content);
         extras::youtube_ambient(&view, &content);
         self.retry_dns(&view);
         view.set_zoom_level(self.settings.borrow().zoom);

@@ -14,9 +14,12 @@ const JSON_VIEW: &str = include_str!("json.js");
 /// Dark pages in their own colours: the Mac app's Dusk page script and colour engine as they are
 /// there. It measures the page itself and leaves one already dark alone; the filter shows only
 /// until the colours are ready, or where the browser can't do them.
+/// What each site measured this session goes in with it (Search's own world, which the page
+/// can't read), so a light site's next page is dark from its first frame rather than just after.
 fn dusk_source(on: bool) -> String {
     let whole = include_str!("dusk.js").replace("/*COLOURS*/", include_str!("dusk-colours.js"));
-    format!(r#"({whole})({{"on":{on},"mode":"colours","filter":true,"choice":null,"known":null,"host":location.hostname.toLowerCase().replace(/^www\./,"")}});"#)
+    let seen = SEEN.with_borrow(|s| serde_json::to_string(s).unwrap_or_else(|_| "{}".into()));
+    format!(r#"(function (host) {{ ({whole})({{"on":{on},"mode":"colours","filter":true,"choice":null,"known":({seen})[host],"host":host}}); }})(location.hostname.toLowerCase().replace(/^www\./,""));"#)
 }
 
 /// A frame inside a darkened page darkens itself if it measures light, as on the Mac: it asks,
@@ -104,16 +107,10 @@ pub fn youtube_ambient(view: &webkit::WebView, content: &webkit::UserContentMana
     });
 }
 
-/// The page script says when the page is darkened or let go, and a frame asks; either way the
-/// frames hear from the page.
-pub fn dusk_relay(view: &webkit::WebView, content: &webkit::UserContentManager) {
-    content.register_script_message_handler("officeDusk", Some(WORLD));
-    let view = view.downgrade();
-    content.connect_script_message_received(Some("officeDusk"), move |_, _| {
-        if let Some(view) = view.upgrade() {
-            view.evaluate_javascript(DUSK_TELL, Some(WORLD), None, NO_CANCEL, |_| {});
-        }
-    });
+/// The site a page is on as Dusk keys it: no www.
+fn dusk_host(uri: &str) -> Option<String> {
+    let host = glib::Uri::parse(uri, glib::UriFlags::NONE).ok()?.host()?.to_lowercase();
+    Some(host.strip_prefix("www.").map(String::from).unwrap_or(host))
 }
 
 const IMAGE_BACKDROP: &str = r#"(() => {
@@ -138,6 +135,9 @@ thread_local! {
     /// Every Dusk script made, by the sites it was for, the one for now last: each page's is
     /// swapped for it when the list changes.
     static DUSK: std::cell::RefCell<Vec<(String, [webkit::UserScript; 2])>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What each site measured this session, true for dark by itself (the Mac's Dusk.seen). Never
+    /// written down: kept, it would be a list of every site visited, outside History.
+    static SEEN: std::cell::RefCell<std::collections::BTreeMap<String, bool>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The peek open now, and whether it is on screen (see follow_peek).
     static PEEK: std::cell::RefCell<Option<Peek>> = const { std::cell::RefCell::new(None) };
 }
@@ -168,6 +168,28 @@ pub fn local_text(uri: &str) -> Option<Vec<u8>> {
 }
 
 impl Browser {
+    /// The page script says when the page is darkened or let go, and what it measured, and a frame
+    /// asks; either way the frames hear from the page. A site measured anew (not in a private tab)
+    /// is in every page's script from then on.
+    pub fn dusk_relay(self: &Rc<Self>, view: &webkit::WebView, content: &webkit::UserContentManager) {
+        content.register_script_message_handler("officeDusk", Some(WORLD));
+        let (b, view) = (Rc::downgrade(self), view.downgrade());
+        content.connect_script_message_received(Some("officeDusk"), move |_, value| {
+            let Some(view) = view.upgrade() else { return };
+            view.evaluate_javascript(DUSK_TELL, Some(WORLD), None, NO_CANCEL, |_| {});
+            let said: serde_json::Value = value.to_json(0).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            if said["known"] != true || said.get("frame").is_some() || view.network_session().is_none_or(|n| n.is_ephemeral()) {
+                return;
+            }
+            let (Some(host), Some(dark)) = (view.uri().and_then(|u| dusk_host(&u)), said["dark"].as_bool()) else { return };
+            if SEEN.with_borrow_mut(|s| s.insert(host, dark) != Some(dark)) {
+                if let Some(b) = b.upgrade() {
+                    b.restyle();
+                }
+            }
+        });
+    }
+
     /// Dusk and your own styles for the sites they are on.
     pub fn extra_styles(&self, content: &webkit::UserContentManager) {
         let sheet = |site: &str, css: &str| {
@@ -189,7 +211,8 @@ impl Browser {
             if !dark || !all && on.is_empty() {
                 return;
             }
-            let key = if all { format!("all {}", off.join(" ")) } else { on.join(" ") };
+            let seen = SEEN.with_borrow(|s| s.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
+            let key = if all { format!("all {} | {seen}", off.join(" ")) } else { format!("{} | {seen}", on.join(" ")) };
             if made.last().is_none_or(|(k, _)| *k != key) {
                 let (allow, block) = if all { (vec![], dusk_patterns(&off)) } else { (dusk_patterns(&on), vec![]) };
                 let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
@@ -197,6 +220,10 @@ impl Browser {
                 let top = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &block);
                 let frames = webkit::UserScript::for_world(&dusk_frames(), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
                 made.push((key, [top, frames]));
+                // Each site measured makes one: the oldest let go. A page left holding one runs both,
+                // which dusk.js takes as one updating the other.
+                let extra = made.len().saturating_sub(4);
+                made.drain(..extra);
             }
             for script in &made.last().expect("just made").1 {
                 content.add_script(script);
