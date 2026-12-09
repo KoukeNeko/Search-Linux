@@ -17,6 +17,16 @@ thread_local! {
     static KEPT: RefCell<HashMap<adw::TabPage, gdk::Texture>> = RefCell::default();
 }
 
+/// A tab's line in the sidebar (mark, icon, title, pin, close) with its title or as its icon only.
+pub fn tab_line(line: &gtk::Widget, icons: bool, pinned: bool) {
+    let parts: Vec<gtk::Widget> = std::iter::successors(line.first_child(), gtk::Widget::next_sibling).collect();
+    let [_, _, title, pin, close] = parts.as_slice() else { return };
+    title.set_visible(!icons);
+    pin.set_visible(pinned && !icons);
+    close.set_visible(!pinned && !icons);
+    line.set_halign(if icons { gtk::Align::Center } else { gtk::Align::Fill });
+}
+
 impl Browser {
     fn folder_at(&self, index: i32) -> String {
         let page = u32::try_from(index).ok().and_then(|i| self.tabs.pages().item(i)).and_downcast::<adw::TabPage>();
@@ -99,6 +109,23 @@ impl Browser {
         });
     }
 
+    /// The sidebar as icons only, or with titles again (the Mac's SideIcons); the title is the
+    /// row's tooltip either way. Each tab is closed from its menu meanwhile.
+    /// shortcut: a folder's line keeps its name, cut short; its letter alone when asked.
+    pub fn icons_only(&self) {
+        let icons = self.settings.borrow().tabs_icons;
+        self.split.set_min_sidebar_width(if icons { 64.0 } else { 220.0 });
+        self.split.set_max_sidebar_width(if icons { 64.0 } else { 280.0 });
+        let mut at = self.list.first_child();
+        while let Some(row) = at.and_downcast::<gtk::ListBoxRow>() {
+            at = row.next_sibling();
+            let line = ASIDE.with_borrow(|aside| aside.get(&row).cloned()).or_else(|| row.child());
+            if let Some(line) = line {
+                tab_line(&line, icons, self.tabs.nth_page(row.index()).is_pinned());
+            }
+        }
+    }
+
     /// The pinned tab in front, pictured as it is, for its card once it isn't.
     fn keep_picture(&self) {
         let Some(page) = self.current().filter(adw::TabPage::is_pinned) else { return };
@@ -128,6 +155,7 @@ impl Browser {
         menu.append(Some("Paste and Go"), Some("win.paste-go"));
         let own = gio::Menu::new();
         own.append(Some("Tabs in the Sidebar"), Some("win.tabs-in-sidebar"));
+        own.append(Some("Icons Only"), Some("win.tabs-icons"));
         own.append(Some("Hide Sidebar"), Some("win.fold"));
         menu.append_section(None, &own);
         let popover = gtk::PopoverMenu::builder().menu_model(&menu).has_arrow(false).halign(gtk::Align::Start).build();

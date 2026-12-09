@@ -209,7 +209,7 @@ impl Browser {
         for (id, name, _) in address::ENGINES {
             engines.append(Some(name), Some(&format!("win.engine::{id}")));
         }
-        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold")]);
+        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
         menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector")]));
@@ -1450,6 +1450,7 @@ impl Browser {
         };
         self.split.set_show_sidebar(!top && !folded);
         self.tab_bar.set_visible(top && !folded);
+        self.icons_only();
     }
 
     fn state_of(&self, name: &str, on: bool) {
@@ -1657,15 +1658,17 @@ impl Browser {
             let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
             page.bind_property("title", &title, "label").sync_create().build();
             let pin = gtk::Image::builder().icon_name("view-pin-symbolic").css_classes(["dim-label"]).build();
-            page.bind_property("pinned", &pin, "visible").sync_create().build();
             let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close Tab").valign(gtk::Align::Center).css_classes(["flat", "circular"]).build();
-            page.bind_property("pinned", &close, "visible").sync_create().invert_boolean().build();
             let (b2, p) = (b.clone(), page.clone());
             close.connect_clicked(move |_| b2.close(&p));
             line.append(&icon);
             line.append(&title);
             line.append(&pin);
             line.append(&close);
+            // Its pin and close shown as it is pinned or not, and the title as icons-only says.
+            folders::tab_line(line.upcast_ref(), b.settings.borrow().tabs_icons, page.is_pinned());
+            let (b2, l) = (b.clone(), line.clone());
+            page.connect_pinned_notify(move |p| folders::tab_line(l.upcast_ref(), b2.settings.borrow().tabs_icons, p.is_pinned()));
             let row = gtk::ListBoxRow::builder().child(&line).build();
             Browser::drag_to_split(&row);
             b.glance(&row, &page);
@@ -1899,6 +1902,16 @@ impl Browser {
             };
             b.state_of("tabs-in-sidebar", !top);
             b.layout();
+            b.save_settings();
+        });
+        action!("tabs-icons", none, self.settings.borrow().tabs_icons, |b| {
+            let icons = {
+                let mut settings = b.settings.borrow_mut();
+                settings.tabs_icons = !settings.tabs_icons;
+                settings.tabs_icons
+            };
+            b.state_of("tabs-icons", icons);
+            b.icons_only();
             b.save_settings();
         });
         action!("fold", ["<Ctrl>s"], |b| {
@@ -2356,7 +2369,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         ]),
     );
     let view = menu(&[
-        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
