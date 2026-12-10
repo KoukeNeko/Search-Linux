@@ -17,6 +17,7 @@ mod windows;
 mod folders;
 mod fuzzy;
 mod home;
+mod lighthouse;
 mod live;
 mod omni;
 mod onewindow;
@@ -179,6 +180,8 @@ struct Browser {
     device_bar: devices::Bar,
     /// The Recorder's window, once opened (recorder.rs).
     recorder: RefCell<Option<Rc<recorder::Recorder>>>,
+    /// Lighthouse's window, once opened (lighthouse.rs).
+    lighthouse: RefCell<Option<Rc<lighthouse::Lighthouse>>>,
     /// The profile's first window, which keeps session.json, the extensions' pages and the timers;
     /// another is one opened beside it (windows.rs).
     first: bool,
@@ -237,7 +240,7 @@ impl Browser {
         let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
-        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder")]));
+        menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder"), ("Lighthouse", "win.lighthouse")]));
         menu.append_section(None, &menu_of(&[("Settings", "win.settings"), ("About Search", "app.about")]));
         // One Bookmarks menu for every window, the menu bar's.
         let marks_menu = twin.as_ref().map_or_else(gio::Menu::new, |(b, _)| b.marks_menu.clone());
@@ -444,6 +447,7 @@ impl Browser {
             share_banner,
             device_bar,
             recorder: RefCell::default(),
+            lighthouse: RefCell::default(),
             first,
         });
         browser.connect();
@@ -2167,6 +2171,9 @@ impl Browser {
         action!("recorder", none, |b| b.recorder_show());
         action!("recorder-record", none, |b| b.recorder_toggle());
         action!("recorder-play", none, |b| b.recorder_play());
+        action!("lighthouse", none, |b| b.lighthouse_show());
+        action!("lighthouse-run", none, |b| b.lighthouse_run());
+        action!("lighthouse-save", none, |b| b.lighthouse_save());
         action!("archive", none, |b| b.show_archive());
         action!("bookmarks-bar", none, self.settings.borrow().bookmarks_bar, |b| {
             let on = {
@@ -2568,7 +2575,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     let more = gio::Menu::new();
     more.append_submenu(Some("Search Engine"), &engines);
     view.append_section(None, &more);
-    view.append_section(None, &menu(&[&[("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder")], &[("Full Screen", "win.fullscreen")]]));
+    view.append_section(None, &menu(&[&[("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder"), ("Lighthouse", "win.lighthouse")], &[("Full Screen", "win.fullscreen")]]));
     bar.append_submenu(Some("View"), &view);
     bar.append_submenu(
         Some("Tabs"),

@@ -457,7 +457,7 @@ impl Browser {
 }
 
 /// Where recordings are saved and opened from first: never the folder Search was started in.
-fn downloads() -> gio::File {
+pub fn downloads() -> gio::File {
     gio::File::for_path(glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir))
 }
 

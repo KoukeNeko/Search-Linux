@@ -319,6 +319,20 @@ impl Browser {
         });
     }
 
+    /// Lighthouse's phone for a Mobile run (lighthouse.rs), Moto G Power upright, when the toolbar
+    /// isn't up already; whether it was put up.
+    pub fn device_lend(&self) -> bool {
+        let Some(page) = self.current() else { return false };
+        if self.tab(&page, |t| t.device.is_some()) != Some(false) || self.view(&page).is_none() {
+            return false;
+        }
+        let mut e = Emu::new();
+        e.device = "Moto G Power".into();
+        self.tab(&page, |t| t.device = Some(e));
+        self.device_apply(&page);
+        true
+    }
+
     fn device_apply(&self, page: &adw::TabPage) {
         let (Some(view), Some(Some(mut e))) = (self.view(page), self.tab(page, |t| t.device.take())) else { return };
         LAST.with_borrow_mut(|last| *last = (e.device.clone(), e.width, e.height));
@@ -344,7 +358,7 @@ impl Browser {
         self.device_sync();
     }
 
-    fn device_off(&self, page: &adw::TabPage) {
+    pub fn device_off(&self, page: &adw::TabPage) {
         let Some((Some(mut e), holder)) = self.tab(page, |t| (t.device.take(), t.holder.clone())) else { return };
         holder.set_layout_manager(Some(gtk::BinLayout::new()));
         if let Some(view) = self.view(page) {
