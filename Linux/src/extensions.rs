@@ -887,7 +887,7 @@ impl Browser {
     fn ext_view(self: &Rc<Self>, id: &str, kind: &str) -> webkit::WebView {
         let content = webkit::UserContentManager::new();
         content.register_script_message_handler_with_reply(PAGE_HANDLER, None);
-        let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).enable_media_stream(true).enable_webrtc(true).build();
+        let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
         let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&settings).user_content_manager(&content).build();
         // The screen shared with an extension that asks for desktopCapture or tabCapture, the
         // desktop's own picker saying what (ext_api.js); camera, microphone and the rest refused.
