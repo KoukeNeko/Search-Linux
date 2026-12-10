@@ -111,7 +111,8 @@ impl Browser {
         if !self.settings.borrow().offer_passwords {
             return;
         }
-        if said["wants_login"] == true {
+        // Asked for first, nothing is filled before you pick it.
+        if said["wants_login"] == true && !self.settings.borrow().ask_before_filling {
             secrets::find_unlocked(&site.clone(), move |found| {
                 // Still on the site it was asked for.
                 if let Some((user, password)) = found.filter(|_| view.uri().and_then(|u| secrets::origin(&u)).as_deref() == Some(site.as_str())) {
@@ -150,10 +151,12 @@ impl Browser {
             let view2 = view.clone();
             Self::hang(&view, &spot, &rows, move |i| {
                 let Some(login) = mine.get(i) else { return };
-                let (b, view, user) = (b.clone(), view2.clone(), login.user.clone());
-                secrets::password(&login.item, move |password| match password {
-                    Some(password) => Self::fill_login(&view, &user, &password),
-                    None => b.toast("The keyring stayed locked"),
+                let (b, view, user, item) = (b.clone(), view2.clone(), login.user.clone(), login.item.clone());
+                b.clone().before_filling(&site, move || {
+                    secrets::password(&item, move |password| match password {
+                        Some(password) => Self::fill_login(&view, &user, &password),
+                        None => b.toast("The keyring stayed locked"),
+                    });
                 });
             });
         });
@@ -258,11 +261,26 @@ impl Browser {
         let b = self.clone();
         secrets::list(move |logins| {
             let Some(login) = logins.into_iter().find(|l| l.site == site) else { return b.toast("No password is saved for this site") };
-            let b = b.clone();
-            secrets::password(&login.item, move |password| match password {
-                Some(password) => Self::fill_login(&view, &login.user, &password),
-                None => b.toast("The keyring stayed locked"),
+            let b2 = b.clone();
+            b.before_filling(&site, move || {
+                secrets::password(&login.item, move |password| match password {
+                    Some(password) => Self::fill_login(&view, &login.user, &password),
+                    None => b2.toast("The keyring stayed locked"),
+                });
             });
+        });
+    }
+
+    /// Settings › Ask for your password before filling (the Mac's Touch ID before filling, off
+    /// at first): you first (owner.rs), and the password not even read till then; held a minute a site.
+    fn before_filling(self: &Rc<Self>, site: &str, go: impl FnOnce() + 'static) {
+        if !self.settings.borrow().ask_before_filling {
+            return go();
+        }
+        let b = self.clone();
+        crate::owner::prove(site, move |proven| match proven {
+            Ok(()) => go(),
+            Err(why) => b.toast(&format!("The password wasn't filled: {why}")),
         });
     }
 

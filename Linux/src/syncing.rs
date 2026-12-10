@@ -275,15 +275,38 @@ fn decode(data: &[u8], scope: &str) -> Option<File> {
     Some(file)
 }
 
-/// This computer, as its files are named: made once, kept with the profile.
+/// This computer, as its files are named: made once, kept with the profile, beside a hash of the
+/// machine's id, so a home folder copied to another computer joins as another device rather than
+/// writing the same file (the Mac's ThisMac, #639).
 fn device() -> String {
     let file = store::dir().join("sync-device");
-    if let Some(id) = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return id;
+    let kept = std::fs::read_to_string(&file).unwrap_or_default();
+    let here = std::fs::read_to_string("/etc/machine-id").ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).and_then(|id| glib::compute_checksum_for_data(glib::ChecksumType::Sha256, format!("search.sync.machine:{id}").as_bytes())).map(|h| h[..16].to_string());
+    let (id, write) = device_for(&kept, here.as_deref(), || glib::uuid_string_random().to_string());
+    if let Some(write) = write {
+        let _ = std::fs::write(&file, write);
     }
-    let id = glib::uuid_string_random().to_string();
-    let _ = std::fs::write(&file, &id);
     id
+}
+
+/// The id kept in `kept` ("id" or "id\nfingerprint") on this machine (`here`), and what to write
+/// when it changes: a new one on another machine; the fingerprint added to an id from before.
+fn device_for(kept: &str, here: Option<&str>, new: impl FnOnce() -> String) -> (String, Option<String>) {
+    let mut lines = kept.lines().map(str::trim);
+    let (id, was) = (lines.next().filter(|s| !s.is_empty()), lines.next().filter(|s| !s.is_empty()));
+    let line = |id: &str| here.map_or_else(|| id.to_string(), |h| format!("{id}\n{h}"));
+    match (id, was, here) {
+        (Some(id), Some(was), Some(here)) if was != here => {
+            let id = new();
+            (id.clone(), Some(line(&id)))
+        }
+        (Some(id), None, Some(_)) => (id.to_string(), Some(line(id))),
+        (Some(id), _, _) => (id.to_string(), None),
+        (None, _, _) => {
+            let id = new();
+            (id.clone(), Some(line(&id)))
+        }
+    }
 }
 
 fn scope() -> String {
@@ -526,6 +549,19 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copied_home_is_another_device() {
+        let new = || "fresh".to_string();
+        assert_eq!(device_for("", Some("m1"), new), ("fresh".into(), Some("fresh\nm1".into())));
+        // An id from before the fingerprint keeps itself and takes this machine's.
+        assert_eq!(device_for("old\n", Some("m1"), new), ("old".into(), Some("old\nm1".into())));
+        assert_eq!(device_for("old\nm1", Some("m1"), new), ("old".into(), None));
+        // Copied to another machine: a new id.
+        assert_eq!(device_for("old\nm1", Some("m2"), new), ("fresh".into(), Some("fresh\nm2".into())));
+        // No machine id to go by: kept as it is.
+        assert_eq!(device_for("old\nm1", None, new), ("old".into(), None));
+    }
 
     fn e(v: Option<&str>, t: f64, d: &str) -> Entry {
         Entry { v: v.map(String::from), t, d: d.into() }

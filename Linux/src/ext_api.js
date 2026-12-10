@@ -1014,12 +1014,16 @@
 
     // An MV3 service worker runs here as a page: what only a worker has is filled in.
     if (C.kind === "background") {
+      // Relative to the worker's own script, as in a worker, not to the page it runs in here
+      // (/_search/background.html): the worker is the first script after this one.
+      const base = () => document.currentScript?.src || [...document.scripts].find((s) => s.src && !s.src.endsWith("/_search/api.js"))?.src || location.href;
       const load = (src) => {
+        const href = new URL(src, base()).href;
         const request = new XMLHttpRequest();
-        request.open("GET", new URL(src, location.href).href, false);
+        request.open("GET", href, false);
         request.send();
         if (request.status >= 400) throw new Error(`importScripts: ${src} failed to load`);
-        (0, eval)(`${request.responseText}\n//# sourceURL=${new URL(src, location.href).href}`);
+        (0, eval)(`${request.responseText}\n//# sourceURL=${href}`);
       };
       globalThis.importScripts = (...sources) => sources.forEach(load);
       globalThis.registration = globalThis.registration || { scope: url(""), active: { state: "activated" }, showNotification: (title, options) => notifications.create("", { type: "basic", title, message: options?.body || "", iconUrl: options?.icon || "" }), unregister: () => Promise.resolve(true) };

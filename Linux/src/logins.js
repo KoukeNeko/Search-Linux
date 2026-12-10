@@ -72,8 +72,14 @@
   document.addEventListener("submit", out, true);
   document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.type === "password") offer(); }, true);
   document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("button, input[type=submit]")) out(); }, true);
+  // A box you could see and type in: one kept out of sight never takes a password (the Mac's 785).
+  const seen = (el) => {
+    const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && !el.disabled && !el.readOnly;
+  };
   window.__searchFill = (user, password) => {
-    const pass = passwords()[0];
+    const visible = passwords().filter(seen);
+    const pass = visible.includes(box) ? box : visible[0];
     if (!pass) return false;
     // The prototype's setter, so pages that watch their fields see the change.
     const set = (el, v) => {

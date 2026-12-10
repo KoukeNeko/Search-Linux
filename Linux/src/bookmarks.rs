@@ -779,7 +779,7 @@ pub fn import(html: &str) -> Vec<Bookmark> {
                     let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
                     rest[1..].split(quote).next().map(unescape)
                 });
-                if let Some(url) = href.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+                if let Some(url) = href.and_then(|u| web_address(&u)) {
                     let title = unescape(html[end + 1..close].trim());
                     // The outermost list is the file itself, not a folder.
                     let folder = folders.iter().skip(1).filter(|f| !f.is_empty()).cloned().collect::<Vec<_>>().join(" / ");
@@ -795,9 +795,26 @@ pub fn import(html: &str) -> Vec<Bookmark> {
     found
 }
 
+/// An http or https address however its scheme is written (HTTP://), the scheme lowercased and
+/// the rest as written (the Mac's import); None for any other.
+fn web_address(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    (scheme == "http" || scheme == "https").then(|| format!("{scheme}://{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schemes_in_any_case() {
+        assert_eq!(web_address("HTTP://Example.com/A").as_deref(), Some("http://Example.com/A"));
+        assert_eq!(web_address("HttpS://x.org").as_deref(), Some("https://x.org"));
+        assert_eq!(web_address("javascript:alert(1)"), None);
+        assert_eq!(web_address("ftp://x.org"), None);
+        assert_eq!(import("<DL><p><DT><A HREF=\"HTTPS://Upper.example/\">Up</A></DL>")[0].url, "https://Upper.example/");
+    }
 
     fn mark(title: &str, url: &str, folder: &str) -> Bookmark {
         Bookmark { id: String::new(), title: title.into(), url: url.into(), folder: folder.into() }

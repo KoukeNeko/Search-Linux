@@ -539,11 +539,14 @@ fn webkit_pattern(pattern: &str) -> Option<String> {
     }
 }
 
+/// The allow list WebKit is given: every page stays web pages, never files of this computer,
+/// as Chrome with file access off (the Mac's 1638); an empty list would be every address.
 fn patterns(list: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = list.iter().filter_map(|p| webkit_pattern(p)).collect();
     if list.iter().any(|p| webkit_pattern(p).is_none()) {
-        return Vec::new();
+        all.extend(["http://*/*".to_string(), "https://*/*".to_string()]);
     }
-    list.iter().filter_map(|p| webkit_pattern(p)).collect()
+    all
 }
 
 /// A match pattern as a JavaScript regular expression over the page's address, ports and all.
@@ -585,8 +588,9 @@ fn guarded(source: &str, list: &[String]) -> String {
 
 /// Whether a Chrome match pattern takes in `url`.
 pub fn matches(pattern: &str, url: &str) -> bool {
+    // Not file://: extensions stay off this computer's files, as Chrome with file access off.
     if pattern == "<all_urls>" {
-        return url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") || url.starts_with("ws");
+        return url.starts_with("http://") || url.starts_with("https://") || url.starts_with("ws");
     }
     let Some((scheme, rest)) = pattern.split_once("://") else { return false };
     let Some((url_scheme, url_rest)) = url.split_once("://") else { return false };
@@ -2237,8 +2241,11 @@ impl Browser {
                         if let Some(pinned) = props["pinned"].as_bool() {
                             self.tabs.set_page_pinned(&page, pinned);
                         }
-                        if let (Some(muted), Some(view)) = (props["muted"].as_bool(), self.view(&page)) {
-                            view.set_is_muted(muted);
+                        if let Some(muted) = props["muted"].as_bool() {
+                            self.tab(&page, |t| t.muted = muted);
+                            if let Some(view) = self.view(&page) {
+                                view.set_is_muted(muted);
+                            }
                         }
                         reply(Ok(self.ext_tab(id, &page).unwrap_or(Value::Null)));
                     }
@@ -3957,6 +3964,10 @@ impl Browser {
             self.side_panel.set_child(gtk::Widget::NONE);
             return;
         }
+        // Over a private tab, which no extension is given anything of: nothing opens.
+        if self.current().and_then(|p| self.tab(&p, |t| t.private)).unwrap_or(false) {
+            return;
+        }
         let Some(path) = self.ext(id, |e| e.side_panel["default_path"].as_str().or(e.side_panel["path"].as_str()).map(String::from)).flatten() else { return };
         let view = self.ext_view(id, "side");
         view.set_size_request(320, -1);
@@ -4427,6 +4438,11 @@ mod tests {
         assert!(!matches("https://example.com/a/*", "https://example.com/b"));
         assert!(!matches("*://*/*", "file:///etc/passwd"));
         assert!(matches("file:///*", "file:///etc/passwd"));
+        // Every page is web pages, never this computer's files, nor an empty list WebKit takes for all.
+        assert!(!matches("<all_urls>", "file:///etc/passwd"));
+        let every = ["http://*/*", "https://*/*"];
+        assert_eq!(patterns(&["<all_urls>".to_string()]), every);
+        assert_eq!(patterns(&["*://*/*".to_string(), "https://a.org/*".to_string()]), ["https://a.org/*", every[0], every[1]]);
         // A port named is that port; none named, or a `*` host, any.
         assert!(matches("http://127.0.0.1:8894/*", "http://127.0.0.1:8894/page.html"));
         assert!(!matches("http://127.0.0.1:8894/*", "http://127.0.0.1:8895/page.html"));
