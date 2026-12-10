@@ -53,8 +53,12 @@ static gboolean send_request(WebKitWebPage *page, WebKitURIRequest *request, Web
   if (!uri || !(g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")))
     return FALSE;
   SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(request);
+  /* Taken off too when the setting is off: a reload sends the request it first sent, with the
+   * header it was given then (and a page can't set a Sec- header itself). */
   if (gpc && headers)
     soup_message_headers_replace(headers, "Sec-GPC", "1");
+  else if (headers)
+    soup_message_headers_remove(headers, "Sec-GPC");
   if (!watching)
     return FALSE;
   GVariantBuilder list;

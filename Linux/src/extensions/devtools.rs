@@ -51,6 +51,55 @@ fn failure(message: &str) -> Value {
     json!([null, {"isError": true, "code": "E_FAILED", "description": message, "details": []}])
 }
 
+/// A finished request as a HAR 1.2 entry, shaped as the Mac's DeveloperHAR.entry, from its webRequest
+/// details (with the headers it was sent with). `times` are when it was said, answered and ended, in
+/// ms: what WebKit tells, so the timings are near, not Chrome's own phases.
+fn har_entry(d: &Value, times: [f64; 3], mime: &str, size: u64) -> Value {
+    let [started, answered, ended] = times;
+    let answered = if answered > 0.0 { answered } else { ended };
+    let url = d["url"].as_str().unwrap_or("");
+    let unescape = |s: &str| glib::Uri::unescape_string(s, None::<&str>).map_or_else(|| s.to_string(), String::from);
+    let query = url.split('#').next().and_then(|u| u.split_once('?')).map_or("", |q| q.1);
+    let query: Vec<Value> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(n, v)| json!({"name": unescape(n), "value": unescape(v)})).collect();
+    let headers = |key: &str| if d[key].is_array() { d[key].clone() } else { json!([]) };
+    let location = d["responseHeaders"].as_array().and_then(|h| h.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("location")))).map_or(json!(""), |h| h["value"].clone());
+    let mut response = json!({
+        "status": d["statusCode"].as_u64().unwrap_or(0), "statusText": "", "httpVersion": "", "cookies": [], "headers": headers("responseHeaders"),
+        "content": {"size": size, "mimeType": if mime.is_empty() { "x-unknown" } else { mime }}, "redirectURL": location, "headersSize": -1, "bodySize": -1,
+    });
+    if let Some(error) = d["error"].as_str() {
+        response["_error"] = json!(error);
+    }
+    let usec = (started * 1000.0) as i64;
+    let date = glib::DateTime::from_unix_utc(usec.div_euclid(1_000_000)).and_then(|t| t.add(glib::TimeSpan::from_microseconds(usec.rem_euclid(1_000_000)))).and_then(|t| t.format_iso8601());
+    json!({
+        "startedDateTime": date.map(String::from).unwrap_or_default(), "time": (ended - started).max(0.0),
+        "request": {"method": d["method"].as_str().unwrap_or("GET"), "url": url, "httpVersion": "", "cookies": [], "headers": headers("requestHeaders"), "queryString": query, "headersSize": -1, "bodySize": 0},
+        "response": response, "cache": {},
+        "timings": {"blocked": 0, "dns": -1, "ssl": -1, "connect": -1, "send": 0, "wait": (answered - started).max(0.0), "receive": (ended - answered).max(0.0)},
+        "_resourceType": d["type"].as_str().unwrap_or("other"),
+    })
+}
+
+/// A response's body for getContent: [text, ""] when it is text, else [base64, "base64"]. A type not
+/// known (a 304's) is taken as text when it reads as text.
+fn content(bytes: Vec<u8>, mime: &str) -> Value {
+    // WebKit gives a lone NUL for a body it doesn't keep, as a fetch's.
+    if bytes.is_empty() || bytes == [0] {
+        return json!([null, ""]);
+    }
+    let unknown = mime.is_empty() || mime == "x-unknown";
+    let textual = mime.starts_with("text/") || ["json", "javascript", "xml", "svg"].iter().any(|k| mime.contains(k)) || (unknown && !bytes.contains(&0));
+    match String::from_utf8(bytes) {
+        Ok(text) if textual => json!([text, ""]),
+        Ok(text) => json!([glib::base64_encode(text.as_bytes()).as_str(), "base64"]),
+        Err(e) => json!([glib::base64_encode(e.as_bytes()).as_str(), "base64"]),
+    }
+}
+
+/// The inspected tab's requests kept at most, the oldest going first.
+const HAR_LIMIT: usize = 2000;
+
 /// A devtools page Search loaded: whose it is, its view, and its panels, each a page of the window's.
 struct Host {
     ext: String,
@@ -69,6 +118,8 @@ pub struct DevTools {
     /// The extension whose devtools page is shown, under one of its panels.
     shown: RefCell<Option<String>>,
     made: Cell<u32>,
+    /// The inspected tab's requests since the window opened: a number for getContent, the HAR entry, the resource.
+    har: RefCell<Vec<(u32, Value, webkit::WebResource)>>,
 }
 
 impl Browser {
@@ -85,7 +136,7 @@ impl Browser {
         let window = adw::Window::builder().title("Extension DevTools").default_width(720).default_height(480).transient_for(&self.window).hide_on_close(true).content(&bars).build();
         // Search's own window, with Search's menus, not an application of its own.
         window.set_application(self.window.application().as_ref());
-        let d = Rc::new(DevTools { window, stack, bars, empty, hosts: RefCell::default(), tab: RefCell::default(), shown: RefCell::default(), made: Cell::new(0) });
+        let d = Rc::new(DevTools { window, stack, bars, empty, hosts: RefCell::default(), tab: RefCell::default(), shown: RefCell::default(), made: Cell::new(0), har: RefCell::default() });
         let b = Rc::downgrade(self);
         d.stack.connect_visible_child_name_notify(move |_| {
             if let Some(b) = b.upgrade() {
@@ -138,6 +189,8 @@ impl Browser {
             view.load_uri(&format!("{SCHEME}://{id}/{path}"));
             d.hosts.borrow_mut().push(Host { ext: id, view, panels: Vec::new() });
         }
+        // The tab's requests are said from now on, for getHAR.
+        self.wr_tell();
     }
 
     /// The window closed: the devtools pages go, and their panels.
@@ -151,6 +204,38 @@ impl Browser {
             INSPECTING.with_borrow_mut(|all| all.retain(|(w, _)| w.upgrade().as_ref() != Some(&host.view)));
         }
         d.tab.take();
+        d.har.take();
+        self.wr_tell();
+    }
+
+    /// Whether a tab is inspected by a devtools page, so its web process must say its requests.
+    pub(super) fn devtools_watching(&self) -> bool {
+        self.devtools.borrow().as_ref().is_some_and(|d| d.tab.borrow().is_some() && !d.hosts.borrow().is_empty())
+    }
+
+    /// A request of tab `tab` ended (web_request.rs): while that tab is inspected, it is kept for getHAR
+    /// and told to onRequestFinished, with its number for getContent.
+    pub(super) fn devtools_finished(&self, tab: u32, details: &Value, times: [f64; 3], resource: &webkit::WebResource) {
+        let Some(d) = self.devtools.borrow().clone() else { return };
+        let inspected = d.tab.borrow().as_ref().and_then(|p| self.tab(p, |t| t.id));
+        if inspected != Some(tab) || d.hosts.borrow().is_empty() {
+            return;
+        }
+        let response = resource.response();
+        let mime = response.as_ref().and_then(|r| r.mime_type()).unwrap_or_default();
+        let mut entry = har_entry(details, times, &mime, response.as_ref().map_or(0, |r| r.content_length()));
+        let status = entry["response"]["status"].as_u64().unwrap_or(0) as u32;
+        entry["response"]["statusText"] = json!(soup::Status::phrase(status).unwrap_or_default().as_str());
+        d.made.set(d.made.get() + 1);
+        let n = d.made.get();
+        let mut har = d.har.borrow_mut();
+        if har.len() >= HAR_LIMIT {
+            har.remove(0);
+        }
+        har.push((n, entry.clone(), resource.clone()));
+        drop(har);
+        let places = d.hosts.borrow().iter().map(|h| (h.view.clone(), None)).collect();
+        self.ext_ask(places, json!({"event": "devtools.network.finished", "args": [entry, n]}), |_| {});
     }
 
     /// Another tab in front while the window is up: its own devtools pages, as each tab has its DevTools.
@@ -281,6 +366,15 @@ impl Browser {
                     }))
                 });
             }
+            "devtools.network.getHAR" => {
+                let entries: Vec<Value> = d.har.borrow().iter().map(|e| e.1.clone()).collect();
+                reply(Ok(json!({"version": "1.2", "creator": {"name": "Search", "version": env!("CARGO_PKG_VERSION")}, "pages": [], "entries": entries})));
+            }
+            "devtools.network.getContent" => {
+                let found = d.har.borrow().iter().find(|e| arg(0).as_u64() == Some(e.0.into())).map(|e| (e.2.clone(), e.1["response"]["content"]["mimeType"].as_str().unwrap_or("").to_string()));
+                let Some((resource, mime)) = found else { return reply(Err("The request is no longer kept.".into())) };
+                resource.data(NO_CANCEL, move |data| reply(Ok(data.map_or_else(|_| json!([null, ""]), |bytes| content(bytes, &mime)))));
+            }
             _ => reply(Err(format!("{call} isn't supported."))),
         }
     }
@@ -288,7 +382,36 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
-    use super::own_page;
+    use super::{content, har_entry, own_page};
+    use serde_json::json;
+
+    #[test]
+    fn har_entries() {
+        let d = json!({"url": "http://127.0.0.1:8771/hop?a=1&b=x%20y#f", "method": "GET", "type": "image", "statusCode": 302,
+            "requestHeaders": [{"name": "Accept", "value": "*/*"}], "responseHeaders": [{"name": "Location", "value": "/allow.png"}]});
+        let e = har_entry(&d, [1_500.0, 1_520.0, 1_530.0], "", 0);
+        assert_eq!(e["startedDateTime"], "1970-01-01T00:00:01.500000Z");
+        assert_eq!(e["time"], 30.0);
+        assert_eq!(e["timings"]["wait"], 20.0);
+        assert_eq!(e["timings"]["receive"], 10.0);
+        assert_eq!(e["request"]["queryString"], json!([{"name": "a", "value": "1"}, {"name": "b", "value": "x y"}]));
+        assert_eq!(e["request"]["headers"][0]["name"], "Accept");
+        assert_eq!(e["response"]["status"], 302);
+        assert_eq!(e["response"]["redirectURL"], "/allow.png");
+        assert_eq!(e["response"]["content"]["mimeType"], "x-unknown");
+        assert_eq!(e["_resourceType"], "image");
+        assert!(e["response"].get("_error").is_none());
+        // Failed before an answer: no wait, the error kept.
+        let e = har_entry(&json!({"url": "http://a/", "error": "net::ERR_FAILED"}), [10.0, 0.0, 15.0], "text/html", 4);
+        assert_eq!((e["timings"]["wait"].clone(), e["timings"]["receive"].clone()), (json!(5.0), json!(0.0)));
+        assert_eq!(e["response"]["_error"], "net::ERR_FAILED");
+        assert_eq!(e["response"]["headers"], json!([]));
+        assert_eq!(content(b"hi".to_vec(), "text/plain"), json!(["hi", ""]));
+        assert_eq!(content(b"hi".to_vec(), "image/png"), json!(["aGk=", "base64"]));
+        assert_eq!(content(vec![0xff], "text/plain"), json!(["/w==", "base64"]));
+        assert_eq!(content(b"x=1".to_vec(), "x-unknown"), json!(["x=1", ""]));
+        assert_eq!(content(vec![0], "text/plain"), json!([null, ""]));
+    }
 
     #[test]
     fn own_pages() {

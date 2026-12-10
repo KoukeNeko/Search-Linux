@@ -165,6 +165,8 @@ impl Browser {
             let on: Vec<&Place> = all.iter().filter(|p| self.ext(&p.ext, |e| e.info.enabled && e.has("webRequest")).unwrap_or(false)).collect();
             (!on.is_empty(), on.iter().any(|p| p.blocking && p.listeners.iter().any(|l| l.spec.iter().any(|s| s == "blocking"))), gpc)
         });
+        // A tab inspected by an extension's devtools page is watched too, for its HAR.
+        let state = (state.0 || self.devtools_watching(), state.1, state.2);
         if TOLD.replace(state) == state {
             return;
         }
@@ -287,7 +289,10 @@ impl Browser {
             redirect["fromCache"] = json!(false);
             self.wr_fire("onBeforeRedirect", &redirect, |_| {});
         } else {
-            self.wr_started(tab, &url, Flying::Said(details.clone()));
+            // With the headers it is sent with, for DevTools' HAR; the response's events leave them out.
+            let mut said = details.clone();
+            said["requestHeaders"] = header_list(&headers);
+            self.wr_started(tab, &url, Flying::Said(said));
         }
         let b = self.clone();
         self.wr_fire("onBeforeRequest", &details.clone(), move |answer| {
@@ -349,17 +354,19 @@ impl Browser {
             }
         });
         let Some((details, resource)) = other else { return };
-        let (b, ended) = (Rc::downgrade(self), Cell::new(false));
+        let (b, ended, answered) = (Rc::downgrade(self), Cell::new(false), Cell::new(0.0));
         let tell = move |resource: &webkit::WebResource, events: &[&str], error: Option<&glib::Error>| {
             // WebKit says a failed resource finished too.
             let Some(b) = b.upgrade().filter(|_| !ended.get()) else { return };
             let mut d = details.clone();
+            let sent = d.as_object_mut().and_then(|d| d.remove("requestHeaders"));
             let url = resource.uri().map(|u| u.to_string()).unwrap_or_default();
             if let Some(id) = IDS.with_borrow(|ids| ids.get(&(tab, url.clone())).cloned()) {
                 d["requestId"] = json!(id);
             }
+            let now = glib::real_time() as f64 / 1000.0;
             d["url"] = json!(url);
-            d["timeStamp"] = json!(glib::real_time() as f64 / 1000.0);
+            d["timeStamp"] = json!(now);
             d["fromCache"] = json!(false);
             if let Some(response) = resource.response() {
                 d["statusCode"] = json!(response.status_code());
@@ -375,8 +382,12 @@ impl Browser {
             for event in events {
                 b.wr_fire(event, &d, |_| {});
             }
-            if !events.contains(&"onResponseStarted") {
+            if events.contains(&"onResponseStarted") {
+                answered.set(now);
+            } else {
                 IDS.with_borrow_mut(|ids| ids.remove(&(tab, url)));
+                d["requestHeaders"] = sent.unwrap_or(json!([]));
+                b.devtools_finished(tab, &d, [details["timeStamp"].as_f64().unwrap_or(now), answered.get(), now], resource);
             }
         };
         let tell = Rc::new(tell);

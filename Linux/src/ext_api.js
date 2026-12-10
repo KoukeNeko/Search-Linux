@@ -890,12 +890,21 @@
         onResourceAdded: event("devtools.inspectedWindow.onResourceAdded"),
         onResourceContentCommitted: event("devtools.inspectedWindow.onResourceContentCommitted"),
       };
-      // WebKitGTK tells Search nothing of a page's requests: the log is empty and onRequestFinished never fires.
+      // The inspected tab's requests since the window opened, kept by Search as HAR entries
+      // (extensions/devtools.rs); a finished one comes with its number, for getContent.
       const network = {
         onNavigated: event("devtools.network.onNavigated"),
         onRequestFinished: event("devtools.network.onRequestFinished"),
-        getHAR: quiet({ version: "1.2", creator: { name: "Search", version: "1.0" }, pages: [], entries: [] }),
+        getHAR: call("devtools.network.getHAR"),
       };
+      event("devtools.network.finished").addListener((entry, n) => {
+        entry.getContent = (callback) => {
+          const got = send("devtools.network.getContent", [n]).catch(() => [null, ""]);
+          if (typeof callback !== "function") return got.then(([content]) => content);
+          got.then(([content, encoding]) => callback(content, encoding));
+        };
+        network.onRequestFinished.emit([entry]);
+      });
       const made = new Map();
       let shown = null;
       let waiting = null;
