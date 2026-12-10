@@ -414,11 +414,13 @@ impl Browser {
             None => {
                 let mut spaces: store::Spaces = store::read("spaces.json");
                 if spaces.list.is_empty() {
+                    // Never swept here: a spaces.json that didn't read must not erase the sign-ins it names.
                     spaces = store::Spaces::default();
+                } else {
+                    // What a space signed back in with the others or deleted left behind (spaces.rs).
+                    spaces::sweep(&spaces.list);
                 }
                 spaces.current = spaces.current.min(spaces.list.len() - 1);
-                // What a space signed back in with the others or deleted left behind (spaces.rs).
-                spaces::sweep(&spaces.list);
                 (
                     Rc::default(),
                     // The space in front's: its own, signed out of the others.
