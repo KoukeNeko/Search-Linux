@@ -250,6 +250,47 @@ final class CloseTabsBelowTests: XCTestCase {
         }
     }
 
+    func testCancellingDocumentReviewKeepsGroupAndItsMembers() throws {
+        try withBrowser { browser, tabs in
+            browser.prefs.usesTabGroups = true
+            let group = browser.addTabGroup(containing: tabs[0])
+            browser.move(tabs[1], toGroup: group)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let documents = try tabs.prefix(2).enumerated().map { index, tab in
+                let url = folder.appendingPathComponent("note-\(index).md")
+                try Data("saved".utf8).write(to: url)
+                let document = try MarkdownDocument(url: url)
+                tab.takeMarkdown(document, editor: nil)
+                document.text = "pending \(index)"
+                return document
+            }
+            defer { documents.forEach { $0.discardChanges() } }
+            browser.select(tabs[2])
+
+            let cancel: @convention(block) (NSAlert) -> Int = { alert in
+                if alert.informativeText.contains(documents[0].url.path) {
+                    XCTAssertEqual(browser.activeID, tabs[0].id)
+                    return NSApplication.ModalResponse.alertThirdButtonReturn.rawValue
+                }
+                XCTAssertTrue(alert.informativeText.contains(documents[1].url.path))
+                XCTAssertEqual(browser.activeID, tabs[1].id)
+                return NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
+            }
+            let method = try XCTUnwrap(class_getInstanceMethod(NSAlert.self, #selector(NSAlert.runModal)))
+            let reply = imp_implementationWithBlock(cancel)
+            let original = method_setImplementation(method, reply)
+            defer { method_setImplementation(method, original); imp_removeBlock(reply) }
+
+            browser.closeTabGroup(group)
+            XCTAssertEqual(browser.tabs(in: group).map(\.id), tabs.prefix(2).map(\.id))
+            XCTAssertEqual(documents.map(\.text), ["pending 0", "pending 1"])
+            XCTAssertTrue(documents.allSatisfy(\.isDirty))
+            XCTAssertTrue(browser.recentlyClosed.isEmpty)
+        }
+    }
+
     func testClearTakesEveryLooseTabUnlessTurnedOn() {
         TestWorld.enter()
         let key = "tabs.clearKeepsFront", was = Store.settings.object(forKey: key)
@@ -258,6 +299,8 @@ final class CloseTabsBelowTests: XCTestCase {
         Store.settings.set(was, forKey: key)
         withBrowser(count: 4) { browser, tabs in
             browser.select(tabs[1])
+            browser.extendTabSelection(to: tabs[2], modifiers: .command)
+            XCTAssertEqual(browser.selectedTabIDs, Set([tabs[1].id, tabs[2].id]))
             browser.clearTabs()
             XCTAssertEqual(browser.tabs.count, 1)
             XCTAssertTrue(browser.tabs[0].isBlank, "off: one click clears the tab on screen too")
@@ -288,6 +331,44 @@ final class CloseTabsBelowTests: XCTestCase {
             XCTAssertEqual(browser.tabs.count, 1)
             XCTAssertTrue(browser.tabs[0].isBlank, "Second Clear closes the remaining active tab into a blank tab")
             XCTAssertFalse(browser.tabs.contains { $0.id == active.id })
+        }
+    }
+
+    func testClearKeepsCommandPickedTabsOnFirstClickAndClearsThemOnSecond() {
+        withBrowser(count: 5) { browser, tabs in
+            browser.prefs.clearKeepsFront = true
+            browser.select(tabs[1])
+            browser.extendTabSelection(to: tabs[3], modifiers: .command)
+            browser.extendTabSelection(to: tabs[4], modifiers: .command)
+            let kept = [tabs[1].id, tabs[3].id, tabs[4].id]
+            XCTAssertEqual(browser.selectedTabIDs, Set(kept))
+
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.map(\.id), kept)
+            XCTAssertEqual(browser.activeID, tabs[1].id)
+            XCTAssertEqual(browser.selectedTabIDs, Set(kept))
+            XCTAssertEqual(browser.reopenTitle, "Reopen 2 Cleared Tabs")
+
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.count, 1)
+            XCTAssertTrue(browser.tabs[0].isBlank)
+            XCTAssertEqual(browser.reopenTitle, "Reopen 3 Cleared Tabs")
+        }
+    }
+
+    func testClearKeepsShiftPickedRangeBesideTheActiveSplit() {
+        withBrowser(count: 5) { browser, tabs in
+            browser.prefs.splitView = true
+            browser.prefs.clearKeepsFront = true
+            browser.pair(tabs[1], with: tabs[2], onLeft: true)
+            browser.select(tabs[2])
+            browser.extendTabSelection(to: tabs[3], modifiers: .shift)
+            XCTAssertEqual(browser.selectedTabIDs, Set([tabs[2].id, tabs[3].id]))
+
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.map(\.id), [tabs[1].id, tabs[2].id, tabs[3].id])
+            XCTAssertEqual(browser.visibleTabIDs, Set([tabs[1].id, tabs[2].id]))
+            XCTAssertEqual(browser.reopenTitle, "Reopen 2 Cleared Tabs")
         }
     }
 

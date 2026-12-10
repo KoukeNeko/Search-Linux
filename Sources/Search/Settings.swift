@@ -151,9 +151,24 @@ struct SettingsPanel: View {
         .onChange(of: query) { _, words in
             if let tabID { browser.settingsQueries[tabID] = words.isEmpty ? nil : words }
         }
+        // Advanced open in a tab stays open when the tab is gone back to,
+        // so the place kept in it is still there.
+        .onAppear { if let tabID, let kept = browser.settingsAdvanced[tabID] { advancedOpen.formUnion(kept) } }
+        .onChange(of: advancedOpen) { _, open in
+            if let tabID { browser.settingsAdvanced[tabID] = open.isEmpty ? nil : open }
+        }
         .onAppear { if page == .whatsNew { sawNews() } }
         .onChange(of: page) { _, page in if page == .whatsNew { sawNews() } }
     }
+
+    /// Where this tab keeps how far down the section on screen was read:
+    /// none for the card or the find field's results.
+    private var scrollKey: String? {
+        guard asTab, let tabID, !searching else { return nil }
+        return SettingsPanel.scrollKey(tab: tabID, page: page)
+    }
+
+    static func scrollKey(tab: UUID, page: Page) -> String { "\(tab.uuidString)/\(page.rawValue)" }
 
     private func sawNews() {
         if worth == nil {
@@ -449,6 +464,10 @@ struct SettingsPanel: View {
                     .padding(.horizontal, 24)
                     .frame(maxWidth: asTab ? SettingsPanel.column : .infinity)
                     .frame(maxWidth: .infinity)
+                    // A Settings tab gone back to opens as far down as it
+                    // was read, its own for each section (not the find
+                    // field's results, nor a row gone to from them).
+                    .modifier(SettingsScrollKept(browser: browser, key: scrollKey, goingTo: lit != nil))
                 }
                 .onAppear { if let lit { reader.scrollTo(lit, anchor: .center) } }
             }
@@ -930,6 +949,7 @@ struct SettingsPanel: View {
                 if alert.runModal() == .alertFirstButtonReturn { icloud.erase() }
             }
         case "quit.confirm": Switch(on: $prefs.confirmsQuit)
+        case "markdown.local": Switch(on: $prefs.localMarkdown)
         case "downloads.folder":
             // With several profiles, each has its own line under the row.
             if !profiles.several {
@@ -985,6 +1005,10 @@ struct SettingsPanel: View {
         case "window.menuBarOver": Switch(on: $prefs.menuBarOverPage)
         case "window.squareFolded": Switch(on: $prefs.squareFolded)
         case "address.shown": Switch(on: $prefs.addressLine)
+        case "address.siteOnly": Switch(on: $prefs.siteOnlyAddress)
+        case "address.paneToolbars": Switch(on: $prefs.paneToolbars)
+        case "address.floatingOnCommand": Switch(on: $prefs.floatingAddressOnCommand)
+        case "address.floatingOnClick": Switch(on: $prefs.floatingAddressOnClick)
         case "fold.loadingLine": Switch(on: $prefs.showsLoadingLine)
         case "scrollbars.fade": Switch(on: $prefs.scrollbarsFade)
         case "address.width": Segmented(options: AddressWidth.allCases.map { ($0, $0.title) }, selection: $prefs.addressWidth)
@@ -1053,6 +1077,7 @@ struct SettingsPanel: View {
             ))
         case "motion.instant": Switch(on: $prefs.instantMotion)
         case "motion.downloads": Switch(on: $prefs.animatesDownloads)
+        case "motion.snappySpaces": Switch(on: $prefs.snappySpaces)
         case "note.split": Always()
         default: EmptyView()
         }
@@ -1073,9 +1098,11 @@ struct SettingsPanel: View {
         case "tabs.privateWindow": Switch(on: $prefs.privateTabsInSeparateWindow)
         case "tabs.newPrivate": Switch(on: $prefs.newTabsArePrivate)
         case "tabs.newEveryTime": Switch(on: $prefs.newTabEveryTime)
+        case "tabs.newAfterCurrent": Switch(on: $prefs.newTabAfterCurrent)
         case "tabs.keepWindow": Switch(on: $prefs.keepWindowAfterLast)
         case "tabs.closeWindowWithPage": Switch(on: $prefs.closesWindowWithLastPage)
         case "tabs.closeUnderField": Switch(on: $prefs.closeUnderField)
+        case "tabs.closeGroupedTabs": Switch(on: $prefs.closesGroupedTabs)
         case "tabs.closeGoesBack": Switch(on: $prefs.closeGoesBack)
         case "home.tiles": Switch(on: $prefs.homeTiles)
         case "tabs.switcherBehindFirst": Switch(on: $prefs.switcherBehindFirst)
@@ -1090,6 +1117,7 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "tabs.mirror": Switch(on: $prefs.mirrorsTabs)
+        case "tabs.livePages": Switch(on: $prefs.movesLivePages)
         case "tabs.lazy": Switch(on: $prefs.lazyTabs)
         case "tabs.sleep":
             VStack(alignment: .leading, spacing: 7) {
@@ -1104,6 +1132,7 @@ struct SettingsPanel: View {
         case "tabs.sleep.selfSaving": Switch(on: $prefs.sleepsSelfSaving)
         case "pins.colours": Switch(on: $prefs.pinColours)
         case "tabs.memory": Switch(on: $prefs.showsTabMemory)
+        case "tabs.pullRequestStatus": Switch(on: $prefs.showsPullRequestStatus)
         case "tabs.close.after":
             Picker("", selection: $prefs.tabLife) {
                 ForEach(TabLife.allCases) { life in
@@ -1165,7 +1194,7 @@ struct SettingsPanel: View {
                         .opacity(draftProblem == nil ? 1 : 0.4)
                 }
             }
-        case "links.little": Switch(on: $prefs.littleLinks)
+        case "links.little": ExternalLinkDestination(little: $prefs.littleLinks, usesSpaces: prefs.usesSpaces)
         case "links.little.tabs": Switch(on: $prefs.linksFindTabs)
         case "float.style": Segmented(options: FloatStyle.allCases.map { ($0, $0.title) }, selection: $prefs.floatStyle)
         case "float.own":
@@ -1225,7 +1254,9 @@ struct SettingsPanel: View {
         case "spaces.links": Switch(on: $prefs.sendsLinksToSpaces)
         case "spaces.buttons": Switch(on: $prefs.spaceButtons)
         case "spaces.dots": Switch(on: $prefs.spaceDots)
+        case "spaces.plus": Switch(on: $prefs.spacePlus)
         case "spaces.heading": Switch(on: $prefs.spaceHeading)
+        case "spaces.wrap": Switch(on: $prefs.wrapSpaces)
         case "spaces.spread": Switch(on: $prefs.spreadDoor)
         case "spaces.spreadPages": Switch(on: $prefs.spreadPages)
         case "links.ask": Switch(on: $prefs.asksSpaceForLinks)
@@ -1303,7 +1334,11 @@ struct SettingsPanel: View {
             }
         case "notifications.ask": Switch(on: $prefs.siteNotifications)
         case "privacy.forget": Pill("Forget choices") { browser.forgetCaptureChoices() }
-        case "clear.history": Pill("Clear") { browser.clearHistory() }
+        case "clear.history":
+            HStack(spacing: 8) {
+                Pill("Export…") { browser.exportHistory() }
+                Pill("Clear…") { browser.clearBrowsingData() }
+            }
         case "clear.cookies": Pill("Sign out of everything") { browser.clearSites() }
         case "clear.cache": Pill("Clear") { browser.clearCache() }
         default: EmptyView()
@@ -1439,6 +1474,11 @@ struct SettingsPanel: View {
         case "profiles":
             if !searched {
                 ProfileList(browser: browser)
+                    .under()
+            }
+        case "spaces":
+            if !searched, prefs.usesSpaces {
+                SpaceList(browser: browser)
                     .under()
             }
         case "spaces.links":
@@ -1814,6 +1854,21 @@ struct EarlierChoices: View {
                 }
             }
         }
+    }
+}
+
+private struct ExternalLinkDestination: View {
+    @Binding var little: Bool
+    let usesSpaces: Bool
+
+    var body: some View {
+        Picker("Open links from other apps in", selection: $little) {
+            Text("Small window").tag(true)
+            Text(usesSpaces ? "Tab in last-used space" : "Browser tab").tag(false)
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
     }
 }
 
@@ -2394,6 +2449,23 @@ struct LabelledSwitch: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.muted)
             Switch(on: $on)
+        }
+    }
+}
+
+
+/// A Settings tab's scroll view, kept where it was read to under `key`;
+/// not taken back there when it opens on a row gone to (`goingTo`).
+private struct SettingsScrollKept: ViewModifier {
+    let browser: Browser
+    let key: String?
+    var goingTo = false
+
+    func body(content: Content) -> some View {
+        // Always there, so a key coming or going never makes the section
+        // a new view (it would lose its place, and its state, itself).
+        content.scrollKept(goingTo ? nil : key.flatMap { browser.settingsScrolls[$0] }) { offset in
+            if let key { browser.settingsScrolls[key] = offset }
         }
     }
 }

@@ -145,19 +145,22 @@ struct KeyCombo: Codable, Hashable {
     /// What is held with the top row to pick a tab: ⌘, or ⌃ with spaces on ⌘.
     static var tabNumberModifier: NSEvent.ModifierFlags { spacesOnCommand ? .control : .command }
 
-    /// Whether the tabs' numbers should show: their modifier held, alone
-    /// or with others, as ⌘ always was.
+    /// Whether the tabs' numbers should show while their modifier is held.
     static func holdsTabNumbers(_ flags: NSEvent.ModifierFlags) -> Bool {
-        flags.contains(tabNumberModifier)
+        holdsNumbers(tabNumberModifier, in: flags)
     }
 
     /// What is held with the top row to go to a space: ⌃, or ⌘ with spaces on ⌘.
     static var spaceNumberModifier: NSEvent.ModifierFlags { spacesOnCommand ? .command : .control }
 
-    /// Whether the spaces' numbers should show (idea 1451): their modifier
-    /// held, alone or with others, as the tabs' is.
+    /// Whether the spaces' numbers should show while their modifier is held (idea 1451).
     static func holdsSpaceNumbers(_ flags: NSEvent.ModifierFlags) -> Bool {
-        flags.contains(spaceNumberModifier)
+        holdsNumbers(spaceNumberModifier, in: flags)
+    }
+
+    private static func holdsNumbers(_ modifier: NSEvent.ModifierFlags, in flags: NSEvent.ModifierFlags) -> Bool {
+        // Clear the hints before macOS takes the screenshot key, including ⌃ for copying to the clipboard.
+        flags.contains(modifier) && !flags.contains([.command, .shift])
     }
 
     /// The tab numbers as menus write them: "⌘1–⌘9", or "⌃1–⌃9".
@@ -247,6 +250,7 @@ struct Command: Identifiable {
         Command("file.import", "Bring Things Over…", .file, nil) { $0.bringingIn = "" },
         Command("file.exportSpaces", "Export Spaces…", .file, nil) { $0.exportSpaces() },
         Command("file.exportBookmarks", "Export Bookmarks…", .file, nil) { $0.exportBookmarks() },
+        Command("file.exportHistory", "Export History…", .file, nil) { $0.exportHistory() },
         Command("file.share", "Share…", .file, nil) { $0.share() },
         Command("file.savePage", "Save Page As…", .file, nil) { $0.savePage() },
         Command("file.exportPDF", "Export as PDF…", .file, nil) { $0.exportPDF() },
@@ -266,12 +270,16 @@ struct Command: Identifiable {
 
         Command("view.sidebar", "Show Tabs in Sidebar", .view, KeyCombo("s", shift: true)) { $0.toggleSidebar() },
         Command("view.fold", "Hide Sidebar or Tab Bar", .view, KeyCombo("s")) { $0.toggleFold() },
+        // As Arc's View › Show Toolbar: the address row above the page, on or off.
+        Command("view.toolbar", "Show Toolbar", .view, nil) { $0.prefs.toggleToolbar() },
+        Command(Command.floatingSidebar, "Toggle Floating Sidebar", .view, nil) { $0.toggleFloatingSidebar() },
         // Every tab group of the space at once, as Arc's folders (⌥⌘[ and ⌥⌘],
         // beside ⌘[ and ⌘], which go back and forward).
         Command("view.foldGroups", "Fold All Groups", .view, KeyCombo("[", option: true)) { $0.foldAllGroups(true) },
         Command("view.unfoldGroups", "Unfold All Groups", .view, KeyCombo("]", option: true)) { $0.foldAllGroups(false) },
         Command("view.reload", "Reload Page", .view, KeyCombo("r")) { $0.reload() },
         Command("view.reloadOrigin", "Reload Page From Origin", .view, KeyCombo("r", option: true)) { $0.reload(fromOrigin: true) },
+        Command(SiteDataReload.command, SiteDataReload.title, .view, nil) { $0.clearSiteAndReload() },
         Command("view.reader", "Reading Mode", .view, KeyCombo("r", shift: true)) { $0.toggleReader() },
         Command("view.float", "Float Video", .view, KeyCombo("p", shift: true)) { $0.toggleFloat() },
         // Native always-on-top window level (#1974). No default key so nothing
@@ -400,7 +408,7 @@ struct Command: Identifiable {
         },
         Command("history.archive", "Archived Tabs…", .history, nil) { $0.archiving = true },
         Command("history.clearData", "Clear Browsing Data…", .history, KeyCombo("delete", shift: true)) { $0.clearBrowsingData() },
-        Command("history.clear", "Clear History", .history, nil) { $0.clearHistory() },
+        Command("history.clear", "Clear History…", .history, nil) { $0.clearBrowsingData() },
     ] + (1...9).map { number in
         Command("spaces.\(number)", "Space \(number)", .spaces,
                 KeyCombo(String(number), command: false, control: true)) { browser in
@@ -770,6 +778,7 @@ extension Command {
     /// The recent-tabs switcher's id (⌃Tab unless changed).
     static let recentTabs = "tabs.recent"
     static let downloadsPanel = "history.toggleDownloadsPanel"
+    static let floatingSidebar = "view.floatingSidebar"
 
     /// Split View's commands: with it off, not listed, and their keys go on
     /// to the page.

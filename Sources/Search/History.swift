@@ -478,12 +478,16 @@ final class History: ObservableObject {
         if first { save() } else { owed = true }
     }
 
-    /// How far back Clear History reaches, matching Safari's choices (#1835).
+    /// How far back Clear History reaches: Safari's choices (#1835), then Brave's, and a custom start.
     enum Span: String, CaseIterable, Identifiable {
         case lastHour
         case today
         case todayAndYesterday
+        case lastDay
+        case lastWeek
+        case lastMonth
         case all
+        case custom
 
         var id: String { rawValue }
 
@@ -492,12 +496,16 @@ final class History: ObservableObject {
             case .lastHour: return "The last hour"
             case .today: return "Today"
             case .todayAndYesterday: return "Today and yesterday"
+            case .lastDay: return "Last 24 hours"
+            case .lastWeek: return "Last 7 days"
+            case .lastMonth: return "Last 30 days"
             case .all: return "All history"
+            case .custom: return "Custom…"
             }
         }
 
-        /// The earliest moment cleared, or nil for all history.
-        func cutoff(now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        /// The earliest moment cleared, or nil for all history or an unset custom date.
+        func cutoff(now: Date = Date(), calendar: Calendar = .current, custom: Date? = nil) -> Date? {
             switch self {
             case .lastHour:
                 return now.addingTimeInterval(-3600)
@@ -506,8 +514,16 @@ final class History: ObservableObject {
             case .todayAndYesterday:
                 let startOfToday = calendar.startOfDay(for: now)
                 return calendar.date(byAdding: .day, value: -1, to: startOfToday) ?? startOfToday.addingTimeInterval(-86_400)
+            case .lastDay:
+                return now.addingTimeInterval(-86_400)
+            case .lastWeek:
+                return calendar.date(byAdding: .day, value: -7, to: now) ?? now.addingTimeInterval(-7 * 86_400)
+            case .lastMonth:
+                return calendar.date(byAdding: .day, value: -30, to: now) ?? now.addingTimeInterval(-30 * 86_400)
             case .all:
                 return nil
+            case .custom:
+                return custom
             }
         }
     }
@@ -755,6 +771,27 @@ final class History: ObservableObject {
         return nil
     }
 
+    /// Where Return goes once the grey ending has finished the field: the
+    /// row it was finished from, at that row's own address, as a click on
+    /// the row goes. "youtube" finished as youtube.com from a visit to
+    /// www.youtube.com went to https://youtube.com and was sent on by the
+    /// site, and YouTube then drew its page as if signed out while a click
+    /// on the same row came in signed in. Nil when no row reads exactly as
+    /// the field does, and the words are taken as an address as before.
+    static func finishedPlace(_ completed: String, among options: [Suggestion]) -> URL? {
+        let text = completed.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        let places = options.filter { $0.kind != .open && $0.kind != .elsewhere && !$0.kind.isCommand && $0.tab == nil }
+        // The order the ending was looked for in: history, then bookmarks.
+        for option in places.filter({ $0.kind != .bookmark }) + places.filter({ $0.kind == .bookmark }) {
+            for (key, target) in endings(of: option) where key.caseInsensitiveCompare(text) == .orderedSame {
+                guard let typed = Address.url(from: key), identity(for: typed) == target else { continue }
+                return option.url
+            }
+        }
+        return nil
+    }
+
     /// What a row can be finished as, and the page that has to come of it.
     /// Its address as shown; and for a www site, the name without the www,
     /// as the field always finished it: "app" still becomes apple.com, and
@@ -912,6 +949,13 @@ final class History: ObservableObject {
     func flush() {
         if let loading { loaded(loading) }
         write(now: true)
+    }
+
+    /// Whatever the file holds, read in now if it is still being read: for
+    /// an export, which must not save a space's history half-loaded (or
+    /// empty, the first time it is asked for).
+    func settleLoad() {
+        if let loading { loaded(loading) }
     }
 
     private func write(now: Bool) {

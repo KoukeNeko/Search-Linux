@@ -75,7 +75,8 @@ struct TabBar: View {
                 // theirs, only as tall as they are: above and below them is
                 // title bar too.
                 DragStrip(reserved: lights + dot + leading + (making ? min(540, row.room) : row.run) + Metrics.tabGap + Metrics.plusWidth, trailing: doors + 12,
-                          band: making ? nil : TabBar.band, onDoubleClick: { browser.newTabByHand() })
+                          band: making ? nil : TabBar.band, onDoubleClick: { browser.newTabByHand() },
+                          menu: { [weak b = browser] in b.map { ColumnMenu.make(for: $0, strip: true) } })
                 // And the corner the lights sit in, which is title bar too —
                 // with the stretch past the plus a full row still keeps
                 // (Metrics.tabRowHold), where to take hold when tabs fill it.
@@ -83,7 +84,7 @@ struct TabBar: View {
                     .frame(width: lights)
                     // Search's own buttons there in full screen, when
                     // Settings asks (FullScreenLights, idea 1679).
-                    .overlay { if browser.ownLights { FullScreenLights(vertical: false) } }
+                    .overlay { if browser.ownLightsShown { FullScreenLights(vertical: false) } }
 
                 HStack(spacing: Metrics.tabGap) {
                     // Back, forward and reload by the lights, when asked.
@@ -231,13 +232,15 @@ struct TabBar: View {
                         // for the space a slide brings from further along
                         // (beside, Browser.mapDrawn).
                         SwipeSided(side: browser.mapDrawn) { _ in
-                            if spaceAt > 0 {
-                                page(beside(spaceAt - 1, -1), in: geo.size.width, pill: above)
+                            // Round the ends too, while the spaces wrap.
+                            let before = browser.spaceIndex(spaceAt, step: -1), after = browser.spaceIndex(spaceAt, step: 1)
+                            if before >= 0 {
+                                page(beside(before, -1), in: geo.size.width, pill: above)
                                     .modifier(SwipeShift(offset: browser.spaceSwipeOffset, by: -Metrics.strip))
                                     .accessibilityHidden(true)
                             }
-                            if spaceAt + 1 < browser.spaces.count {
-                                page(beside(spaceAt + 1, 1), in: geo.size.width, pill: below)
+                            if after < browser.spaces.count {
+                                page(beside(after, 1), in: geo.size.width, pill: below)
                                     .modifier(SwipeShift(offset: browser.spaceSwipeOffset, by: Metrics.strip))
                                     .accessibilityHidden(true)
                             }
@@ -815,9 +818,11 @@ struct Helm: View {
     @ObservedObject var browser: Browser
     /// One above the other, for the column of icons.
     var vertical = false
+    /// One page of a split's own doors (PaneToolbar); nil, the page in front.
+    var tab: Tab? = nil
 
     var body: some View {
-        if let tab = browser.active {
+        if let tab = tab ?? browser.active {
             Wheel(browser: browser, tab: tab, nav: tab.nav, vertical: vertical)
         } else {
             // Nowhere to go and nothing to reload: the doors stay in place,
@@ -838,7 +843,7 @@ struct Helm: View {
     }
 
     private struct Wheel: View {
-        let browser: Browser
+        @ObservedObject var browser: Browser
         @ObservedObject var tab: Tab
         @ObservedObject var nav: Navigation
         var vertical = false
@@ -850,6 +855,7 @@ struct Helm: View {
                 // Each can be hidden in Settings › Appearance (idea 815).
                 if !browser.prefs.hidesBack {
                     Door(icon: "chevron.left", help: "Back", shortcut: "tabs.back", held: { Rewind.menu(tab, back: true, in: browser) }) {
+                        front()
                         browser.backClick(from: tab)
                     }
                     .overlay {
@@ -864,6 +870,7 @@ struct Helm: View {
                 }
                 if !browser.prefs.hidesForward {
                     Door(icon: "chevron.right", help: "Forward", shortcut: "tabs.forward", held: { Rewind.menu(tab, back: false, in: browser) }) {
+                        front()
                         browser.forwardClick(from: tab)
                     }
                     .overlay {
@@ -878,31 +885,44 @@ struct Helm: View {
                 }
                 // Reload, or stop while it is still coming.
                 if !browser.prefs.hidesReload {
-                Door(
-                    icon: nav.loading ? "xmark" : "arrow.clockwise",
-                    // Stop's ⌘. is the Mac's own, not one of Settings › Shortcuts.
-                    help: nav.loading ? "Stop   ⌘." : "Reload",
-                    shortcut: nav.loading ? nil : "view.reload"
-                ) {
-                    if nav.loading { tab.stop() } else { browser.reload() }
-                }
-                .disabled(!tab.isWeb)
-                .opacity(tab.isWeb ? 1 : Helm.dimmed)
-                // The menu's second item is the reason for it: ⌥⌘R has no
-                // button. Nothing to offer while the door is Stop.
-                .contextMenu {
-                    if !nav.loading && tab.isWeb {
-                        Button("Reload Page") { browser.reload() }
-                            .shortcut("view.reload")
-                        Button("Reload Page From Origin") { browser.reload(fromOrigin: true) }
-                            .shortcut("view.reloadOrigin")
+                    let enabled = nav.loading ? tab.isWeb : browser.reloadTargets().contains(where: \.isWeb)
+                    Door(
+                        icon: nav.loading ? "xmark" : "arrow.clockwise",
+                        // Stop's ⌘. is the Mac's own, not one of Settings › Shortcuts.
+                        help: nav.loading ? "Stop   ⌘." : "Reload",
+                        shortcut: nav.loading ? nil : "view.reload"
+                    ) {
+                        front()
+                        if nav.loading { tab.stop() } else { browser.reload() }
                     }
-                }
+                    .disabled(!enabled)
+                    .opacity(enabled ? 1 : Helm.dimmed)
+                    // ⌥⌘R has no button. Nothing to offer while the door is Stop.
+                    .contextMenu {
+                        if !nav.loading && enabled {
+                            Button("Reload Page") { front(); browser.reload() }
+                                .shortcut("view.reload")
+                        }
+                        if !nav.loading && tab.isWeb {
+                            Button("Reload Page From Origin") { front(); browser.reload(fromOrigin: true) }
+                                .shortcut("view.reloadOrigin")
+                            Button(SiteDataReload.title) { browser.clearSiteAndReload() }
+                                .shortcut(SiteDataReload.command)
+                                .disabled(!browser.canClearSiteAndReload)
+                        }
+                    }
                 }
             }
             .animation(Motion.quick, value: back)
             .animation(Motion.quick, value: forward)
             .animation(Motion.quick, value: nav.loading)
+        }
+
+        /// A split page's door, pressed: that page to the front first, as a
+        /// click on it would, so the browser's back, forward and reload,
+        /// which act on the page in front, act on this one.
+        private func front() {
+            if browser.activeID != tab.id { browser.focusPane(tab) }
         }
     }
 }
@@ -1160,14 +1180,14 @@ private struct TabPill: View, Equatable {
             browser.goHome(tab)
         }) {
             browser.clearTabSelection()
-            browser.select(tab)
+            browser.select(tab, taking: true)
         })
         .modifier(OneClick(double: false) {
             guard !selectedOnPress, TabClick.flags.intersection([.command, .shift, .option]).isEmpty else { return }
             // A pinned square is already its page: a click on it does no more.
             guard !(live && pinned) else { return }
             browser.clearTabSelection()
-            if live { browser.beginTabEdit(tab) } else { browser.select(tab) }
+            if live { browser.beginTabEdit(tab) } else { browser.select(tab, taking: true) }
         })
         .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: !editing))
         .overlay { MiddleClick(act: close) }
@@ -1278,7 +1298,8 @@ private struct TabPill: View, Equatable {
                 // The page is translated (Translate.swift).
                 TranslateSign(tab: tab, colour: colour)
                 TitleAtRest(label: tab.label, rest: rest, shown: atRest, hovering: hovering,
-                            size: 12.5, colour: colour, roomy: false, dim: dim, record: tab.id, memory: memory, tidy: tab.glint)
+                            size: 12.5, colour: colour, roomy: false, dim: dim, record: tab.id, memory: memory,
+                            tidy: tab.glint, pullRequestStatus: tab.pullRequestStatus)
             }
 
             Spacer(minLength: Metrics.tabSpring)
@@ -1532,6 +1553,10 @@ struct Carried: ViewModifier {
                         // After the update, which works out the half of a
                         // pair that was picked up.
                         lift(at: value.location)
+                        // Over another tab's middle, the split it would make
+                        // is shown on that row (TabMerge): not also a place
+                        // among the rows to move to (showPlace).
+                        if splitting, let showPlace, TabMerge.shared.shown != nil { showPlace(index) }
                         if splitting || crossed || overPage { return }
                         // A tab of a group, or one over a group, lands where
                         // it is let go (see GroupDropFrames.resolve) rather
@@ -1569,10 +1594,25 @@ struct Carried: ViewModifier {
                             // before anything else here.
                             let cancelled: Bool
                             if case .cancelled = finished.drop { cancelled = true } else { cancelled = false }
-                            if land?(cancelled ? nil : value.location) != true {
+                            // A split shown, onto a tab or a page, is what
+                            // letting go makes: the place among the rows a
+                            // row shows (showPlace) is called off for it.
+                            let splits: Bool
+                            switch finished.drop {
+                            case .onto, .stage: splits = true
+                            default: splits = false
+                            }
+                            if splits { _ = land?(nil) }
+                            if splits || land?(cancelled ? nil : value.location) != true {
                                 switch finished.drop {
-                                case .stage(let target, let onLeft):
-                                    browser.pair(source, with: target, onLeft: onLeft)
+                                case .stage(let target, let edge):
+                                    // A tab of a split carries the whole split.
+                                    if browser.split(for: source).map({ !$0.contains(target.id) }) == true {
+                                        browser.dropGroup(source, onto: target, on: edge)
+                                    } else {
+                                        browser.pair(source, with: target, on: edge,
+                                                     whole: browser.dropsOnWholeSplit(source, onto: target))
+                                    }
                                 case .onto(let target, let onLeft):
                                     // The pair stands where the tab it was
                                     // let go on is (Browser.pair).
@@ -2368,9 +2408,7 @@ struct TabMenu: View {
         Button("Put to Sleep") { browser.sleepByHand(tab) }
         .disabled(browser.awake(because: tab, byHand: true) != nil)
         Divider()
-        if browser.putsAway(tab) {
-            // A grouped tab's page: put away, as its minus does, or closed
-            // for real, out of the group (idea 1189).
+        if browser.canPutAway(tab) {
             Button("Put Away") { browser.putAway(tab) }
             Button("Close Tab") { browser.close(tab) }
         } else {
@@ -2386,7 +2424,7 @@ struct TabMenu: View {
         // ⌘⇧T, and the History menu's Recently Closed, where few think to
         // look for it: here too, where tabs are closed.
         Button(browser.reopenTitle) { browser.reopen() }
-            .disabled(browser.ghosts.isEmpty)
+            .disabled(browser.ghosts.isEmpty && Browsers.lastClosedAt == nil)
     }
 }
 

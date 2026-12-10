@@ -318,6 +318,8 @@ extension Browsers {
         // put away here it waited for the pointer to go back to the edge.
         // The new window's own watch takes it in once the pointer leaves.
         next.peeking = current.folded && current.peeking
+        next.floatingSidebarHeld = next.peeking && current.floatingSidebarHeld
+        current.floatingSidebarHeld = false
         guard let window = next.window else {
             becameKey(next)
             return
@@ -426,7 +428,7 @@ extension Browser {
     /// its own, or past the last the card for a new one — unless another
     /// profile's spaces come next.
     func drawsPage(after at: Int) -> Bool {
-        at < spaces.count && (at + 1 < spaces.count || makingSpace || profileBeyond(1) == nil)
+        at < spaces.count && (at + 1 < spaces.count || makingSpace || (profileBeyond(1) == nil && !spacesWrap))
     }
 }
 

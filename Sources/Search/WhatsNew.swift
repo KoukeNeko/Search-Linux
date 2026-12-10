@@ -83,6 +83,10 @@ enum WhatsNew {
         Toggle(title: "AI on pages", detail: "Summarize a page or ask about it. Choose where it runs in Settings › AI.",
                since: "1.0.5", get: { $0.ai }, set: { $0.ai = $1 }),
     ] : []) + [
+        Toggle(title: "⌘T opens after current too", detail: "With New tab position on After current, ⌘T's new tab goes right after the tab you're on.",
+               since: "1.0.27", get: { $0.newTabAfterCurrent }, set: { $0.newTabAfterCurrent = $1 },
+               shown: { $0.newTabPlace == .next }, settingsID: "tabs.newAfterCurrent"),
+
         Toggle(title: "Window buttons beside the tabs in full screen", detail: "Close and leave full screen without the pointer going to the top.",
                since: "1.0.25", get: { $0.lightsInFullScreen }, set: { $0.lightsInFullScreen = $1 }, settingsID: "window.lightsFullScreen"),
 
@@ -98,7 +102,7 @@ enum WhatsNew {
                since: "1.0.25", get: { $0.tabPreviews }, set: { $0.tabPreviews = $1 },
                shown: { $0.sidebar }, settingsID: "tabs.preview"),
 
-        Toggle(title: "Clear keeps the tab you're on", detail: "A first click on Clear closes the tabs behind it, a second that one too.",
+        Toggle(title: "Clear keeps the tab you're on", detail: "The first click keeps the tab on screen and any tabs you've picked.",
                since: "1.0.25", get: { $0.clearKeepsFront }, set: { $0.clearKeepsFront = $1 }, settingsID: "tabs.clearKeepsFront"),
 
         Toggle(title: "⌘T always opens another tab", detail: "Even with an empty new tab already open, as in Safari.",
@@ -305,6 +309,47 @@ enum WhatsNew {
 
     /// Newest first. A release fills in its counts, settings and lines.
     static let releases: [Release] = [
+        Release(version: "1.0.28", changes: 5, fixes: 3,
+                settings: ["tabs.closeGroupedTabs"],
+                lines: [
+                    "Search opens again on macOS 14 Sonoma.",
+                    "⌘Return in ⌘T's field opens exactly what you typed.",
+                    "View › Clear Site Data and Reload… clears the site you're on, after asking.",
+                    "The + after the last space's button can be turned off.",
+                ],
+                highlights: [
+                    Highlight(symbol: "checkmark.shield", title: "Back on macOS 14",
+                              text: "Search opens again on macOS 14 Sonoma, where 1.0.25 to 1.0.27 stopped at launch."),
+                    Highlight(symbol: "arrow.clockwise", title: "Clear Site Data and Reload",
+                              text: "In the View menu: the site's cookies, storage and cache, after asking."),
+                    Highlight(symbol: "return", title: "Exactly what you typed",
+                              text: "⌘Return in ⌘T's field opens your address or search as typed, in a new tab."),
+                    Highlight(symbol: "square.stack", title: "One ⌘W for a group",
+                              text: "Off until you turn it on in Settings › Tabs: ⌘W closes grouped tabs in one press."),
+                ]),
+        Release(version: "1.0.27", changes: 34, fixes: 47,
+                settings: ["address.siteOnly", "address.paneToolbars", "address.floatingOnCommand", "address.floatingOnClick",
+                           "tabs.newAfterCurrent", "tabs.livePages", "spaces.heading", "spaces.wrap", "motion.snappySpaces",
+                           "keys.singleNavigation", "tabs.pullRequestStatus", "markdown.local"],
+                lines: [
+                    "Split View stacks pages one above the other too, up to four in any mix, as in Arc.",
+                    "View › Show Toolbar puts the address above the page.",
+                    "A + after the last space's button makes a new space, and a space's sign-ins can change after it is made.",
+                    "Auto-play offers Safari's three choices, and pop-unders are refused with Block Ads and Trackers on.",
+                    "File › Export History…, and Clear History… for a time range.",
+                ],
+                highlights: [
+                    Highlight(symbol: "rectangle.split.2x2", title: "Split View as in Arc",
+                              text: "Drop a tab on a page's top or bottom edge to stack them, up to four pages in any mix."),
+                    Highlight(symbol: "menubar.rectangle", title: "An address bar above the page",
+                              text: "View › Show Toolbar, with only the site shown and a toolbar on each page of a split if you like."),
+                    Highlight(symbol: "play.rectangle", title: "Auto-play as in Safari",
+                              text: "Allow All, Stop Media with Sound or Never, in Settings › General."),
+                    Highlight(symbol: "hand.raised", title: "No more pop-unders",
+                              text: "With Block Ads and Trackers on, a first click no longer opens an ad in a new tab."),
+                    Highlight(symbol: "puzzlepiece.extension", title: "Extensions keep up",
+                              text: "LastPass and Proton Pass stay signed in, and All sites no longer runs scripts many times over."),
+                ]),
         Release(version: "1.0.26", changes: 8, fixes: 16,
                 settings: ["spaces.dots", "tabs.sleep.dimWaitingPins"],
                 lines: [
@@ -556,6 +601,50 @@ enum WhatsNew {
 
     /// Newest first.
     static let notes: [Notes] = [
+        Notes(
+            version: "1.0.28", date: "9 December 2026",
+            headline: "Search opens again on macOS 14 Sonoma, and your fixes.",
+            new: [
+                "⌘Return in ⌘T's field opens exactly what you typed, and the empty floating ⌘T menu starts on Open Blank Tab.",
+                "View › Clear Site Data and Reload… clears the site you're on, after asking.",
+                "⌘W closing grouped tabs in one press, off until you turn it on.",
+            ],
+            better: [
+                "The + after the last space's button can be turned off.",
+            ],
+            fixed: [
+                "Search stopping at launch on macOS 14 Sonoma since 1.0.25.",
+                "⇧⌘B bookmarking the page under ⌘T's field instead of the address typed in it.",
+                "Tab numbers covering pinned icons while you take a screenshot.",
+            ]
+        ),
+        Notes(
+            version: "1.0.27", date: "9 December 2026",
+            headline: "Split View laid out as in Arc, an address bar above the page, and your fixes.",
+            new: [
+                "Split View stacks pages one above the other too, up to four in any mix.",
+                "View › Show Toolbar puts the address above the page, with only the site and a toolbar on each page of a split if you like.",
+                "A + after the last space's button makes a new space, and a space's sign-ins can change after it is made.",
+                "Auto-play offers Safari's three choices, and pop-unders are refused with Block Ads and Trackers on.",
+                "File › Export History…, Clear History… for a time range, Bookmark All Tabs… and New Bookmark… for an address you type.",
+                "⌘T after the tab you're on, one live page across windows, wrapping spaces, single-key navigation and more, each off until you turn it on.",
+            ],
+            better: [
+                "Reload Page reloads every tab you picked, and Google Meet's mini window has Back to tab.",
+                "Several coding agents can use Search at once.",
+                "The window no longer lags as it zooms or goes full screen, and a swipe between spaces carries their colours with it.",
+            ],
+            fixed: [
+                "Bookmark names emptied by opening the bookmark list.",
+                "An extension set to All sites running its scripts many times over.",
+                "LastPass and Proton Pass losing their sign-in.",
+                "Developer Tools Full quitting Search on very large numbers, and an extension's shortcut stopping Search at launch.",
+                "YouTube staying black where an ad was taken out.",
+                "Google Sheets refusing edits with dark pages on.",
+                "iCloud sync deleting a space made on the other Mac.",
+                "A pinned Gmail showing another profile's unread count.",
+            ]
+        ),
         Notes(
             version: "1.0.26", date: "6 December 2026",
             headline: "No more quitting on macOS 15, and your fixes.",

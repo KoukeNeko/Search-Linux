@@ -123,11 +123,8 @@ struct IconTileRow<Content: View>: View {
         HStack(spacing: 8) {
             content
             if titled {
-                Text(tab.label.isEmpty ? "New Tab" : tab.label)
-                    .font(.system(size: prefs.sideTitle))
+                IconColumnTitle(tab: tab, size: prefs.sideTitle)
                     .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
                     // Where it is drawn, for the bench (`icons` with
                     // "opened"). Test runs only.
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
@@ -141,7 +138,7 @@ struct IconTileRow<Content: View>: View {
                     .onTapGesture {
                         guard interactive else { return }
                         browser.clearTabSelection()
-                        browser.select(tab)
+                        browser.select(tab, taking: true)
                     }
                     .contextMenu { if interactive { TabMenu(browser: browser, tab: tab, close: close) } }
                     .transition(.opacity)
@@ -164,11 +161,8 @@ struct PinSquareTitle: View {
     @State private var hovering = false
 
     var body: some View {
-        Text(tab.label.isEmpty ? "New Tab" : tab.label)
-            .font(.system(size: prefs.sideTitle))
+        IconColumnTitle(tab: tab, size: prefs.sideTitle)
             .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
-            .lineLimit(1)
-            .truncationMode(.tail)
             .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
                 if Store.testing { IconTitles.pins[tab.id] = $0 }
             }
@@ -179,10 +173,23 @@ struct PinSquareTitle: View {
             .onHover { hovering = $0 }
             .onTapGesture {
                 browser.clearTabSelection()
-                browser.select(tab)
+                browser.select(tab, taking: true)
             }
             .contextMenu { TabMenu(browser: browser, tab: tab, close: close) }
             .transition(.opacity)
+    }
+}
+
+private struct IconColumnTitle: View {
+    @ObservedObject var tab: Tab
+    let size: CGFloat
+
+    var body: some View {
+        Text(tab.label.isEmpty ? "New Tab" : tab.label)
+            .font(.system(size: size))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .pullRequestSign(tab.pullRequestStatus, spacing: 8)
     }
 }
 
@@ -302,14 +309,14 @@ struct IconTile: View {
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .modifier(TabPress(enabled: interactive && !browser.isPickedAmongOthers(tab), active: live, selected: $selectedOnPress, pressing: $pressed) {
             browser.clearTabSelection()
-            browser.select(tab)
+            browser.select(tab, taking: true)
         })
         .modifier(OneClick(double: live) {
             guard interactive, !selectedOnPress, TabClick.flags.intersection([.command, .shift, .option]).isEmpty else { return }
             browser.clearTabSelection()
             // The tile you're on has no room for its address: a click opens
             // the field over the page, as ⌘L does in this column.
-            if live { browser.beginTabEdit(tab) } else { browser.select(tab) }
+            if live { browser.beginTabEdit(tab) } else { browser.select(tab, taking: true) }
         })
         .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: interactive))
         .overlay { if interactive { MiddleClick(act: close) } }

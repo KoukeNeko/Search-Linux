@@ -24,7 +24,7 @@ final class FollowFileTests: XCTestCase {
             .map { String($0.prefix { $0.isLetter || $0.isNumber }) })
         XCTAssertEqual(read, [
             "look", "navigationLeft", "sidebar", "sidePosition", "sideHides", "roomyTabs", "sideIcons", "sideWidth",
-            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "bookmarksBar", "alwaysShowsDownloads",
+            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "showsPullRequestStatus", "bookmarksBar", "alwaysShowsDownloads",
             "foldsToIcons", "instantMotion", "compactStrip",
             // Look and layout settings added since, each read again as it was
             // added: the column's slide, buttons at the top, the card in full
@@ -60,6 +60,8 @@ final class FollowFileTests: XCTestCase {
             "bookmarksIconsOnly",
             // The address bar above the page or in the sidebar (#15).
             "addressPlace",
+            // The address field can float while the bar stays visible (#2200).
+            "floatingAddressOnCommand",
             // A double click beside the tabs acts as the title bar (idea 1447).
             "tabRowDoubleClickLikeTitleBar",
             // The window's buttons beside the tabs in full screen (idea 1679).
@@ -74,6 +76,8 @@ final class FollowFileTests: XCTestCase {
             "extensionsAtAddress",
             // Bigger pinned squares with Roomier tabs (idea 1484).
             "roomySquares",
+            // Arc's address bar: only the site, and a row on each page of a split.
+            "siteOnlyAddress", "paneToolbars", "floatingAddressOnClick",
         ])
     }
 

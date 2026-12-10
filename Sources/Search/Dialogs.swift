@@ -17,10 +17,15 @@ import WebKit
 final class HeldQuestion {
     private let show: () -> Void
     private var drop: (() -> Void)?
+    /// Asked over its page, whichever window that is in now: an alert,
+    /// confirm, prompt or file chooser. Any other is a card of the window
+    /// that held it (see handOverQuestions).
+    let travels: Bool
 
-    init(show: @escaping () -> Void, drop: @escaping () -> Void) {
+    init(show: @escaping () -> Void, drop: @escaping () -> Void, travels: Bool = false) {
         self.show = show
         self.drop = drop
+        self.travels = travels
     }
 
     func present() {
@@ -116,7 +121,7 @@ extension Browser {
     /// answer a dismissed dialog gives. A peek hidden behind another tab
     /// (see peekInFront) waits the same way, until it is in front again.
     @discardableResult
-    func ask(from webView: WKWebView, show: @escaping () -> Void, drop: @escaping () -> Void) -> HeldQuestion? {
+    func ask(from webView: WKWebView, travels: Bool = false, show: @escaping () -> Void, drop: @escaping () -> Void) -> HeldQuestion? {
         let known = tabs + parkedTabs + [peekTab].compactMap { $0 }
         // Questions from tabs that have gone some other way than close(_:).
         for id in heldDialogs.keys where !known.contains(where: { $0.id == id }) {
@@ -127,9 +132,30 @@ extension Browser {
             show()
             return nil
         }
-        let question = HeldQuestion(show: show, drop: drop)
+        let question = HeldQuestion(show: show, drop: drop, travels: travels)
         heldDialogs[tab.id, default: []].append(question)
         return question
+    }
+
+    /// A page going to another window with its tab, Move the page to the
+    /// window you're using on (Twins.takeLivePage, handOffLivePages): what
+    /// it asked here, still waiting. An alert, confirm, prompt or file
+    /// chooser goes with it, to be asked over the page there when its tab
+    /// is in front (takeQuestions). Any other, a card of this window's, is
+    /// answered no, as when a page goes out of a pair, and the page may ask
+    /// again where it is.
+    func handOverQuestions(for id: Tab.ID) -> [HeldQuestion] {
+        let held = heldDialogs.removeValue(forKey: id) ?? []
+        for question in held where !question.travels { question.dismiss() }
+        return held.filter(\.travels)
+    }
+
+    /// Questions handed over with a page come to (handOverQuestions), held
+    /// here until its tab is in front, or asked at once if it is.
+    func takeQuestions(_ held: [HeldQuestion], for id: Tab.ID) {
+        guard !held.isEmpty else { return }
+        if activeID == id { return held.forEach { $0.present() } }
+        heldDialogs[id, default: []] += held
     }
 
     func webView(
@@ -141,7 +167,7 @@ extension Browser {
         if let tab = paneAsking(webView) {
             return askInPane(tab, frame: frame, message: message, kind: .alert) { _, _ in completionHandler() }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: message)
             alert.addButton(withTitle: "OK")
             Dialogs.show(alert, over: webView) { _ in completionHandler() }
@@ -157,7 +183,7 @@ extension Browser {
         if let tab = paneAsking(webView) {
             return askInPane(tab, frame: frame, message: message, kind: .confirm) { ok, _ in completionHandler(ok) }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: message)
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
@@ -179,7 +205,7 @@ extension Browser {
                 completionHandler(ok ? (text ?? "") : nil)
             }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: prompt)
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
@@ -216,7 +242,7 @@ extension Browser {
             Dialogs.askedInTest.append("Choose a file (\(frame.securityOrigin.host))")
             return completionHandler(nil)
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = parameters.allowsDirectories
@@ -309,6 +335,18 @@ extension Browser {
             completionHandler(.performDefaultHandling, nil)
             return
         }
+        // One question for all the page's connections meeting this
+        // certificate at once (TrustAnswers, #2054): this one waits on it if
+        // it is up already, or takes the answer given a moment ago.
+        let asker = tab.id
+        let asks = TrustAnswers.shared.join(excuse, tab: asker) { ok in
+            if ok {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+        }
+        guard asks else { return }
         // Over its own tab only, as a page's own questions are (see ask).
         // Always the same question, whatever the network: a name it could
         // be told to soften the wording for is a name a network in the
@@ -323,13 +361,13 @@ extension Browser {
                 alert.addButton(withTitle: "Continue Anyway")
                 Dialogs.show(alert, over: webView) { answer in
                     guard answer == .alertSecondButtonReturn else {
-                        completionHandler(.cancelAuthenticationChallenge, nil)
+                        TrustAnswers.shared.answer(excuse, tab: asker, ok: false)
                         return
                     }
                     Dialogs.excused.insert(excuse)
-                    completionHandler(.useCredential, URLCredential(trust: trust))
+                    TrustAnswers.shared.answer(excuse, tab: asker, ok: true)
                 }
-            }, drop: { completionHandler(.cancelAuthenticationChallenge, nil) })
+            }, drop: { TrustAnswers.shared.answer(excuse, tab: asker, ok: false) })
         }
         // Wi-Fi that wants a sign-in answers every https name with a
         // certificate of its own, and "can't prove who it is" over google.com
@@ -344,7 +382,7 @@ extension Browser {
         Task { @MainActor in
             if await CaptivePortal.shared.confirm() {
                 tab.failure = "This Wi-Fi needs you to sign in first."
-                completionHandler(.cancelAuthenticationChallenge, nil)
+                TrustAnswers.shared.answer(excuse, tab: asker, ok: false)
             } else {
                 question()
             }
