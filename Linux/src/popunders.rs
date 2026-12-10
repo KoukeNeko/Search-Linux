@@ -38,9 +38,29 @@ pub fn refuses(target: &str, page: &str, link: &str, sized: bool) -> bool {
     ![page, link].iter().any(|own| site(own).as_deref() == Some(target.as_str()))
 }
 
+/// Whether a new window's `geometry` is one the page asked for. WebKitGTK gives a window that names
+/// no size the window's default size (not its size on screen, which leaves out the frame's shadow,
+/// nor its size maximized), at least 100 and kept within the screen. Its toolbars show either way,
+/// so they can't tell, as the Mac's do.
+/// shortcut: X11's work area is the bound rather than the monitor; a window whose default size is
+/// past it on a desktop with panels counts as sized, and is let through.
+pub fn sized(geometry: (i32, i32), default: (i32, i32), screen: Option<(i32, i32)>) -> bool {
+    let kept = |side: i32, bound: Option<i32>| bound.map_or(side.max(100), |b| side.max(100).min(b));
+    geometry != default && geometry != (kept(default.0, screen.map(|s| s.0)), kept(default.1, screen.map(|s| s.1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sized_windows() {
+        // What the on-screen pass saw: the window 1190x730 on screen, 1200x740 by default.
+        assert!(!sized((1200, 740), (1200, 740), Some((1280, 800))), "no size named");
+        assert!(sized((690, 356), (1200, 740), Some((1280, 800))), "width=400,height=300 and the chrome");
+        assert!(!sized((1280, 800), (1500, 900), Some((1280, 800))), "a default past the screen, kept on it");
+        assert!(!sized((1500, 900), (1500, 900), None));
+    }
 
     #[test]
     fn pop_unders() {

@@ -166,6 +166,16 @@ pub fn edge(x: f64, y: f64, rect: (f64, f64, f64, f64), allowed: &[Edge]) -> Opt
         .map(|(side, _)| side)
 }
 
+/// Whether `side` of page `rect` lies on the whole split's outside rather than facing another page.
+fn outer(side: Edge, rect: (f64, f64, f64, f64), whole: (f64, f64, f64, f64)) -> bool {
+    match side {
+        Edge::Left => rect.0 <= whole.0 + 1.0,
+        Edge::Right => rect.0 + rect.2 >= whole.0 + whole.2 - 1.0,
+        Edge::Top => rect.1 <= whole.1 + 1.0,
+        Edge::Bottom => rect.1 + rect.3 >= whole.1 + whole.3 - 1.0,
+    }
+}
+
 /// Whether a tab of the sidebar is being dragged.
 pub fn dragging() -> bool {
     DRAGGING.get().is_some()
@@ -262,15 +272,24 @@ impl Browser {
             pages.insert(place, page.clone());
             self.split_laid(pages, laid);
         } else {
-            // From outside: on the whole split's edge, where it takes one.
+            // From outside: on a page's side that faces another page, between them; on the whole
+            // split's outer edge, where it takes one (the Mac's dropsOnWholeSplit).
             let Some(whole) = pages.iter().filter_map(rect).reduce(|a, b| {
                 let (left, top) = (a.0.min(b.0), a.1.min(b.1));
                 (left, top, (a.0 + a.2).max(b.0 + b.2) - left, (a.1 + a.3).max(b.1 + b.3) - top)
             }) else {
                 return false;
             };
+            let inner = pages.iter().enumerate().find_map(|(i, p)| {
+                let r = rect(p)?;
+                edge(x, y, r, &Edge::ALL).filter(|side| !outer(*side, r, whole)).map(|side| (i, side))
+            });
             let allowed: Vec<Edge> = Edge::ALL.into_iter().filter(|e| laid.takes_whole(*e)).collect();
-            let Some(place) = edge(x, y, whole, &allowed).and_then(|side| laid.insert_whole(side)) else { return false };
+            let place = match inner {
+                Some((to, side)) => laid.insert_beside(to, side),
+                None => edge(x, y, whole, &allowed).and_then(|side| laid.insert_whole(side)),
+            };
+            let Some(place) = place else { return false };
             pages.insert(place, page.clone());
             self.split_laid(pages, laid);
         }
@@ -301,20 +320,28 @@ impl Browser {
         self.split_of(vec![left, right]);
     }
 
-    /// `page` beside the tab in front: joins its split while there is room, a lane of its own at
-    /// the end, or starts one.
+    /// `page` beside the tab in front: in its split, after the page with the keyboard, while there
+    /// is room, or a split of the two. A full split takes no more (the Mac's openInSplit).
     pub fn split_with(self: &Rc<Self>, front: &adw::TabPage, page: &adw::TabPage) {
         let mut pages = self.pair.borrow().clone();
         let mut laid = LAID.with_borrow(Layout::clone);
-        if pages.first() != Some(front) || pages.len() >= MOST {
+        if pages.first() != Some(front) {
             pages = vec![front.clone()];
             laid = Layout::flat(1, STACKED.get());
         }
-        if !pages.contains(page) {
-            pages.push(page.clone());
-            laid.lanes.push(1);
+        if pages.contains(page) {
+            return;
         }
+        let at = self.current().and_then(|c| pages.iter().position(|p| *p == c)).unwrap_or(0);
+        let Some(place) = laid.insert_beside(at, if laid.down { Edge::Bottom } else { Edge::Right }) else { return };
+        pages.insert(place, page.clone());
         self.split_laid(pages, laid);
+    }
+
+    /// Whether Show Beside This Tab has room for `page`: no split, or one with room or with it in.
+    pub fn split_takes(&self, page: &adw::TabPage) -> bool {
+        let pages = self.pair.borrow();
+        pages.len() < MOST || pages.contains(page)
     }
 
     /// A tab leaving the split (closed, say): the others stay as they were laid while there are two.
@@ -401,8 +428,32 @@ impl Browser {
     /// row of its own (the Mac's PaneToolbar): back, forward and reload for that page, its address,
     /// a click on which edits it in the field, and a button to close it.
     fn pane(self: &Rc<Self>, page: &adw::TabPage, view: &webkit::WebView) -> gtk::Widget {
+        // An empty page shows a new tab's page over it until it goes somewhere (the Mac's HomeGrid in a blank pane).
+        let body: gtk::Widget = match self.tab(page, |t| t.url.is_empty() && !t.private).filter(|blank| *blank).and_then(|_| self.home()) {
+            Some(home) => {
+                let over = gtk::Overlay::builder().child(view).build();
+                over.add_overlay(&home);
+                // A click on it gives that page the keyboard first, so a tile or the field goes there.
+                let click = gtk::GestureClick::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+                let v = view.downgrade();
+                click.connect_pressed(move |_, _, _, _| {
+                    if let Some(v) = v.upgrade() {
+                        v.grab_focus();
+                    }
+                });
+                home.add_controller(click);
+                let h = home.downgrade();
+                view.connect_uri_notify(move |v| {
+                    if let Some(h) = h.upgrade().filter(|_| v.uri().is_some_and(|u| !u.is_empty())) {
+                        h.set_visible(false);
+                    }
+                });
+                over.upcast()
+            }
+            None => view.clone().upcast(),
+        };
         if !self.settings.borrow().pane_toolbars {
-            return view.clone().upcast();
+            return body;
         }
         let bar = gtk::Box::builder().spacing(4).margin_start(6).margin_end(6).margin_top(4).margin_bottom(4).build();
         let button = |icon: &str, tip: &str| gtk::Button::builder().icon_name(icon).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
@@ -454,8 +505,8 @@ impl Browser {
         let pane = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
         pane.append(&bar);
         pane.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        view.set_vexpand(true);
-        pane.append(view);
+        body.set_vexpand(true);
+        pane.append(&body);
         pane.upcast()
     }
 
@@ -475,10 +526,12 @@ impl Browser {
                             paned.set_end_child(gtk::Widget::NONE);
                         }
                     }
-                    // Under its own row (pane).
+                    // Under its own row (pane), or under a new tab's page (pane).
                     Some(parent) => {
                         if let Some(pane) = parent.downcast_ref::<gtk::Box>() {
                             pane.remove(&view);
+                        } else if let Some(over) = parent.downcast_ref::<gtk::Overlay>() {
+                            over.set_child(gtk::Widget::NONE);
                         }
                     }
                     None => {}
@@ -547,6 +600,22 @@ mod tests {
         let mut laid = Layout { down: false, lanes: vec![2] };
         laid.normalize();
         assert_eq!(laid, Layout::flat(2, true));
+    }
+
+    #[test]
+    fn inner_and_outer_sides() {
+        // Two side by side, 6 apart: the left one's right side and the right one's left face each other.
+        let whole = (0.0, 0.0, 1006.0, 800.0);
+        let (left, right) = ((0.0, 0.0, 500.0, 800.0), (506.0, 0.0, 500.0, 800.0));
+        assert!(outer(Edge::Left, left, whole) && outer(Edge::Top, left, whole) && outer(Edge::Bottom, left, whole));
+        assert!(!outer(Edge::Right, left, whole));
+        assert!(!outer(Edge::Left, right, whole) && outer(Edge::Right, right, whole));
+        // The right one's left side, where a tab from outside goes between the two.
+        let side = edge(520.0, 400.0, right, &Edge::ALL);
+        assert_eq!(side, Some(Edge::Left));
+        let mut laid = Layout::flat(2, false);
+        assert_eq!(laid.insert_beside(1, Edge::Left), Some(1));
+        assert_eq!(laid.lanes, vec![1, 1, 1]);
     }
 
     #[test]

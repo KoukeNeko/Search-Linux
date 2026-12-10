@@ -152,6 +152,33 @@ thread_local! {
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// Form entries typed and not sent, asked before a page is opened again elsewhere (groups.rs).
     static DRAFTS: webkit::UserScript = webkit::UserScript::for_world(include_str!("drafts.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+    /// A page that changes its icon after loading says to what (the Mac's IconRelay): WebKit asks
+    /// for a page's icon once, so Search fetches the new one (live_icon). Changes close together are
+    /// one, at most every two seconds; the top page only.
+    pub static LIVE_ICON: webkit::UserScript = webkit::UserScript::for_world(r#"(function () {
+  if (!document.head) return;
+  var timer = null, last = 0;
+  var icon = function (n) { return n && n.nodeType === 1 && n.tagName === 'LINK' && /(^|\s)icon(\s|$)/i.test(n.getAttribute('rel') || ''); };
+  var now = function () { var href = ''; document.querySelectorAll('link[rel]').forEach(function (l) { if (icon(l) && l.href) href = l.href; }); return href; };
+  var told = now();
+  var touched = function (r) {
+    if (icon(r.target)) return true;
+    for (var i = 0; i < r.addedNodes.length; i++) if (icon(r.addedNodes[i])) return true;
+    for (var j = 0; j < r.removedNodes.length; j++) if (icon(r.removedNodes[j])) return true;
+    return false;
+  };
+  new MutationObserver(function (records) {
+    if (!records.some(touched)) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      last = Date.now();
+      var href = now();
+      if (!href || href === told || href.length > 400000) return;
+      told = href;
+      window.webkit.messageHandlers.search.postMessage(JSON.stringify({ icon: href }));
+    }, Math.max(500, 2000 - (Date.now() - last)));
+  }).observe(document.head, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel'] });
+})();"#, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
     /// Every Dusk script made, by the sites it was for, the one for now last: each page's is
@@ -192,7 +219,67 @@ pub fn local_text(uri: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// A page's address without its fragment: the page an icon it drew belongs to.
+pub fn page_of(uri: &str) -> &str {
+    uri.split('#').next().unwrap_or(uri)
+}
+
+/// The largest icon fetched, in bytes. Icons are a few kilobytes.
+const ICON_MOST: usize = 256 * 1024;
+
+/// The bytes of a `data:` address (a count drawn into the icon by the page is one), base64 or
+/// %-escaped; None for anything else.
+fn data_uri(uri: &str) -> Option<Vec<u8>> {
+    let (meta, body) = uri.strip_prefix("data:")?.split_once(',')?;
+    let body = glib::Uri::unescape_bytes(body, None).ok()?;
+    let bytes = if meta.to_ascii_lowercase().ends_with(";base64") {
+        let text: String = String::from_utf8_lossy(&body).chars().filter(|c| !c.is_whitespace()).collect();
+        glib::base64_decode(&text)
+    } else {
+        body.to_vec()
+    };
+    (!bytes.is_empty() && bytes.len() <= ICON_MOST).then_some(bytes)
+}
+
 impl Browser {
+    /// An icon `page`'s page changed to after loading (LIVE_ICON), fetched here as WebKit asks once,
+    /// and worn by that tab alone until it goes to another page (the Mac's Tab.liveIcon).
+    pub fn live_icon(self: &Rc<Self>, page: &adw::TabPage, href: &str) {
+        let Some(at) = self.tab(page, |t| (!t.private).then(|| page_of(&t.url).to_string())).flatten() else { return };
+        let (b, p) = (Rc::downgrade(self), page.downgrade());
+        let wear = move |bytes: glib::Bytes| {
+            let (Some(b), Some(p)) = (b.upgrade(), p.upgrade()) else { return };
+            // Gone to another page meanwhile: not that page's icon.
+            if page_of(&b.url(&p)) != at {
+                return;
+            }
+            match gtk::gdk::Texture::from_bytes(&bytes) {
+                Ok(texture) => {
+                    b.tab(&p, |t| t.live_icon = at);
+                    p.set_icon(Some(&texture));
+                }
+                Err(trouble) => eprintln!("search: a page's new icon didn't read: {trouble}"),
+            }
+        };
+        if let Some(bytes) = data_uri(href) {
+            return wear(glib::Bytes::from_owned(bytes));
+        }
+        if !href.starts_with("http://") && !href.starts_with("https://") {
+            return;
+        }
+        use soup::prelude::*;
+        // shortcut: a session of its own sends no cookies; an icon behind a sign-in stays the old one.
+        let session = crate::proxy::session();
+        session.set_timeout(15);
+        let Ok(message) = soup::Message::new("GET", href) else { return };
+        let m = message.clone();
+        session.send_and_read_async(&message, glib::Priority::LOW, NO_CANCEL, move |got| {
+            if let Some(bytes) = got.ok().filter(|b| m.status() == soup::Status::Ok && b.len() <= ICON_MOST) {
+                wear(bytes);
+            }
+        });
+    }
+
     /// The page script says when the page is darkened or let go, and what it measured, and a frame
     /// asks; either way the frames hear from the page. A site measured anew (not in a private tab)
     /// is in every page's script from then on.
@@ -767,6 +854,17 @@ mod tests {
         assert_eq!(super::local_text(&uri(&dir)), None);
         assert_eq!(super::local_text("https://example.com/notes.conf"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn icon_addresses() {
+        use super::{data_uri, page_of};
+        assert_eq!(data_uri("data:image/png;base64,iVBO Rw0K").as_deref(), Some(&b"\x89PNG\r\n"[..]));
+        assert_eq!(data_uri("data:image/svg+xml,%3Csvg%2F%3E").as_deref(), Some(&b"<svg/>"[..]));
+        assert_eq!(data_uri("data:image/png;base64,"), None, "nothing in it");
+        assert_eq!(data_uri("https://example.org/icon.png"), None);
+        assert_eq!(page_of("https://mail.example.org/u/0/#inbox"), "https://mail.example.org/u/0/");
+        assert_eq!(page_of("https://example.org/"), "https://example.org/");
     }
 
     #[test]

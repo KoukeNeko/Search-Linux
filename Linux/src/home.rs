@@ -3,7 +3,7 @@
 
 use crate::{address, store::{Bookmark, Settings}, Browser};
 use adw::prelude::*;
-use gtk::{gio, pango};
+use gtk::{gio, glib, pango};
 use std::{collections::HashMap, rc::Rc};
 
 /// The Mac app's backgrounds behind a blank tab (HomeTheme.swift): (id, name, from, to, angle);
@@ -47,6 +47,14 @@ fn theme_css(s: &Settings) -> String {
 impl Browser {
     /// An empty tab shows your most visited places until it goes somewhere.
     pub fn show_home(&self, page: &adw::TabPage) {
+        let Some(holder) = self.tab(page, |t| t.holder.clone()) else { return };
+        if let Some(home) = self.home() {
+            holder.set_child(Some(&home));
+        }
+    }
+
+    /// The new tab's page: the places you go most, on the background chosen; None with neither.
+    pub fn home(&self) -> Option<gtk::Widget> {
         STYLE.with(|style| {
             style.get_or_init(|| {
                 let provider = gtk::CssProvider::new();
@@ -56,7 +64,6 @@ impl Browser {
             });
         });
         let theme = self.settings.borrow().home_theme.clone();
-        let Some(holder) = self.tab(page, |t| t.holder.clone()) else { return };
         let mut top: Vec<_> = self.history.borrow().iter().map(|v| (v.count, v.title.clone(), v.url.clone())).collect();
         top.sort_by(|a, b| b.0.cmp(&a.0));
         let tiles = gtk::FlowBox::builder().max_children_per_line(4).min_children_per_line(2).selection_mode(gtk::SelectionMode::None).column_spacing(12).row_spacing(12).homogeneous(true).build();
@@ -79,7 +86,7 @@ impl Browser {
             }
         }
         if sites.is_empty() && theme.is_empty() {
-            return;
+            return None;
         }
         let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).valign(gtk::Align::Center).margin_top(24).margin_bottom(24).margin_start(24).margin_end(24).build();
         if !sites.is_empty() {
@@ -91,7 +98,7 @@ impl Browser {
             let dark = if adw::StyleManager::default().is_dark() { "-dark" } else { "" };
             home.add_css_class(&format!("home-{theme}{dark}"));
         }
-        holder.set_child(Some(&home));
+        Some(home.upcast())
     }
 
     /// The background as the settings now say, on every new tab open.
@@ -135,22 +142,102 @@ impl Browser {
         });
     }
 
-    /// The bookmarks outside folders as buttons, then each top folder as a menu.
+    /// Each top folder as a menu, then the bookmarks outside folders as buttons; what the window's
+    /// width can't hold goes into a » at the end, a menu of the rest (the Mac's BookmarksBar), so
+    /// the bar never makes the window wider.
     pub fn fill_marks_bar(&self, marks: &[Bookmark], folders: &HashMap<String, gio::Menu>) {
         while let Some(child) = self.marks_bar.first_child() {
             self.marks_bar.remove(&child);
         }
+        let row = gtk::Box::builder().spacing(GAP).build();
+        // Each one on the bar, and as it is in the »'s menu.
+        let mut items: Vec<(gtk::Widget, gio::MenuItem)> = Vec::new();
         let mut tops: Vec<&String> = folders.keys().filter(|path| !path.contains(" / ")).collect();
         tops.sort();
         for name in tops {
-            self.marks_bar.append(&gtk::MenuButton::builder().label(name).menu_model(&folders[name]).css_classes(["flat"]).build());
+            let button = gtk::MenuButton::builder().label(name).menu_model(&folders[name]).css_classes(["flat"]).build();
+            items.push((button.upcast(), gio::MenuItem::new_submenu(Some(name), &folders[name])));
         }
         for b in marks.iter().filter(|b| b.folder.is_empty()).take(30) {
-            let label = gtk::Label::builder().label(if b.title.is_empty() { &b.url } else { &b.title }).ellipsize(pango::EllipsizeMode::End).max_width_chars(18).build();
+            let name = if b.title.is_empty() { &b.url } else { &b.title };
+            let label = gtk::Label::builder().label(name).ellipsize(pango::EllipsizeMode::End).max_width_chars(18).build();
             let button = gtk::Button::builder().child(&label).tooltip_text(&b.url).css_classes(["flat"]).build();
             button.set_action_name(Some("win.open-url"));
             button.set_action_target_value(Some(&b.url.to_variant()));
-            self.marks_bar.append(&button);
+            let item = gio::MenuItem::new(Some(name), None);
+            item.set_action_and_target_value(Some("win.open-url"), Some(&b.url.to_variant()));
+            items.push((button.upcast(), item));
         }
+        for (widget, _) in &items {
+            row.append(widget);
+        }
+        // The row clipped to the bar's width, the » over its end.
+        let clip = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::Never).hexpand(true).child(&row).build();
+        let rest = gio::Menu::new();
+        let more = gtk::MenuButton::builder().child(&gtk::Label::new(Some("»"))).tooltip_text("More Bookmarks").menu_model(&rest).css_classes(["flat"]).halign(gtk::Align::End).visible(false).build();
+        let bar = gtk::Overlay::builder().child(&clip).hexpand(true).build();
+        bar.add_overlay(&more);
+        self.marks_bar.append(&bar);
+        // Widths as last measured shown: one hidden measures nothing.
+        let widths = std::cell::RefCell::new(vec![0; items.len()]);
+        let shown = std::cell::Cell::new(items.len());
+        clip.hadjustment().connect_changed(move |adjustment| {
+            let mut widths = widths.borrow_mut();
+            for ((widget, _), width) in items.iter().zip(widths.iter_mut()) {
+                if widget.is_visible() {
+                    *width = widget.measure(gtk::Orientation::Horizontal, -1).1;
+                }
+            }
+            let more_width = more.measure(gtk::Orientation::Horizontal, -1).1.max(24) + GAP;
+            let fits = fit(&widths, adjustment.page_size() as i32, more_width);
+            if fits == shown.replace(fits) {
+                return;
+            }
+            rest.remove_all();
+            for (i, (widget, item)) in items.iter().enumerate() {
+                if i >= fits {
+                    rest.append_item(item);
+                }
+                // Not while the bar is being laid out.
+                let (widget, on) = (widget.clone(), i < fits);
+                glib::idle_add_local_once(move || widget.set_visible(on));
+            }
+            more.set_visible(fits < items.len());
+        });
+    }
+}
+
+/// The space between two on the bookmarks bar.
+const GAP: i32 = 2;
+
+/// How many, from the first, the bookmarks bar holds in `room`, given their widths: all of them if
+/// they fit, or as many as fit beside the », `more` wide (the Mac's BookmarksBar.fit).
+fn fit(widths: &[i32], room: i32, more: i32) -> usize {
+    let all = widths.iter().sum::<i32>() + GAP * widths.len().saturating_sub(1) as i32;
+    if all <= room {
+        return widths.len();
+    }
+    let mut end = 0;
+    for (i, width) in widths.iter().enumerate() {
+        end += if i == 0 { 0 } else { GAP } + width;
+        if end > room - more {
+            return i;
+        }
+    }
+    widths.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookmarks_bar_fit() {
+        assert_eq!(fit(&[100, 100, 100], 400, 30), 3, "all fit, no »");
+        assert_eq!(fit(&[100, 100, 100], 304, 30), 3, "exactly, the gaps counted");
+        // 100 + 2 + 100 = 202 fits in 250 - 30; a third doesn't.
+        assert_eq!(fit(&[100, 100, 100], 250, 30), 2);
+        assert_eq!(fit(&[100, 100, 100], 120, 30), 0, "none beside the »");
+        assert_eq!(fit(&[], 0, 30), 0);
     }
 }

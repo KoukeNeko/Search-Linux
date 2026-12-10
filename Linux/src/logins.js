@@ -130,7 +130,8 @@
         if (!opt) continue;
         el.value = opt.value;
       } else {
-        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, k === "street-address" || el.tagName === "TEXTAREA" ? v : v.replace(/\n/g, ", "));
+        // A street's lines in a one-line box joined by commas, as the Mac's (an <input> drops a newline).
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, el.tagName === "TEXTAREA" ? v : v.replace(/\s*\n\s*/g, ", "));
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));

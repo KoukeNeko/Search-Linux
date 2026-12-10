@@ -99,6 +99,9 @@ struct Tab {
     put_away: String,
     /// The device toolbar's emulation, while it is up (devices.rs).
     device: Option<devices::Emu>,
+    /// The address whose page changed its icon after loading (extras.rs live_icon): WebKit's own
+    /// icon for it no longer replaces that one.
+    live_icon: String,
 }
 
 /// What View › Show Toolbar off moves to the sidebar's top (`show_toolbar`), as Arc's: the page's
@@ -711,7 +714,7 @@ impl Browser {
         let id = self.next_tab.replace(self.next_tab.get() + 1);
         // A tab opened from a grouped one, a link's or a copy, is in its group (the Mac's opener).
         let group = after.filter(|_| !private).and_then(|p| self.group_of(p)).unwrap_or_default();
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None, live_icon: String::new() });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -892,8 +895,22 @@ impl Browser {
             b.show_progress(&p);
         });
         if !private {
-            let p = page.clone();
-            view.connect_favicon_notify(move |view| p.set_icon(view.favicon().as_ref()));
+            let (b, p) = (self.clone(), page.clone());
+            view.connect_favicon_notify(move |view| {
+                // One its page drew itself stays while the tab is on that page (the Mac's keepsLiveIcon).
+                let uri = view.uri().unwrap_or_default();
+                let keep = b.tab(&p, |t| {
+                    let same = !t.live_icon.is_empty() && t.live_icon == extras::page_of(&uri);
+                    if !same {
+                        t.live_icon.clear();
+                    }
+                    same
+                });
+                if keep != Some(true) {
+                    p.set_icon(view.favicon().as_ref());
+                }
+            });
+            content.add_script(&extras::LIVE_ICON.with(Clone::clone));
         }
         let (b, p) = (self.clone(), page.clone());
         view.connect_load_changed(move |view, event| {
@@ -976,10 +993,8 @@ impl Browser {
             }
             let (b, opener) = (b.clone(), opener.clone());
             view.connect_ready_to_show(move |view| {
-                // WebKitGTK gives a window that names no size the size of the one it came from.
-                let sized = view.window_properties().is_some_and(|w| {
-                    let g = w.geometry();                    (g.width(), g.height()) != (b.window.width(), b.window.height())
-                });
+                let screen = b.window.surface().and_then(|s| gtk::prelude::WidgetExt::display(&b.window).monitor_at_surface(&s)).map(|m| (m.geometry().width(), m.geometry().height()));
+                let sized = view.window_properties().is_some_and(|w| popunders::sized((w.geometry().width(), w.geometry().height()), b.window.default_size(), screen));
                 if sized {
                     b.tabs.set_selected_page(&page);
                     return;
@@ -998,9 +1013,11 @@ impl Browser {
         let (b, p) = (self.clone(), page.clone());
         view.connect_decide_policy(move |view, decision, kind| {
             if kind == webkit::PolicyDecisionType::Response {
-                // What WebKit can't show is kept as a download; a file of this computer's that reads as text is shown.
+                // What WebKit can't show is kept as a download; a file of this computer's that reads as text is
+                // shown, and one it shows as plain text read as UTF-8 rather than Latin-1 (the Mac's LocalText).
                 let response = decision.downcast_ref::<webkit::ResponsePolicyDecision>();
-                if let Some(r) = response.filter(|r| r.is_main_frame_main_resource() && !r.is_mime_type_supported()) {
+                let plain = |r: &webkit::ResponsePolicyDecision| r.response().and_then(|x| x.mime_type()).is_some_and(|m| m.eq_ignore_ascii_case("text/plain"));
+                if let Some(r) = response.filter(|r| r.is_main_frame_main_resource() && (!r.is_mime_type_supported() || plain(r))) {
                     let uri = r.request().and_then(|q| q.uri()).unwrap_or_default();
                     if let Some(text) = extras::local_text(&uri) {
                         decision.ignore();
@@ -1008,8 +1025,10 @@ impl Browser {
                         glib::idle_add_local_once(move || view.load_bytes(&glib::Bytes::from_owned(text), Some("text/plain"), Some("UTF-8"), Some(&uri)));
                         return true;
                     }
-                    decision.download();
-                    return true;
+                    if !r.is_mime_type_supported() {
+                        decision.download();
+                        return true;
+                    }
                 }
             } else if let Some(action) = decision.downcast_ref::<webkit::NavigationPolicyDecision>().and_then(|d| d.navigation_action()) {
                 if kind == webkit::PolicyDecisionType::NavigationAction {
@@ -1575,6 +1594,10 @@ impl Browser {
         }
         if let Some(press) = said["press"].as_str() {
             return popunders::pressed(page, press == "mouse", said["link"].as_str().unwrap_or_default());
+        }
+        // LIVE_ICON (extras.rs).
+        if let Some(href) = said["icon"].as_str() {
+            return self.live_icon(page, href);
         }
         // snap.js.
         if said["snap"].is_object() {
@@ -2224,6 +2247,7 @@ impl Browser {
         self.tabs.connect_setup_menu(move |_, page| {
             if let Some(page) = page {
                 b.state_of("menu-pin", page.is_pinned());
+                b.enable("menu-split", b.split_takes(page));
                 b.fill_group_menu(page);
                 b.menu_page.replace(Some(page.clone()));
             }
@@ -2297,6 +2321,7 @@ impl Browser {
             let (b2, r) = (b.clone(), row.clone());
             menu.connect_pressed(move |_, _, x, y| {
                 b2.state_of("menu-pin", page.is_pinned());
+                b2.enable("menu-split", b2.split_takes(&page));
                 b2.fill_group_menu(&page);
                 b2.menu_page.replace(Some(page.clone()));
                 let popover = gtk::PopoverMenu::from_model(Some(&b2.tab_menu));
