@@ -7,8 +7,12 @@
 //! agent is a copy of the pages' settings with the device's, the page reloaded so the site sees it.
 //! WebKitGTK answers prefers-color-scheme from the desktop for every view at once, so light or dark
 //! is done as reduced motion is, by the page's media rules rewritten in Search's own world.
-//! The device pixel ratio isn't emulated: WebKit has no way to. The device list is a few of Chrome
-//! DevTools' (EmulatedDevices.ts, Copyright The Chromium Authors, BSD-3-Clause).
+//! Throttling holds each request of the tab's page for a network's latency, or fails them all when
+//! offline, in the page's web process (web_request.c), as the Mac's DevTools hold a page's requests;
+//! the bandwidth isn't limited: WebKitGTK has no network emulation.
+//! The device pixel ratio isn't emulated: WebKit has no way to; page zoom changes
+//! window.devicePixelRatio alone, not srcset, image-set() or resolution media queries. The device
+//! list is a few of Chrome DevTools' (EmulatedDevices.ts, Copyright The Chromium Authors, BSD-3-Clause).
 
 use crate::{Browser, NO_CANCEL};
 use adw::prelude::*;
@@ -67,7 +71,18 @@ const ORIENTATIONS: [(&str, f64, f64, f64); 6] = [
     ("Display down", 0.0, 180.0, 0.0),
 ];
 
-const STRINGS: [&str; 5] = ["device", "device-scheme", "device-vision", "device-location", "device-orientation"];
+/// Chromium's presets, with the latency the Mac's DevTools hold each request for (ms), and whether
+/// every request fails.
+const NETWORKS: [(&str, u32, bool, &str); 4] = [
+    ("Fast 4G", 165, false, "165 ms latency (8.1 Mbps down, 1.35 Mbps up on the device)"),
+    ("Slow 4G", 563, false, "562.5 ms latency (1.44 Mbps down, 675 kbps up on the device)"),
+    ("3G", 2000, false, "2,000 ms latency (400 kbps down, 400 kbps up on the device)"),
+    ("Offline", 0, true, "Every request fails"),
+];
+
+const OFFLINE: &str = "<!doctype html><meta charset=utf-8><title>No internet</title><body style=\"font:15px system-ui,sans-serif;margin:15vh 24px;color:#555\"><h1 style=\"font-size:22px;color:#222\">No internet</h1><p>This tab is offline in the device toolbar.</p><p style=\"font-size:12px\">ERR_INTERNET_DISCONNECTED</p>";
+
+const STRINGS: [&str; 6] = ["device", "device-scheme", "device-vision", "device-location", "device-orientation", "device-network"];
 const TOGGLES: [&str; 3] = ["device-motion", "device-dark", "device-fonts"];
 
 thread_local! {
@@ -91,6 +106,8 @@ pub struct Emu {
     /// A location's title, "unavailable" for none to be found, or empty.
     location: String,
     orientation: String,
+    /// A network's title, or empty for no throttling.
+    network: String,
     agent_set: Option<String>,
     scripts: Vec<webkit::UserScript>,
     rendered: bool,
@@ -101,7 +118,7 @@ impl Emu {
     fn new() -> Emu {
         let (device, width, height) = LAST.with_borrow(Clone::clone);
         let none = String::from("none");
-        Emu { device, width, height, landscape: false, scheme: none.clone(), motion: false, dark: false, fonts: false, vision: none, location: String::new(), orientation: String::new(), agent_set: None, scripts: Vec::new(), rendered: false, sensed: false }
+        Emu { device, width, height, landscape: false, scheme: none.clone(), motion: false, dark: false, fonts: false, vision: none, location: String::new(), orientation: String::new(), network: String::new(), agent_set: None, scripts: Vec::new(), rendered: false, sensed: false }
     }
 
     fn emulated(&self) -> Option<&'static (&'static str, i32, i32, f64, Option<&'static str>)> {
@@ -139,6 +156,11 @@ impl Emu {
         format!("({})({v});", include_str!("device.js"))
     }
 
+    /// The latency each request is held (ms), and whether every request fails.
+    fn throttling(&self) -> (u32, bool) {
+        NETWORKS.iter().find(|n| n.0 == self.network).map_or((0, false), |n| (n.1, n.2))
+    }
+
     fn sensing(&self) -> bool {
         !self.location.is_empty() || !self.orientation.is_empty()
     }
@@ -160,6 +182,7 @@ pub struct Bar {
     height: gtk::SpinButton,
     times: gtk::Label,
     size: gtk::Label,
+    network: gtk::MenuButton,
 }
 
 fn item(menu: &gio::Menu, label: &str, action: &str, target: &str) {
@@ -218,6 +241,15 @@ impl Bar {
         }
         sensors.append_section(Some("Orientation"), &turns);
 
+        let networks = gio::Menu::new();
+        item(&networks, "No throttling", "win.device-network", "");
+        let presets = gio::Menu::new();
+        for n in NETWORKS {
+            item(&presets, n.0, "win.device-network", n.0);
+        }
+        networks.append_section(None, &presets);
+        let network = gtk::MenuButton::builder().label("No throttling").menu_model(&networks).css_classes(["flat"]).build();
+
         let bar = gtk::Box::builder().spacing(6).margin_start(6).margin_end(6).visible(false).css_classes(["toolbar"]).build();
         bar.append(&device);
         bar.append(&width);
@@ -226,10 +258,11 @@ impl Bar {
         bar.append(&size);
         bar.append(&rotate);
         bar.append(&gtk::Box::builder().hexpand(true).build());
+        bar.append(&network);
         bar.append(&gtk::MenuButton::builder().label("Rendering").menu_model(&rendering).css_classes(["flat"]).build());
         bar.append(&gtk::MenuButton::builder().label("Sensors").menu_model(&sensors).css_classes(["flat"]).build());
         bar.append(&gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close the Device Toolbar").action_name("win.device-toolbar").css_classes(["flat"]).build());
-        Bar { bar, device, width, height, times, size }
+        Bar { bar, device, width, height, times, size, network }
     }
 }
 
@@ -255,6 +288,7 @@ impl Browser {
                     "device-vision" if VISIONS.iter().any(|s| s.0 == v) => e.vision = v,
                     "device-location" if v.is_empty() || v == "unavailable" || LOCATIONS.iter().any(|l| l.0 == v) => e.location = v,
                     "device-orientation" if v.is_empty() || ORIENTATIONS.iter().any(|o| o.0 == v) => e.orientation = v,
+                    "device-network" if v.is_empty() || NETWORKS.iter().any(|n| n.0 == v) => e.network = v,
                     _ => {}
                 });
             });
@@ -351,6 +385,7 @@ impl Browser {
             reload = true;
         }
         reload |= device_scripts(&view, &mut e, true);
+        throttle(&view, e.throttling());
         if reload && view.uri().is_some() {
             view.reload();
         }
@@ -367,11 +402,36 @@ impl Browser {
                 view.set_settings(&self.web_settings);
             }
             reload |= device_scripts(&view, &mut e, false);
+            throttle(&view, (0, false));
             if reload && view.uri().is_some() {
                 view.reload();
             }
         }
         self.device_sync();
+    }
+
+    /// An offline tab's page is shown as Chrome shows it, at its address: web_request.c cancels
+    /// its request, and WebKit, failing nothing, shows about:blank in its place.
+    pub fn device_offline_page(self: &Rc<Self>, view: &webkit::WebView) {
+        let (b, target) = (Rc::downgrade(self), RefCell::new(String::new()));
+        view.connect_load_changed(move |view, event| {
+            let offline = b.upgrade().is_some_and(|b| b.state.borrow().values().any(|t| t.view.as_ref() == Some(view) && t.device.as_ref().is_some_and(|e| e.throttling().1)));
+            let uri = view.uri().unwrap_or_default();
+            match event {
+                webkit::LoadEvent::Started => *target.borrow_mut() = uri.to_string(),
+                webkit::LoadEvent::Committed if offline && uri == "about:blank" && !matches!(target.borrow().as_str(), "" | "about:blank") => {
+                    let (view, to) = (view.clone(), target.take());
+                    glib::idle_add_local_once(move || view.load_alternate_html(OFFLINE, &to, None));
+                }
+                _ => {}
+            }
+        });
+    }
+    /// A tab is about to load `url`: its throttling goes ahead of it, since its next site can be
+    /// in a new web process, which hasn't heard (web_request.c).
+    pub fn device_navigating(&self, view: &webkit::WebView, url: &str) {
+        let throttling = self.state.borrow().values().find(|t| t.view.as_ref() == Some(view)).and_then(|t| t.device.as_ref().map(Emu::throttling));
+        self.wr_navigating(view, url, throttling.unwrap_or((0, false)));
     }
 
     /// The pages' settings with another user agent, for one view.
@@ -402,7 +462,7 @@ impl Browser {
             scroll.set_policy(policy, policy);
         }
         let Some(e) = e else { return };
-        for (name, value) in STRINGS.iter().zip([&e.device, &e.scheme, &e.vision, &e.location, &e.orientation]) {
+        for (name, value) in STRINGS.iter().zip([&e.device, &e.scheme, &e.vision, &e.location, &e.orientation, &e.network]) {
             if let Some(action) = self.window.lookup_action(name).and_downcast::<gio::SimpleAction>() {
                 action.set_state(&value.to_variant());
             }
@@ -419,6 +479,9 @@ impl Browser {
         let (w, h) = e.size();
         bar.size.set_label(&format!("{w} × {h}"));
         bar.size.set_tooltip_text(device.map(|d| format!("Pixel ratio {} on the device; the page keeps this screen's", d.3)).as_deref());
+        let network = NETWORKS.iter().find(|n| n.0 == e.network);
+        bar.network.set_label(network.map_or("No throttling", |n| n.0));
+        bar.network.set_tooltip_text(Some(&format!("{}. This tab's requests are held; the bandwidth isn't limited", network.map_or("No throttling", |n| n.3))));
         bar.width.set_value(e.width as f64);
         bar.height.set_value(e.height as f64);
     }
@@ -473,6 +536,11 @@ mod imp {
     }
 }
 
+/// The page's throttling told to its web process: the latency each request is held, and offline.
+fn throttle(view: &webkit::WebView, throttling: (u32, bool)) {
+    view.send_message_to_page(&webkit::UserMessage::new("search-throttle", Some(&throttling.to_variant())), NO_CANCEL, |_| {});
+}
+
 /// The rendering and sensor scripts put on the view, for its next pages and this one; with `on`
 /// false, taken off. Whether the page must load again: what the page's world was given can't be
 /// taken back from it.
@@ -522,6 +590,11 @@ mod tests {
         (e.width, e.height) = (500, 700);
         assert_eq!((e.size(), e.agent()), ((500, 700), None));
         assert!(!e.renders() && !e.sensing());
+        assert_eq!(e.throttling(), (0, false));
+        e.network = "3G".into();
+        assert_eq!(e.throttling(), (2000, false));
+        e.network = "Offline".into();
+        assert_eq!(e.throttling(), (0, true));
         e.location = "unavailable".into();
         assert!(e.sensors().contains("\"unavailable\":true"));
     }

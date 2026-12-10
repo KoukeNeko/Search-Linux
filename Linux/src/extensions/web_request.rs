@@ -54,6 +54,19 @@ thread_local! {
     static BLOCKED: RefCell<HashSet<String>> = RefCell::default();
     /// What the web processes were last told: (anyone listens, a listener may block, Sec-GPC).
     static TOLD: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
+    /// Where each tab the device toolbar throttles is going (devices.rs), and its throttling: a
+    /// page made for it in a new process takes it from its first request.
+    static NAVIGATIONS: RefCell<Vec<Going>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A throttled tab's view, where it is going, the latency, offline.
+type Going = (glib::WeakRef<webkit::WebView>, String, u32, bool);
+
+/// What the web processes are told, as web_request.c reads it.
+fn told() -> glib::Variant {
+    let (watching, blocking, gpc) = TOLD.get();
+    let going: Vec<(String, u32, bool)> = NAVIGATIONS.with_borrow(|all| all.iter().filter(|n| n.0.upgrade().is_some()).map(|n| (n.1.clone(), n.2, n.3)).collect());
+    (watching, blocking, gpc, going).to_variant()
 }
 
 /// Whether `l` hears `event` for a request of `kind` to `url` in tab `tab`.
@@ -119,7 +132,7 @@ pub fn install(context: &webkit::WebContext, gpc: bool) {
     }
     context.set_web_process_extensions_directory(&dir.to_string_lossy());
     TOLD.set((false, false, gpc));
-    context.set_web_process_extensions_initialization_user_data(&TOLD.get().to_variant());
+    context.set_web_process_extensions_initialization_user_data(&told());
 }
 
 /// A request's headers as webRequest gives them.
@@ -170,9 +183,40 @@ impl Browser {
         if TOLD.replace(state) == state {
             return;
         }
-        let state = state.to_variant();
+        self.wr_send();
+    }
+
+    fn wr_send(&self) {
+        let state = told();
         self.context.set_web_process_extensions_initialization_user_data(&state);
         self.context.send_message_to_all_extensions(&webkit::UserMessage::new("search-webrequest", Some(&state)));
+    }
+
+    /// A tab is about to load `url` with the device toolbar's throttling, (latency, offline), or
+    /// with none: told to every web process before the page goes, whichever process it goes to.
+    pub(crate) fn wr_navigating(&self, view: &webkit::WebView, url: &str, throttling: (u32, bool)) {
+        let url = url.split('#').next().unwrap_or_default();
+        let changed = NAVIGATIONS.with_borrow_mut(|all| {
+            let was = all.len();
+            let same = all.iter().any(|n| n.0.upgrade().as_ref() == Some(view) && n.1 == url && (n.2, n.3) == throttling);
+            all.retain(|n| n.0.upgrade().is_some_and(|v| &v != view));
+            if throttling != (0, false) {
+                all.push((view.downgrade(), url.to_string(), throttling.0, throttling.1));
+            }
+            !same && (all.len() != was || throttling != (0, false))
+        });
+        if changed {
+            self.wr_send();
+        }
+    }
+
+    /// Which process a view's page is in, as (pid in its sandbox, the inode of that pid
+    /// namespace, how many pages the process holds), from the page's own process
+    /// (web_request.c): WebKitGTK doesn't say.
+    pub(crate) fn web_process(view: &webkit::WebView, done: impl FnOnce(Option<(u32, u64, u32)>) + 'static) {
+        view.send_message_to_page(&webkit::UserMessage::new("search-pid", None), crate::NO_CANCEL, move |reply| {
+            done(reply.ok().and_then(|r| r.parameters()).and_then(|p| p.get::<(u32, u64, u32)>()));
+        });
     }
 
     /// Tells the listeners of `event` whose filters take the request in `details`, and gives what

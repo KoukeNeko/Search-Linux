@@ -7,7 +7,7 @@
 use crate::Browser;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, time::Duration};
 use webkit::prelude::*;
 
 thread_local! {
@@ -15,6 +15,36 @@ thread_local! {
     static ASIDE: RefCell<HashMap<gtk::ListBoxRow, gtk::Widget>> = RefCell::default();
     /// Each pinned tab's page as it was last in front, for its card (PinPreview).
     static KEPT: RefCell<HashMap<adw::TabPage, gdk::Texture>> = RefCell::default();
+}
+
+/// A process's memory as Chrome counts it on Linux, its private footprint (anonymous resident
+/// memory and swap, from /proc/<pid>/status), the nearest to the Mac's phys_footprint; in bytes.
+fn footprint(status: &str) -> Option<u64> {
+    let kb = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Some((kb("RssAnon:")? + kb("VmSwap:").unwrap_or(0)) * 1024)
+}
+
+/// A process's pid in the innermost pid namespace it is in, from its status's NSpid line.
+fn inner_pid(status: &str) -> Option<u32> {
+    status.lines().find_map(|l| l.strip_prefix("NSpid:"))?.split_whitespace().last()?.parse().ok()
+}
+
+/// The status of the process that is `pid` in the pid namespace of inode `ns`: a web process runs
+/// in a sandbox of its own (bubblewrap), where its pid isn't this computer's.
+fn process_status(pid: u32, ns: u64) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        entry.file_name().to_str()?.parse::<u32>().ok()?;
+        (std::fs::metadata(entry.path().join("ns/pid")).ok()?.ino() == ns).then_some(())?;
+        let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+        (inner_pid(&status)? == pid).then_some(status)
+    })
+}
+
+/// As the Mac's ByteCountFormatter says memory: "183 MB", "1.2 GB".
+fn memory_text(bytes: u64) -> String {
+    let mb = bytes as f64 / 1048576.0;
+    if mb < 1024.0 { format!("{} MB", mb.round()) } else { format!("{:.1} GB", mb / 1024.0) }
 }
 
 /// A tab's line in the sidebar (letter, icon, title, camera and microphone, pin, close) with its
@@ -205,6 +235,51 @@ impl Browser {
         });
     }
 
+    /// The Mac's TabMemory: with Show Tab Memory on Hover, the pointer resting a second on an
+    /// awake tab shows its web process's memory in place of its title, until it leaves. The
+    /// process is said by the page itself (web_request.c): WebKitGTK doesn't say. The number is
+    /// the process's, so the pages sharing it are said too.
+    pub fn memory_title(self: &Rc<Self>, row: &gtk::ListBoxRow, page: &adw::TabPage, title: &gtk::Label) {
+        let motion = gtk::EventControllerMotion::new();
+        let over = Rc::new(Cell::new(false));
+        let waiting: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+        let (b, p, label, o, w) = (Rc::downgrade(self), page.clone(), title.downgrade(), over.clone(), waiting.clone());
+        motion.connect_enter(move |_, _, _| {
+            o.set(true);
+            let (b, p, label, o, w2) = (b.clone(), p.clone(), label.clone(), o.clone(), w.clone());
+            let id = glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                w2.replace(None);
+                let Some(b) = b.upgrade().filter(|b| b.settings.borrow().tab_memory && !b.settings.borrow().tabs_icons) else { return };
+                let Some(view) = b.view(&p) else { return };
+                Browser::web_process(&view, move |said| {
+                    let text = said.and_then(|(pid, ns, pages)| {
+                        let bytes = footprint(&process_status(pid, ns)?)?;
+                        Some(match pages {
+                            0 | 1 => memory_text(bytes),
+                            n => format!("{}, a process of {n} pages", memory_text(bytes)),
+                        })
+                    });
+                    if let (Some(text), Some(label), true) = (text, label.upgrade(), o.get()) {
+                        label.set_label(&text);
+                    }
+                });
+            });
+            if let Some(old) = w.replace(Some(id)) {
+                old.remove();
+            }
+        });
+        let (p, label) = (page.clone(), title.downgrade());
+        motion.connect_leave(move |_| {
+            over.set(false);
+            if let Some(id) = waiting.take() {
+                id.remove();
+            }
+            if let Some(label) = label.upgrade() {
+                label.set_label(&p.title());
+            }
+        });
+        row.add_controller(motion);
+    }
     /// The sidebar as icons only, or with titles again (the Mac's SideIcons); the title is the
     /// row's tooltip either way. Each tab is closed from its menu meanwhile.
     /// shortcut: a folder's line keeps its name, cut short; its letter alone when asked.
@@ -491,5 +566,23 @@ impl Browser {
         self.save_settings();
         self.folders_changed();
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_from_status() {
+        let status = "Name:\tWebKitWebProces\nVmRSS:\t  250000 kB\nRssAnon:\t  180000 kB\nRssFile:\t   70000 kB\nVmSwap:\t    7392 kB\n";
+        assert_eq!(footprint(status), Some((180000 + 7392) * 1024));
+        assert_eq!(footprint("RssAnon:\t 2048 kB\n"), Some(2048 * 1024));
+        assert_eq!(footprint("VmRSS:\t 1 kB\n"), None);
+        assert_eq!(inner_pid("Name:\tWebKitWebProces\nNSpid:\t294563\t3\n"), Some(3));
+        assert_eq!(inner_pid("NSpid:\t812\n"), Some(812));
+        assert_eq!(inner_pid("Pid:\t812\n"), None);
+        assert_eq!(memory_text(183 * 1048576 + 1000), "183 MB");
+        assert_eq!(memory_text(1288490188), "1.2 GB");
     }
 }

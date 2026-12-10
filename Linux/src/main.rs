@@ -239,7 +239,7 @@ impl Browser {
         for (id, name, _) in address::ENGINES {
             engines.append(Some(name), Some(&format!("win.engine::{id}")));
         }
-        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold")]);
+        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
         menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder"), ("Lighthouse", "win.lighthouse"), ("Extension DevTools", "win.extension-devtools")]));
@@ -691,6 +691,7 @@ impl Browser {
         self.dusk_relay(&view, &content);
         extras::youtube_ambient(&view, &content);
         self.retry_dns(&view);
+        self.device_offline_page(&view);
         view.set_zoom_level(self.settings.borrow().zoom);
         let (b, p) = (self.clone(), page.clone());
         view.connect_has_focus_notify(move |view| {
@@ -836,6 +837,9 @@ impl Browser {
                     return true;
                 }
             } else if let Some(action) = decision.downcast_ref::<webkit::NavigationPolicyDecision>().and_then(|d| d.navigation_action()) {
+                if kind == webkit::PolicyDecisionType::NavigationAction {
+                    b.device_navigating(view, &action.request().and_then(|r| r.uri()).unwrap_or_default());
+                }
                 // A link middle-clicked or Ctrl-clicked waits in a tab of its own.
                 let control = action.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0;
                 let link = action.navigation_type() == webkit::NavigationType::LinkClicked;
@@ -1829,6 +1833,7 @@ impl Browser {
             let row = gtk::ListBoxRow::builder().child(&line).build();
             Browser::drag_to_split(&row);
             b.glance(&row, &page);
+            b.memory_title(&row, &page, &title);
 
             let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
             let (b2, r) = (b.clone(), row.clone());
@@ -2073,6 +2078,15 @@ impl Browser {
             };
             b.state_of("tabs-icons", icons);
             b.icons_only();
+            b.save_settings();
+        });
+        action!("tab-memory", none, self.settings.borrow().tab_memory, |b| {
+            let on = {
+                let mut settings = b.settings.borrow_mut();
+                settings.tab_memory = !settings.tab_memory;
+                settings.tab_memory
+            };
+            b.state_of("tab-memory", on);
             b.save_settings();
         });
         action!("fold", ["<Ctrl>s"], |b| {
@@ -2575,7 +2589,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         ]),
     );
     let view = menu(&[
-        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],

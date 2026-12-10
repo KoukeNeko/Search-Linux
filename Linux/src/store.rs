@@ -205,6 +205,9 @@ pub struct Settings {
     pub folded: bool,
     /// The sidebar as icons only, the titles as tooltips (the Mac's SideIcons).
     pub tabs_icons: bool,
+    /// A tab's memory in place of its title while the pointer rests on it (the Mac's Show Tab
+    /// Memory on Hover).
+    pub tab_memory: bool,
     /// Sites the ad blocker is off for.
     pub shield_paused: Vec<String>,
     pub width: i32,
@@ -354,6 +357,7 @@ impl Default for Settings {
             tabs_on_top: false,
             folded: false,
             tabs_icons: false,
+            tab_memory: false,
             shield_paused: vec![],
             width: 1200,
             height: 800,
