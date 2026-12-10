@@ -203,6 +203,30 @@ pub fn editable(page: &str) -> String {
     page.to_string()
 }
 
+/// What the field shows at rest (the Mac's AddressLine): with Show only the site, a web page's
+/// host without www.; anything else, and every page without it, as it is to edit.
+pub fn at_rest(url: &str, site_only: bool) -> String {
+    let web = url.starts_with("http://") || url.starts_with("https://");
+    site(url).filter(|_| site_only && web).unwrap_or_else(|| editable(url))
+}
+
+/// The colour most of a strip of pixels is, its logos and links aside (the Mac's
+/// Tab.commonColor): opaque pixels only, and a third of the strip at least. The pixels are as GDK
+/// downloads them, B, G, R, A.
+pub fn common_colour(pixels: &[u8]) -> Option<(u8, u8, u8)> {
+    let mut counts: std::collections::HashMap<(u8, u8, u8), usize> = std::collections::HashMap::new();
+    for px in pixels.chunks_exact(4).filter(|px| px[3] > 250) {
+        *counts.entry((px[2], px[1], px[0])).or_default() += 1;
+    }
+    let (colour, n) = counts.into_iter().max_by_key(|(_, n)| *n)?;
+    (n * 3 >= pixels.len() / 4).then_some(colour)
+}
+
+/// Dark enough for light ink on it: under half its luminance, as the Mac's PageTint.
+pub fn dark((r, g, b): (u8, u8, u8)) -> bool {
+    0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b) < 127.5
+}
+
 /// What a tab says before the page has told us its title.
 pub fn pretty(url: &str) -> String {
     let Some(host) = site(url) else { return url.to_string() };
@@ -244,6 +268,29 @@ pub fn clean(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_site() {
+        assert_eq!(at_rest("https://www.github.com/rust-lang/rust/pull/1", true), "github.com");
+        assert_eq!(at_rest("https://www.github.com/rust-lang/rust/pull/1", false), editable("https://www.github.com/rust-lang/rust/pull/1"));
+        assert_eq!(at_rest("file:///home/a.txt", true), "file:///home/a.txt");
+        assert_eq!(at_rest("", true), "");
+    }
+
+    #[test]
+    fn a_strips_colour() {
+        // Two pixels of white, one of a dark logo, all opaque: white.
+        let white = [255, 255, 255, 255];
+        let strip: Vec<u8> = [white, white, [10, 20, 30, 255]].concat();
+        assert_eq!(common_colour(&strip), Some((255, 255, 255)));
+        // B, G, R as GDK gives them.
+        assert_eq!(common_colour(&[30, 20, 10, 255]), Some((10, 20, 30)));
+        // No colour has a third, or none is opaque.
+        let many: Vec<u8> = (0..4u8).flat_map(|i| [i, i, i, 255]).collect();
+        assert_eq!(common_colour(&many), None);
+        assert_eq!(common_colour(&[0, 0, 0, 0]), None);
+        assert!(dark((36, 41, 47)) && !dark((246, 248, 250)));
+    }
 
     #[test]
     fn keywords() {

@@ -297,6 +297,15 @@ pub struct Settings {
     pub popups_allowed: Vec<String>,
     /// Sync through this folder (syncing.rs); empty, off.
     pub sync_folder: String,
+    /// Past the last space the first, before the first the last (the Mac's Wrap spaces at the ends).
+    pub wrap_spaces: bool,
+    /// The field shows the site alone at rest, a link before it copying the whole address (the
+    /// Mac's Show only the site in the address bar).
+    pub site_only_address: bool,
+    /// Each page of a split has a row of its own: back, forward, reload, its site and close.
+    pub pane_toolbars: bool,
+    /// A GitHub pull request's state beside its tab's title (pull_request.rs).
+    pub pull_request_status: bool,
 }
 
 /// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
@@ -415,6 +424,10 @@ impl Default for Settings {
             grounded: vec![],
             popups_allowed: vec![],
             sync_folder: String::new(),
+            wrap_spaces: false,
+            site_only_address: false,
+            pane_toolbars: false,
+            pull_request_status: false,
         }
     }
 }

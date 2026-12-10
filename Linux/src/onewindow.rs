@@ -121,6 +121,12 @@ impl Browser {
 
     /// A swipe past the first space or the last, with profiles in one window: the profile before's
     /// last space or the next one's first. False when there is none, for the swipe to do its own.
+    /// Whether another profile's spaces come before (-1) or after (1) this one's (the Mac's
+    /// profileBeyond): the spaces don't go round past them.
+    pub fn profile_beyond(&self, by: i32) -> bool {
+        self.first && on() && beyond(by).is_some()
+    }
+
     pub fn swipe_beyond(&self, by: i32) -> bool {
         let Some(profile) = (self.first && on()).then(|| beyond(by)).flatten() else { return false };
         let last = spaces_of(&profile).list.len().max(1) as i32 - 1;

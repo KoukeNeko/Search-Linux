@@ -224,13 +224,37 @@ fn rows_moved(by: f64, width: f64) {
     ROWS.with(|p| p.load_from_string(&format!(".space-rows {{ transform: translateX({by:.1}px); opacity: {fade:.3}; }}")));
 }
 
+/// The space a step from `at` among `count` going round the ends, the Mac's spaceIndex with
+/// spacesWrap on: only with more than one.
+fn round(at: i32, by: i32, count: i32) -> Option<i32> {
+    (count > 1).then(|| (at + by).rem_euclid(count))
+}
+
+/// Where the space in front is once the one at `from` is moved to `to` (the Mac's moveSpace).
+fn front_after_move(front: usize, from: usize, to: usize) -> usize {
+    if front == from {
+        to
+    } else if from < front && to >= front {
+        front - 1
+    } else if from > front && to <= front {
+        front + 1
+    } else {
+        front
+    }
+}
+
 impl Browser {
     /// The space before or after this one. Past the last, a new one is made in place, as on the
     /// Mac, unless the last is still empty: a wheel spun on doesn't make a row of empty spaces.
+    /// With Wrap spaces at the ends, past the last is the first and before the first the last,
+    /// as long as no other profile's spaces come next (the Mac's spacesWrap).
     fn step_space(self: &Rc<Self>, by: i32) {
         let (now, count) = (self.spaces.borrow().current as i32, self.spaces.borrow().list.len() as i32);
+        let wraps = self.settings.borrow().wrap_spaces && !self.profile_beyond(-1) && !self.profile_beyond(1);
         if (0..count).contains(&(now + by)) {
             self.switch_space((now + by) as usize);
+        } else if let Some(to) = round(now, by, count).filter(|_| wraps) {
+            self.switch_space(to as usize);
         } else if self.swipe_beyond(by) {
             // On to the profile before or after, with profiles in one window (onewindow.rs).
         } else if now + by == count && self.state.borrow().values().any(|t| !t.url.is_empty()) {
@@ -631,6 +655,49 @@ impl Browser {
         });
     }
 
+    /// A space put at `to` in the order the menu, Ctrl+Alt+1–9 and the swipe follow (the Mac's
+    /// moveSpace, from Settings' SpaceList); the one in front stays in front.
+    pub fn move_space(&self, from: usize, to: usize) {
+        {
+            let mut spaces = self.spaces.borrow_mut();
+            if from >= spaces.list.len() || to >= spaces.list.len() || from == to {
+                return;
+            }
+            let space = spaces.list.remove(from);
+            spaces.list.insert(to, space);
+            spaces.current = front_after_move(spaces.current, from, to);
+        }
+        self.spaces_changed();
+    }
+
+    /// Settings' list of spaces (the Mac's SpaceSettings): each with arrows that move it up or
+    /// down, shown with more than one space. Filled again after each move.
+    pub fn space_list(self: &Rc<Self>, group: &adw::PreferencesGroup, rows: Rc<std::cell::RefCell<Vec<adw::ActionRow>>>) {
+        for row in rows.borrow_mut().drain(..) {
+            group.remove(&row);
+        }
+        let names: Vec<String> = self.spaces.borrow().list.iter().map(|s| s.name.clone()).collect();
+        group.set_visible(names.len() > 1);
+        for (at, name) in names.iter().enumerate() {
+            // Every space shares the profile's sign-ins here (PARITY says why).
+            let row = adw::ActionRow::builder().title(name.as_str()).subtitle("Signed in with your other spaces").build();
+            for (icon, way, by) in [("go-up-symbolic", "up", -1i32), ("go-down-symbolic", "down", 1)] {
+                let to = at as i32 + by;
+                let button = gtk::Button::builder().icon_name(icon).tooltip_text(format!("Move {name} {way}")).valign(gtk::Align::Center).css_classes(["flat"]).sensitive((0..names.len() as i32).contains(&to)).build();
+                let (b, g, r) = (self.clone(), group.downgrade(), rows.clone());
+                button.connect_clicked(move |_| {
+                    b.move_space(at, to as usize);
+                    if let Some(g) = g.upgrade() {
+                        b.space_list(&g, r.clone());
+                    }
+                });
+                row.add_suffix(&button);
+            }
+            group.add(&row);
+            rows.borrow_mut().push(row);
+        }
+    }
+
     pub fn rename_space(self: &Rc<Self>) {
         let name = {
             let spaces = self.spaces.borrow();
@@ -775,6 +842,23 @@ mod tests {
         assert_eq!(s.lifted(), Some(-1));
         assert!(s.moved(-90.0, 0.0));
         assert_eq!(s.lifted(), Some(-1), "one space a stroke, however far");
+    }
+
+    #[test]
+    fn going_round() {
+        assert_eq!(round(2, 1, 3), Some(0), "past the last, the first");
+        assert_eq!(round(0, -1, 3), Some(2), "before the first, the last");
+        assert_eq!(round(0, 1, 1), None, "one space doesn't go round");
+    }
+
+    #[test]
+    fn moving_keeps_the_front() {
+        // [a b c d], c in front.
+        assert_eq!(front_after_move(2, 2, 0), 0, "the one in front moved");
+        assert_eq!(front_after_move(2, 0, 3), 1, "one from before it to after: it moves up");
+        assert_eq!(front_after_move(2, 3, 1), 3, "one from after it to before: it moves down");
+        assert_eq!(front_after_move(2, 0, 1), 2, "both before it");
+        assert_eq!(front_after_move(1, 0, 1), 0, "swapped with the one before it");
     }
 
     #[test]

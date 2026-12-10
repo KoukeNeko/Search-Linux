@@ -29,6 +29,7 @@ mod permissions;
 mod popunders;
 mod prefs;
 mod proxy;
+mod pull_request;
 mod recorder;
 mod secrets;
 mod shield;
@@ -59,6 +60,8 @@ const NO_CANCEL: Option<&gio::Cancellable> = None;
 const YOUTUBE: &[&str] = &["*://youtube.com/*", "*://www.youtube.com/*", "*://m.youtube.com/*", "*://music.youtube.com/*", "*://youtube-nocookie.com/*", "*://www.youtube-nocookie.com/*"];
 
 thread_local! {
+    /// Each page's colour along its top, sampled with Show only the site (`sample_top`).
+    static PAGE_COLOURS: RefCell<HashMap<adw::TabPage, (u8, u8, u8)>> = RefCell::default();
     /// What goes on and off a tab with the block list: the ad-wall fakes in the page's own world on
     /// the few sites they list, YouTube's in its frames (`youtube.js` there, `youtube-mute.js` in ours).
     static WITH_SHIELD: [webkit::UserScript; 3] = {
@@ -175,6 +178,11 @@ struct Browser {
     /// The site the field searches after its name and Tab (omni.rs), and which typing the engine's answer is for.
     site_search: RefCell<Option<(String, String)>>,
     site_chip: gtk::Button,
+    /// With Show only the site: the link before the field that copies the whole address, the
+    /// row above the page it tints with the page's own colour, and whether the field is typed in.
+    copy_link: gtk::Button,
+    header: adw::HeaderBar,
+    field_focus: gtk::EventControllerFocus,
     suggest_gen: Cell<u32>,
     /// "Wi-Fi sign-in required" (extras.rs).
     portal_banner: adw::Banner,
@@ -209,6 +217,16 @@ fn menu_of(items: &[(&str, &str)]) -> gio::Menu {
 fn bare(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |p| p.1);
     rest.strip_prefix("www.").unwrap_or(rest)
+}
+
+/// The first web place, history before bookmarks, that reads as `completed` once its scheme,
+/// www. and a last / are off it: its own address.
+fn finished<'a>(completed: &str, places: impl Iterator<Item = &'a str>) -> Option<String> {
+    let text = completed.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return None;
+    }
+    places.filter(|url| url.starts_with("http://") || url.starts_with("https://")).find(|url| bare(url).trim_end_matches('/').eq_ignore_ascii_case(text)).map(String::from)
 }
 
 /// A name in `dir` that nothing has yet: "file.pdf", then "file (2).pdf".
@@ -276,8 +294,12 @@ impl Browser {
         header.pack_start(&icon_button("view-refresh-symbolic", "Reload Page", "win.reload"));
         let site_chip = gtk::Button::builder().visible(false).valign(gtk::Align::Center).tooltip_text("Stop searching this site").css_classes(["suggested-action"]).build();
         let field_line = gtk::Box::builder().spacing(6).build();
+        let copy_link = gtk::Button::builder().icon_name("insert-link-symbolic").tooltip_text("Copy Address").action_name("win.copy-address").valign(gtk::Align::Center).css_classes(["flat"]).visible(false).build();
         field_line.append(&site_chip);
+        field_line.append(&copy_link);
         field_line.append(&field);
+        let field_focus = gtk::EventControllerFocus::new();
+        field.add_controller(field_focus.clone());
         header.set_title_widget(Some(&adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field_line).build()));
         // Where the desktop has a menu bar of its own, the menus are there and not in the window.
         if !global_menu_bar() {
@@ -448,6 +470,9 @@ impl Browser {
             site_styles,
             site_search: RefCell::default(),
             site_chip,
+            copy_link,
+            header,
+            field_focus,
             suggest_gen: Cell::new(0),
             portal_banner,
             share_banner,
@@ -459,6 +484,8 @@ impl Browser {
         });
         browser.connect();
         browser.stop_sharing_button();
+        browser.watch_floating_sidebar();
+        browser.watch_field_focus();
         browser.follow_gradient();
         browser.actions(app);
         browser.device_actions(app);
@@ -755,6 +782,8 @@ impl Browser {
             if view.title().is_none_or(|t| t.is_empty()) {
                 p.set_title(&address::pretty(&uri));
             }
+            // Another address of the page's own (pushState): its pull request read again.
+            b.read_pull_request(&p);
             if b.current().as_ref() == Some(&p) {
                 b.show_address(false);
             }
@@ -775,6 +804,14 @@ impl Browser {
         view.connect_load_changed(move |view, event| {
             b.ext_load_event(&p, view, event);
             if event == webkit::LoadEvent::Finished {
+                b.read_pull_request(&p);
+                // Drawn: the colour along its top, a moment later as the Mac's.
+                let (b2, p2) = (Rc::downgrade(&b), p.downgrade());
+                glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                    if let (Some(b), Some(p)) = (b2.upgrade(), p2.upgrade()) {
+                        b.sample_top(&p);
+                    }
+                });
                 b.data_page(view);
                 let (url, title) = (view.uri().unwrap_or_default(), view.title().unwrap_or_default());
                 if !private && url.starts_with("http") {
@@ -794,6 +831,7 @@ impl Browser {
             } else {
                 // A new page: the block list follows the site it is on.
                 b.tune(&p, None);
+                b.clear_pull_request(&p);
                 if event == webkit::LoadEvent::Started && b.picking.borrow().as_ref() == Some(view) {
                     b.stop_picking();
                 }
@@ -1027,6 +1065,7 @@ impl Browser {
         if markdown::showing(page) {
             return;
         }
+        self.clear_pull_request(page);
         let Some((holder, Some(view))) = self.tab(page, |t| (t.holder.clone(), t.view.take())) else { return };
         if let Some(content) = view.user_content_manager() {
             self.ext_forget(&content);
@@ -1054,8 +1093,84 @@ impl Browser {
             return;
         }
         self.site_off();
-        self.fill(&address::editable(&self.current_url()));
+        let url = self.current_url();
+        // Typed in, the whole address; at rest, with Show only the site, the site alone, bare and
+        // in the middle, the link before it copying the whole (the Mac's AddressLine).
+        let editing = self.field_focus.contains_focus();
+        let bare = !editing && self.settings.borrow().site_only_address && address::at_rest(&url, true) != address::editable(&url);
+        self.fill(&if editing { address::editable(&url) } else { self.at_rest(&url) });
+        self.field.set_has_frame(!bare);
+        EditableExt::set_alignment(&self.field, if bare { 0.5 } else { 0.0 });
+        self.copy_link.set_visible(bare);
         self.suggestions.popdown();
+        self.tint_header();
+    }
+
+    /// An address as the field and a split page's row show it at rest.
+    fn at_rest(&self, url: &str) -> String {
+        address::at_rest(url, self.settings.borrow().site_only_address)
+    }
+
+    /// The field typed in or left: with Show only the site, the whole address to edit, or the
+    /// site again when nothing was typed.
+    fn watch_field_focus(self: &Rc<Self>) {
+        let b = Rc::downgrade(self);
+        self.field_focus.connect_enter(move |_| {
+            let Some(b) = b.upgrade().filter(|b| b.settings.borrow().site_only_address) else { return };
+            b.show_address(true);
+            b.field.select_region(0, -1);
+        });
+        let b = Rc::downgrade(self);
+        self.field_focus.connect_leave(move |_| {
+            let Some(b) = b.upgrade().filter(|b| b.settings.borrow().site_only_address) else { return };
+            // After a suggestion clicked has gone where it goes.
+            glib::idle_add_local_once(move || {
+                if !b.field_focus.contains_focus() && b.field.text() == address::editable(&b.current_url()) {
+                    b.show_address(true);
+                }
+            });
+        });
+    }
+
+    /// With Show only the site, the row above the page in the page's own colour, its ink light
+    /// or dark to read on it, as Arc's (the Mac's PageTint); none for a page with no colour yet.
+    fn tint_header(&self) {
+        thread_local!(static TINT: gtk::CssProvider = {
+            let p = gtk::CssProvider::new();
+            if let Some(d) = gtk::gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(&d, &p, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            }
+            p
+        });
+        let colour = self.current().filter(|_| self.settings.borrow().site_only_address).and_then(|p| PAGE_COLOURS.with_borrow(|c| c.get(&p).copied()));
+        self.header.remove_css_class("page-tint");
+        let Some((r, g, b)) = colour else { return };
+        let ink = if address::dark((r, g, b)) { "white" } else { "rgba(0,0,0,0.8)" };
+        TINT.with(|p| p.load_from_string(&format!("headerbar.page-tint {{ background: rgb({r},{g},{b}); color: {ink}; }}")));
+        self.header.add_css_class("page-tint");
+    }
+
+    /// The colour along the top of the page, which the row above meets (the Mac's sampleTop):
+    /// only with Show only the site, the row that wears it; a picture of every page costs.
+    fn sample_top(self: &Rc<Self>, page: &adw::TabPage) {
+        let Some(view) = self.view(page).filter(|v| v.width() > 8 && self.settings.borrow().site_only_address) else { return };
+        let (b, p) = (Rc::downgrade(self), page.downgrade());
+        view.snapshot(webkit::SnapshotRegion::Visible, webkit::SnapshotOptions::NONE, NO_CANCEL, move |picture| {
+            let (Ok(picture), Some(page), Some(b)) = (picture, p.upgrade(), b.upgrade()) else { return };
+            let (width, height) = (picture.width() as usize, picture.height() as usize);
+            if width == 0 || height < 2 {
+                return;
+            }
+            let mut pixels = vec![0u8; width * height * 4];
+            picture.download(&mut pixels, width * 4);
+            // No colour with a third of the strip: the one it had stays, as on the Mac.
+            if let Some(colour) = address::common_colour(&pixels[..width * 2 * 4]) {
+                PAGE_COLOURS.with_borrow_mut(|c| c.insert(page.clone(), colour));
+            }
+            if b.current().as_ref() == Some(&page) {
+                b.tint_header();
+            }
+        });
     }
 
     fn fill(&self, text: &str) {
@@ -1148,6 +1263,20 @@ impl Browser {
             })
             .max_by_key(|found| found.0)
             .map(|found| found.1)
+    }
+
+    /// Where Return goes once the grey ending has finished the field (the Mac's
+    /// History.finishedPlace): the place it was finished from, at its own address, as a click on
+    /// its row goes. "youtube" finished as youtube.com from a visit to www.youtube.com went to
+    /// https://youtube.com, sent on by the site, and drawn signed out. None when no place reads
+    /// exactly as the field does: the words are an address as before.
+    fn finished_place(&self, completed: &str) -> Option<String> {
+        let mut visits: Vec<&store::Visit> = Vec::new();
+        let history = self.history.borrow();
+        visits.extend(history.iter());
+        visits.sort_by_key(|v| std::cmp::Reverse(v.count));
+        let bookmarks = self.bookmarks.borrow();
+        finished(completed, visits.iter().map(|v| v.url.as_str()).chain(bookmarks.iter().map(|b| b.url.as_str())))
     }
 
     /// The lines under the field, sized again to what they hold: GTK 4.22 closes an open
@@ -1668,9 +1797,50 @@ impl Browser {
             let settings = self.settings.borrow();
             (settings.tabs_on_top, settings.folded)
         };
+        // A floating sidebar goes back in whatever changes (the Mac's floatingSidebarHeld).
+        self.split.set_collapsed(false);
         self.split.set_show_sidebar(!top && !folded);
         self.tab_bar.set_visible(top && !folded);
+        self.enable("floating-sidebar", !top && folded);
         self.icons_only();
+    }
+
+    /// View › Toggle Floating Sidebar (the Mac's, no keys until given some in Settings): the folded
+    /// sidebar out over the page, and back in again, by Escape, or by a click on the page.
+    fn toggle_floating_sidebar(&self) {
+        let (top, folded) = {
+            let settings = self.settings.borrow();
+            (settings.tabs_on_top, settings.folded)
+        };
+        if top || !folded {
+            return;
+        }
+        // Collapsed, the split view lays the sidebar over the page; folded it stays so, unseen.
+        if self.floating_sidebar() {
+            self.split.set_show_sidebar(false);
+        } else {
+            self.split.set_collapsed(true);
+            self.split.set_show_sidebar(true);
+        }
+    }
+
+    /// The folded sidebar out over the page.
+    fn floating_sidebar(&self) -> bool {
+        self.split.is_collapsed() && self.split.shows_sidebar()
+    }
+
+    /// Escape puts the floating sidebar back, as on the Mac.
+    fn watch_floating_sidebar(self: &Rc<Self>) {
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let b = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| match b.upgrade() {
+            Some(b) if key == gdk::Key::Escape && b.floating_sidebar() => {
+                b.toggle_floating_sidebar();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        self.window.add_controller(keys);
     }
 
     fn state_of(&self, name: &str, on: bool) {
@@ -1836,6 +2006,8 @@ impl Browser {
             if closes {
                 b.forget_picture(page);
                 permissions::forget(page);
+                pull_request::forget(page);
+                PAGE_COLOURS.with_borrow_mut(|c| c.remove(page));
                 popunders::forget(page);
                 markdown::forget(page);
                 b.float_follows(page, true);
@@ -1915,7 +2087,14 @@ impl Browser {
             let (b2, p) = (b.clone(), page.clone());
             close.connect_clicked(move |_| b2.close(&p));
             line.append(&icon);
-            line.append(&title);
+            // A GitHub pull request's state, after its title and with it (pull_request.rs).
+            let pull = gtk::Image::builder().pixel_size(16).valign(gtk::Align::Center).build();
+            pull_request::sign(&page, &pull);
+            let titled = gtk::Box::builder().spacing(8).hexpand(true).build();
+            title.set_hexpand(false);
+            titled.append(&title);
+            titled.append(&pull);
+            line.append(&titled);
             let marks = gtk::Box::builder().spacing(2).build();
             b.capture_marks(&page, &marks);
             line.append(&marks);
@@ -1980,7 +2159,11 @@ impl Browser {
         let b = self.clone();
         self.field.connect_activate(move |field| {
             let chosen = b.suggestion_list.selected_row().filter(|_| b.suggestions.is_visible()).and_then(|row| b.suggested.borrow().get(row.index() as usize).cloned());
-            b.go(&chosen.unwrap_or_else(|| field.text().to_string()));
+            let text = field.text().to_string();
+            // The grey ending taken: the place it came from, at its own address.
+            let ending = text != *b.typed.borrow() && text.starts_with(b.typed.borrow().as_str());
+            let finished = chosen.or_else(|| ending.then(|| b.finished_place(&text)).flatten());
+            b.go(&finished.unwrap_or(text));
         });
         let b = self.clone();
         self.suggestion_list.connect_row_activated(move |_, row| {
@@ -2208,6 +2391,7 @@ impl Browser {
             b.layout();
             b.save_settings();
         });
+        action!("floating-sidebar", none, |b| b.toggle_floating_sidebar());
 
         action!("bookmark", ["<Ctrl><Shift>b"], |b| {
             let Some(page) = b.current().filter(|page| !b.url(page).is_empty()) else { return };
@@ -2692,7 +2876,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         ]),
     );
     let view = menu(&[
-        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Toggle Floating Sidebar", "win.floating-sidebar"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Clear Site Data and Reload…", "win.clear-site-reload"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
@@ -2768,4 +2952,21 @@ fn main() -> glib::ExitCode {
         }
     });
     app.run_with_args(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_on_a_grey_ending() {
+        let places = ["https://www.youtube.com/watch?v=x", "https://www.youtube.com/", "https://youtube.com/feed"];
+        // The row that reads as the field, at its own www address.
+        assert_eq!(finished("youtube.com", places.into_iter()).as_deref(), Some("https://www.youtube.com/"));
+        assert_eq!(finished("YouTube.com", places.into_iter()).as_deref(), Some("https://www.youtube.com/"));
+        assert_eq!(finished("youtube.com/feed", places.into_iter()).as_deref(), Some("https://youtube.com/feed"));
+        // None that reads so: the words as an address, as before.
+        assert_eq!(finished("youtube.co", places.into_iter()), None);
+        assert_eq!(finished("example.org", ["file:///example.org"].into_iter()), None);
+    }
 }

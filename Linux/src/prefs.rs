@@ -270,6 +270,10 @@ impl Browser {
             b.restyle();
         });
         let peek_stays = self.switch("Peek stays with its tab", "A Shift-clicked link's peek hides behind another tab and is back with its own. Off, another tab puts it away", s.peek_stays, |b, on| b.settings.borrow_mut().peek_stays = on);
+        let pulls = self.switch("Show GitHub pull request status on tabs", "An icon beside the title for open, draft, merged or closed pull requests, read from the pull request's header on github.com", s.pull_request_status, |b, on| {
+            b.settings.borrow_mut().pull_request_status = on;
+            b.pull_requests_shown(on);
+        });
         let floats = self.switch("Float videos when you leave their tab", "One you are watching goes on playing in the page's corner", s.floats_on_leave, |b, on| b.settings.borrow_mut().floats_on_leave = on);
         let one_window = self.switch("Profiles in one window", "Every profile's spaces in the space menu; another's brings its window up in this one's stead", crate::onewindow::on(), |b, on| {
             crate::onewindow::set(on);
@@ -339,7 +343,27 @@ impl Browser {
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), floats.upcast_ref(), one_window.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), pulls.upcast_ref(), floats.upcast_ref(), one_window.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
+        // The Mac's Arc-style toolbar.
+        let site_only = self.switch("Show only the site in the address bar", "searchbrowser.app, with a link before it that copies the whole address, the bar in the page's own colour. A click on it still gives you the whole address to type in", s.site_only_address, |b, on| {
+            b.settings.borrow_mut().site_only_address = on;
+            b.show_address(true);
+            b.split_again();
+            if let Some(page) = b.current().filter(|_| on) {
+                b.sample_top(&page);
+            }
+        });
+        let pane_bars = self.switch("A toolbar on each page in Split View", "Back, forward, reload, the address and a button to close it over each page", s.pane_toolbars, |b, on| {
+            b.settings.borrow_mut().pane_toolbars = on;
+            b.split_again();
+        });
+        general.add(&group("Address Bar", &[site_only.upcast_ref(), pane_bars.upcast_ref()]));
+        // Spaces & Pins (the Mac's SpaceSettings and its extras).
+        let wrap = self.switch("Wrap spaces at the ends", "Past the last space comes the first, and before the first the last: a swipe, the wheel over the tabs and the mouse's back and forward buttons go round. New Space… still makes one", s.wrap_spaces, |b, on| b.settings.borrow_mut().wrap_spaces = on);
+        general.add(&group("Spaces", &[wrap.upcast_ref()]));
+        let order = adw::PreferencesGroup::builder().description("The order the space menu, Ctrl+Alt+1–9 and the swipe follow").build();
+        self.space_list(&order, Rc::default());
+        general.add(&order);
         let markdown = self.switch("Preview and edit Markdown files", "Open local .md and .markdown files in a document tab. Edits stay in the tab until you save", s.local_markdown, |b, on| b.settings.borrow_mut().local_markdown = on);
         general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref(), markdown.upcast_ref()]));
         // Sync (syncing.rs): a folder each computer chooses, carried between them by something else.
