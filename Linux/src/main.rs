@@ -360,7 +360,7 @@ impl Browser {
 
         let (network, context, web_settings) = match &twin {
             Some((b, _)) => (b.network.clone(), b.context.clone(), b.web_settings.clone()),
-            None => pages_engine(&settings.borrow().proxy),
+            None => pages_engine(&settings.borrow().proxy, settings.borrow().privacy_signal),
         };
         let shared = |b: &Rc<Browser>| (b.filter.clone(), b.history.clone(), b.bookmarks.clone(), b.hidden.clone(), b.downloads.clone(), b.exts.clone(), b.spaces.clone(), b.site_styles.clone());
         let (filter, history, bookmarks, hidden, downloads, exts, spaces, site_styles) = match &twin {
@@ -496,7 +496,7 @@ impl Browser {
 
 /// The pages' engine of a profile: its network session, with cookies and site data beside the
 /// JSON files and the cache in ~/.cache, the context pages are made in, and their settings.
-fn pages_engine(proxy: &store::Proxy) -> (webkit::NetworkSession, webkit::WebContext, webkit::Settings) {
+fn pages_engine(proxy: &store::Proxy, gpc: bool) -> (webkit::NetworkSession, webkit::WebContext, webkit::Settings) {
     // Pages: cookies and site data beside the JSON files, the cache in ~/.cache.
     let data = store::dir().join("webkit");
     let cache = store::cache_dir();
@@ -518,8 +518,8 @@ fn pages_engine(proxy: &store::Proxy) -> (webkit::NetworkSession, webkit::WebCon
         first.set_cache_model(webkit::CacheModel::DocumentBrowser);
     }
     let context = webkit::WebContext::new();
-    // chrome.webRequest's web process extension, there before the first page's process starts.
-    extensions::web_request::install(&context);
+    // chrome.webRequest's web process extension, and Sec-GPC's, there before the first page's process starts.
+    extensions::web_request::install(&context, gpc);
     // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
     // a test build has WebKit's stand-in devices, a machine without them having none.
     let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions))

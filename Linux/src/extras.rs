@@ -138,7 +138,7 @@ thread_local! {
     static AUTOSCROLL: webkit::UserScript = webkit::UserScript::for_world(include_str!("autoscroll.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
     static KEYS: webkit::UserScript = webkit::UserScript::for_world(include_str!("keys.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::End, WORLD, &[], &[]);
     /// Global Privacy Control as a page reads it (the Mac's PrivacySignal). In the page's own world, so its scripts see it;
-    /// the Sec-GPC header WebKitGTK gives no way to add.
+    /// the Sec-GPC header is added by the web process extension (extensions/web_request.rs).
     static GPC: webkit::UserScript = webkit::UserScript::new("Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true});", webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &[], &[]);
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
@@ -270,6 +270,7 @@ impl Browser {
 
     /// Global Privacy Control on or off for every open page, from its next load.
     pub fn set_privacy_signal(&self, on: bool) {
+        self.wr_tell();
         for view in self.state.borrow().values().filter_map(|t| t.view.as_ref()) {
             let Some(content) = view.user_content_manager() else { continue };
             GPC.with(|s| if on { content.add_script(s) } else { content.remove_script(s) });

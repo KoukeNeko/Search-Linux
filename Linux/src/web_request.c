@@ -5,8 +5,9 @@
  * and is let go, cancelled, sent elsewhere or sent with the headers the extension gave. */
 #include <webkit/webkit-web-process-extension.h>
 
-/* Told by Search (search-webrequest): whether anyone listens, and whether a listener may block. */
-static gboolean watching, blocking;
+/* Told by Search (search-webrequest): whether anyone listens, whether a listener may block, and
+ * whether requests carry Global Privacy Control's Sec-GPC header. */
+static gboolean watching, blocking, gpc;
 
 typedef struct {
   int refs;
@@ -49,9 +50,13 @@ static gboolean too_long(gpointer data)
 static gboolean send_request(WebKitWebPage *page, WebKitURIRequest *request, WebKitURIResponse *redirected, gpointer data)
 {
   const char *uri = webkit_uri_request_get_uri(request);
-  if (!watching || !uri || !(g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")))
+  if (!uri || !(g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")))
     return FALSE;
   SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(request);
+  if (gpc && headers)
+    soup_message_headers_replace(headers, "Sec-GPC", "1");
+  if (!watching)
+    return FALSE;
   GVariantBuilder list;
   g_variant_builder_init(&list, G_VARIANT_TYPE("a(ss)"));
   if (headers) {
@@ -109,8 +114,8 @@ static void page_created(WebKitWebProcessExtension *extension, WebKitWebPage *pa
 
 static void told(GVariant *state)
 {
-  if (state && g_variant_is_of_type(state, G_VARIANT_TYPE("(bb)")))
-    g_variant_get(state, "(bb)", &watching, &blocking);
+  if (state && g_variant_is_of_type(state, G_VARIANT_TYPE("(bbb)")))
+    g_variant_get(state, "(bbb)", &watching, &blocking, &gpc);
 }
 
 static void message_received(WebKitWebProcessExtension *extension, WebKitUserMessage *message, gpointer data)

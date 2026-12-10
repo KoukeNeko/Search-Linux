@@ -52,8 +52,8 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(0) };
     /// The ids of requests a listener cancelled, for onErrorOccurred.
     static BLOCKED: RefCell<HashSet<String>> = RefCell::default();
-    /// What the web processes were last told: (anyone listens, a listener may block).
-    static TOLD: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    /// What the web processes were last told: (anyone listens, a listener may block, Sec-GPC).
+    static TOLD: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
 }
 
 /// Whether `l` hears `event` for a request of `kind` to `url` in tab `tab`.
@@ -102,8 +102,9 @@ fn merged(answers: Vec<Value>) -> Value {
     all
 }
 
-/// Puts the web process extension where WebKit loads it from for the pages' context.
-pub fn install(context: &webkit::WebContext) {
+/// Puts the web process extension where WebKit loads it from for the pages' context; it also
+/// sends Global Privacy Control's Sec-GPC header while `gpc` is on.
+pub fn install(context: &webkit::WebContext, gpc: bool) {
     if WEB_PROCESS.is_empty() {
         return;
     }
@@ -117,7 +118,8 @@ pub fn install(context: &webkit::WebContext) {
         }
     }
     context.set_web_process_extensions_directory(&dir.to_string_lossy());
-    context.set_web_process_extensions_initialization_user_data(&(false, false).to_variant());
+    TOLD.set((false, false, gpc));
+    context.set_web_process_extensions_initialization_user_data(&TOLD.get().to_variant());
 }
 
 /// A request's headers as webRequest gives them.
@@ -154,12 +156,14 @@ impl Browser {
         self.wr_tell();
     }
 
-    /// Tells every web process whether to say its requests, and whether to wait for answers.
-    fn wr_tell(&self) {
+    /// Tells every web process whether to say its requests, whether to wait for answers, and
+    /// whether to send Sec-GPC.
+    pub(crate) fn wr_tell(&self) {
+        let gpc = self.settings.borrow().privacy_signal;
         let state = PLACES.with_borrow_mut(|all| {
             all.retain(|p| p.view.upgrade().is_some());
             let on: Vec<&Place> = all.iter().filter(|p| self.ext(&p.ext, |e| e.info.enabled && e.has("webRequest")).unwrap_or(false)).collect();
-            (!on.is_empty(), on.iter().any(|p| p.blocking && p.listeners.iter().any(|l| l.spec.iter().any(|s| s == "blocking"))))
+            (!on.is_empty(), on.iter().any(|p| p.blocking && p.listeners.iter().any(|l| l.spec.iter().any(|s| s == "blocking"))), gpc)
         });
         if TOLD.replace(state) == state {
             return;

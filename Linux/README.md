@@ -70,7 +70,7 @@ Left out of this port, on purpose or for now. [PARITY.md](PARITY.md) goes throug
 - Profiles, tab groups, pin folders, small windows, more than one window.
 - Floating video, translation.
 - The Mac app's YouTube and SoundCloud page scripts. Their network rules are in the block list; what only a script can skip is not skipped.
-- The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first, Global Privacy Control, and the like.
+- The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first and the like.
 
 Reading mode is a small article finder, not the Mac app's.
 
