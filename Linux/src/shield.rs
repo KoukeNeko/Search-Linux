@@ -1,7 +1,7 @@
 //! The ad blocker's rules, in WebKit's content-blocker JSON. WebKit compiles
 //! them once and enforces them in its own networking, before a request is
 //! made. The lists are the Mac app's (Shield.swift, YouTubeAds.swift,
-//! SoundCloudAds.swift); the Mac app's YouTube page script is not here.
+//! SoundCloudAds.swift); the Mac app's YouTube page script is youtube.js.
 
 use serde_json::{json, Value};
 

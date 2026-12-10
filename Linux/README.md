@@ -23,7 +23,7 @@ The package is rebuilt on every push to `main`. It installs `/usr/bin/search-bro
 - **Tabs down the left, or across the top.** `Ctrl+Shift+S` switches, `Ctrl+S` folds them away. Right-click a tab to pin, rename, duplicate, put to sleep or close it; a pinned tab stays put until it is unpinned or closed from that menu. `Ctrl+K` lists your open tabs by name. Close Other Tabs and Close Tabs Below are in the Tabs menu, and `Ctrl+Shift+M` mutes a tab.
 - **Last session's tabs come back, and cost nothing until you click them.** A tab you have not looked at yet has no web view and no process, and a tab you close gives its process back at once. The same goes for a link you middle-click or Ctrl-click: it waits in a tab of its own and loads when you go to it.
 - **Private tabs.** `Ctrl+Shift+N`. Each has its own cookie jar, is left out of the history and the session, and leaves nothing behind when it closes; what you hide on a page there is not remembered either.
-- **An ad blocker that runs before the page.** The Mac app's list of trackers and ad networks, compiled once by WebKit and enforced in its networking. On by default; switch it off for a site in the menu, under Block Ads on This Site. On YouTube it takes the ads out of the player's own data, as the Mac app does, and mutes one that plays all the same.
+- **An ad blocker that runs before the page.** The Mac app's list of trackers and ad networks, compiled once by WebKit and enforced in its networking. On by default; switch it off for a site in the menu, under Block Ads on This Site. On YouTube it takes the ads out of the player's own data and asks for each video with no ad schedule, as the Mac app does, and mutes one that plays all the same.
 - **Reading mode.** `Ctrl+Shift+R` strips a page down to the article; again brings the page back.
 - **Hide anything, for good.** `Ctrl+Shift+H`, then click a cookie banner or an overlay. It is still gone on that site next time, before the page draws. `Ctrl+Shift+U` lists what is hidden on the site and brings things back.
 - **Find on page.** `Ctrl+F`.
@@ -69,7 +69,6 @@ Left out of this port, on purpose or for now. [PARITY.md](PARITY.md) goes throug
 - The AI engine, page summaries and questions.
 - Profiles, tab groups, pin folders, small windows, more than one window.
 - Floating video, translation.
-- The Mac app's YouTube and SoundCloud page scripts. Their network rules are in the block list; what only a script can skip is not skipped.
 - The Mac app's settings WebKitGTK 2.42 has no hook for: HTTPS first and the like.
 
 Reading mode is a small article finder, not the Mac app's.

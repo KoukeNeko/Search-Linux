@@ -111,13 +111,23 @@ pub fn read<T: DeserializeOwned + Default>(name: &str) -> T {
     let Ok(data) = fs::read(&file) else { return T::default() };
     serde_json::from_slice(&data).unwrap_or_else(|_| {
         // A file that is there but won't read is set aside, never overwritten:
-        // that is how yesterday's tabs would really disappear.
-        let _ = fs::rename(&file, dir().join(format!("{name}.unreadable-{}", now())));
+        // that is how yesterday's tabs would really disappear. One that can't be
+        // moved isn't written over for the rest of the run (the Mac's InstalledList).
+        if fs::rename(&file, dir().join(format!("{name}.unreadable-{}", now()))).is_err() && file.exists() {
+            eprintln!("search: {name} didn't read and couldn't be set aside; not written over");
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push(file);
+        }
         T::default()
     })
 }
 
+/// Files that didn't read and couldn't be set aside: never written over.
+static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 pub fn write<T: Serialize>(name: &str, value: &T) {
+    if HELD.lock().unwrap_or_else(|e| e.into_inner()).contains(&dir().join(name)) {
+        return;
+    }
     let Ok(data) = serde_json::to_vec(value) else { return };
     // Written beside and moved over, so a crash midway leaves the old file.
     let part = dir().join(format!("{name}.part"));

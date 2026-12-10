@@ -718,6 +718,8 @@ impl Browser {
         }
         let (b, p) = (self.clone(), page.downgrade());
         view.connect_permission_request(move |view, request| p.upgrade().is_some_and(|p| b.permission(view, request, &p, private)));
+        let (b, p) = (self.clone(), page.downgrade());
+        view.connect_load_failed_with_tls_errors(move |view, uri, certificate, _| p.upgrade().is_some_and(|p| b.untrusted(view, uri, certificate, &p)));
         self.watch_capture(&view, page);
         let b = self.clone();
         view.connect_mouse_target_changed(move |_, hit, _| {

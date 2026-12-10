@@ -47,13 +47,34 @@ const PRESS: &str = r#"(function (key, shift, alt, ctrl) {
 
 thread_local! {
     static SERVICE: RefCell<Option<gio::SocketService>> = const { RefCell::new(None) };
-    static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// Connections there are, asking, waiting their turn or allowed.
+    static CONNECTED: Cell<usize> = const { Cell::new(0) };
+    /// One question at a time, each in the order it said hello: the next turn to give, the turn
+    /// whose question is up, and every turn before the third refused unasked (Don't Allow All).
+    static TURNS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
     /// After a Don't Allow or a Stop, new connections are turned away for a minute.
     static QUIET: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Every tab an agent opened while Search runs.
     static OPENED: RefCell<Vec<glib::WeakRef<adw::TabPage>>> = const { RefCell::new(Vec::new()) };
-    /// Stop for the agent at work: the toast's button, or the setting turned off.
-    static STOP: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    /// Stop for each agent at work, by its connection: its toast's button, or the setting turned off.
+    static STOPS: RefCell<Vec<Stop>> = const { RefCell::new(Vec::new()) };
+}
+
+type Stop = (gio::SocketConnection, Box<dyn Fn()>);
+
+/// At most this many connections at once (the Mac's mostAgents): each holds a socket, and anyone
+/// running as you could otherwise open them until Search runs out.
+const MOST_AGENTS: usize = 16;
+
+fn stop(conn: Option<&gio::SocketConnection>) {
+    let stops: Vec<_> = STOPS.with_borrow_mut(|all| {
+        let (these, rest): (Vec<_>, Vec<_>) = std::mem::take(all).into_iter().partition(|(c, _)| conn.is_none_or(|conn| c == conn));
+        *all = rest;
+        these
+    });
+    for (_, stop) in stops {
+        stop();
+    }
 }
 
 pub fn is_agents(page: &adw::TabPage) -> bool {
@@ -271,9 +292,7 @@ impl Browser {
             old.stop();
             old.close();
         }
-        if let Some(stop) = STOP.take() {
-            stop();
-        }
+        stop(None);
         let path = socket_path();
         let _ = std::fs::remove_file(&path);
         if !on {
@@ -286,6 +305,9 @@ impl Browser {
             return self.toast("Couldn't make the folder coding agents connect through");
         }
         let service = gio::SocketService::new();
+        // Room for several agents starting at once (SOMAXCONN; the kernel caps it at
+        // net.core.somaxconn): past the backlog it refuses a connection before Search can accept it.
+        service.set_backlog(4096);
         if let Err(trouble) = service.add_address(&gio::UnixSocketAddress::new(&path), gio::SocketType::Stream, gio::SocketProtocol::Default, None::<&glib::Object>) {
             eprintln!("search: agent.sock: {trouble}");
             return self.toast("Couldn't open Search to coding agents");
@@ -318,13 +340,13 @@ impl Browser {
             return;
         }
         let quiet = QUIET.get().is_some_and(|t| t > Instant::now());
-        if quiet || BUSY.get() {
-            let why = if quiet { refuse("not_allowed", "You were just turned away; ask again in a minute", "Don't ask again unless the person says so.") } else { refuse("busy", "Another agent is using Search", "") };
+        if quiet || CONNECTED.get() >= MOST_AGENTS {
+            let why = if quiet { refuse("not_allowed", "You were just turned away; ask again in a minute", "Don't ask again unless the person says so.") } else { refuse("busy", "Too many agents are using Search", "Wait for one to finish.") };
             say(why).await;
             let _ = conn.close_future(glib::Priority::DEFAULT).await;
             return;
         }
-        BUSY.set(true);
+        CONNECTED.set(CONNECTED.get() + 1);
         let program = creds.and_then(|c| c.unix_pid().ok()).map(program).unwrap_or_default();
         let input = gio::DataInputStream::new(&conn.input_stream());
         let stopped = Rc::new(Cell::new(false));
@@ -383,41 +405,54 @@ impl Browser {
         if let Some(toast) = toast {
             toast.dismiss();
         }
-        STOP.take();
+        STOPS.with_borrow_mut(|all| all.retain(|(c, _)| c != &conn));
         let _ = conn.close_future(glib::Priority::DEFAULT).await;
-        BUSY.set(false);
+        CONNECTED.set(CONNECTED.get() - 1);
     }
 
+    /// Several agents at once, but one question at a time: the next waits its turn until the one
+    /// up is answered. Don't Allow refuses that one alone; Don't Allow All every one waiting too.
     async fn ask(self: &Rc<Self>, hello: &Value, program: &str) -> bool {
-        let from = if program.is_empty() { String::new() } else { format!(" It is {program}.") };
-        let dialog = adw::AlertDialog::builder()
-            .heading(format!("“{}” wants to use Search", client_name(hello)))
-            .body(format!("It would work in tabs of its own, which you’ll see in the list, and could read and use the pages in them. It can’t see your other tabs, your passwords or your files.{from}"))
-            .close_response("deny")
-            .default_response("deny")
-            .build();
-        dialog.add_responses(&[("deny", "Don’t Allow"), ("allow", "Allow")]);
-        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
-        self.window.present();
-        dialog.choose_future(Some(&self.window)).await == "allow"
+        let (turn, _, _) = TURNS.get();
+        TURNS.set((turn + 1, TURNS.get().1, TURNS.get().2));
+        while TURNS.get().1 != turn {
+            glib::timeout_future(Duration::from_millis(100)).await;
+        }
+        let off = SERVICE.with(|s| s.borrow().is_none());
+        let answer = if off || turn < TURNS.get().2 {
+            glib::GString::from("deny")
+        } else {
+            let from = if program.is_empty() { String::new() } else { format!(" It is {program}.") };
+            let dialog = adw::AlertDialog::builder()
+                .heading(format!("“{}” wants to use Search", client_name(hello)))
+                .body(format!("It would work in tabs of its own, which you’ll see in the list, and could read and use the pages in them. It can’t see your other tabs, another agent’s, your passwords or your files.{from}"))
+                .close_response("deny")
+                .default_response("deny")
+                .build();
+            dialog.add_responses(&[("deny_all", "Don’t Allow All"), ("deny", "Don’t Allow"), ("allow", "Allow")]);
+            dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+            self.window.present();
+            dialog.choose_future(Some(&self.window)).await
+        };
+        let (next, _, refused) = TURNS.get();
+        TURNS.set((next, turn + 1, if answer == "deny_all" { next } else { refused }));
+        answer == "allow"
     }
 
     /// The agent at work, said in the window until it stops, with Stop.
     fn agent_toast(&self, hello: &Value, conn: &gio::SocketConnection, stopped: &Rc<Cell<bool>>) -> adw::Toast {
         let toast = adw::Toast::builder().title(format!("{} is using Search", client_name(hello))).button_label("Stop").timeout(0).priority(adw::ToastPriority::High).build();
         let (socket, stopped) = (conn.socket(), stopped.clone());
-        STOP.set(Some(Box::new(move || {
+        let stop_it: Box<dyn Fn()> = Box::new(move || {
             eprintln!("search: agent stopped");
             stopped.set(true);
             QUIET.set(Some(Instant::now() + Duration::from_secs(60)));
             // Whatever it is waiting on ends now.
             let _ = socket.shutdown(true, false);
-        })));
-        toast.connect_button_clicked(|_| {
-            if let Some(stop) = STOP.take() {
-                stop();
-            }
         });
+        STOPS.with_borrow_mut(|all| all.push((conn.clone(), stop_it)));
+        let conn = conn.clone();
+        toast.connect_button_clicked(move |_| stop(Some(&conn)));
         self.toasts.add_toast(toast.clone());
         toast
     }

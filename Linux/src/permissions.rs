@@ -62,6 +62,22 @@ fn question(host: &str, want: &str) -> String {
     }
 }
 
+/// The Mac's Dialogs.isLoopback: this computer, whose certificate is never asked about. 127.x
+/// written as an address only: 127.0.0.1.example.com is a website like any other.
+fn loopback(host: &str) -> bool {
+    if matches!(host, "localhost" | "::1" | "[::1]") {
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) && parts[0] == "127"
+}
+
+#[test]
+fn loopback_hosts() {
+    assert!(loopback("localhost") && loopback("127.0.0.1") && loopback("127.1.2.3") && loopback("::1"));
+    assert!(!loopback("127.0.0.1.example.com") && !loopback("128.0.0.1") && !loopback("example.localhost.com") && !loopback("127.0.0.256"));
+}
+
 #[test]
 fn site_questions() {
     assert_eq!(origin("https://meet.example.org/abc?x=1").as_deref(), Some("https://meet.example.org"));
@@ -127,10 +143,60 @@ impl Browser {
                 b.save_settings();
             }
         });
-        // Asked on the tab that asks, as the Mac's question sits on its tab: one behind waits.
+        self.ask_over(page, dialog);
+        true
+    }
+
+    /// A page whose certificate nothing here vouches for: the Mac's question, "can't prove who it
+    /// is". WebKitGTK raises it for the tab's own page alone (a picture, a script or a font from
+    /// such a site is simply not loaded, as on the Mac), and once per load, so a page's
+    /// connections never ask one after another (the Mac's TrustAnswers), and a tab only ever
+    /// waits on its own question. Continue Anyway lets that certificate in for that site until
+    /// Search quits and loads the page; Go Back leaves the tab as it was.
+    pub fn untrusted(self: &Rc<Self>, view: &webkit::WebView, uri: &str, certificate: &gtk::gio::TlsCertificate, page: &adw::TabPage) -> bool {
+        let Some(host) = glib::Uri::parse(uri, glib::UriFlags::NONE).ok().and_then(|u| u.host()).map(|h| h.to_lowercase()) else { return false };
+        let (v, certificate, h, uri) = (view.clone(), certificate.clone(), host.clone(), uri.to_string());
+        let go_on = move || {
+            if let Some(session) = v.network_session() {
+                session.allow_tls_certificate_for_host(&certificate, &h);
+            }
+            v.load_uri(&uri);
+        };
+        if loopback(&host) {
+            go_on();
+            return true;
+        }
+        // Wi-Fi that wants a sign-in answers every https name with a certificate of its own, and
+        // "can't prove who it is" over google.com is the wrong thing to say: with Wi-Fi sign-in on,
+        // WebKit's own failure page, while the portal banner says what to do (extras.rs).
+        // shortcut: the sign-in's own name isn't told apart, as the Mac's mayBeIntercepted does; when one needs it.
+        if self.settings.borrow().captive_portal && gtk::gio::NetworkMonitor::default().connectivity() == gtk::gio::NetworkConnectivity::Portal {
+            return false;
+        }
+        // Always the same words, whatever the network: a name a network in the middle chooses
+        // never softens them.
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("{host} can’t prove who it is"))
+            .body("Its certificate isn’t trusted by this computer. Someone could be reading what you send. Continue only if you know why it looks like this.")
+            .close_response("back")
+            .default_response("back")
+            .build();
+        dialog.add_responses(&[("back", "Go Back"), ("continue", "Continue Anyway")]);
+        dialog.set_response_appearance("continue", adw::ResponseAppearance::Destructive);
+        dialog.connect_response(None, move |_, answer| {
+            if answer == "continue" {
+                go_on();
+            }
+        });
+        self.ask_over(page, dialog);
+        true
+    }
+
+    /// Asked on the tab that asks, as the Mac's question sits on its tab: one behind waits.
+    fn ask_over(&self, page: &adw::TabPage, dialog: adw::AlertDialog) {
         if self.tabs.selected_page().as_ref() == Some(page) || self.in_pair(page) {
             dialog.present(Some(&self.window));
-            return true;
+            return;
         }
         let waiting = Rc::new(std::cell::Cell::new(None));
         let (window, page, w) = (self.window.clone(), page.downgrade(), waiting.clone());
@@ -143,7 +209,6 @@ impl Browser {
                 dialog.present(Some(&window));
             }
         })));
-        true
     }
 
     fn site_choice(&self, site: &str, kind: &str) -> Option<bool> {

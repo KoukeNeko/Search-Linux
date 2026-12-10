@@ -7,7 +7,9 @@
   // Taken now, before the page runs: what the page puts in their
   // place later is never what this calls.
   var apply = Reflect.apply, owns = Object.prototype.hasOwnProperty,
-      define = Object.defineProperty, isArray = Array.isArray;
+      define = Object.defineProperty, isArray = Array.isArray,
+      rawParse = JSON.parse, rawStringify = JSON.stringify, assign = Object.assign,
+      rawAtob = window.atob, rawBtoa = window.btoa;
   var ads = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
   var marks = ['responseContext', 'playabilityStatus', 'streamingData', 'videoDetails'];
   function plain(o) { return o !== null && typeof o === 'object' && !isArray(o); }
@@ -102,12 +104,127 @@
   function answered(u) {
     try { return tested.test(String(new URL(u, location.href))); } catch (e) { return false; }
   }
+  // The player's own request for a video, asked as one that comes
+  // with no ad schedule (#2028). Taking the schedule out of the
+  // answer isn't enough: an answer issued with a pre-roll has the
+  // video stream hold back the video for most of that ad's length,
+  // black with a spinner, whatever the player is told afterwards.
+  // So the request for a video on YouTube's website (client WEB or
+  // MWEB: never Music, an embed or a TV) goes out with `ask` added
+  // to its player params (protobuf fields appended, the request's
+  // own kept: a clip's or a preview's still say what they said) and
+  // a mark on its referer, and the server answers with no ads to
+  // hold for. The video, the account and everything else in the
+  // request go as they came. Per request: should YouTube answer it
+  // with a status other than OK, the request is sent again as it
+  // came and that answer is the one the page gets; an HTTP 4xx does
+  // the same and stops asking this way for the page. `ask` is the
+  // Mac's askParams (protobuf, base64url: field 20 = 1, field 100 = ".").
+  var ask = 'oAEBogYBLg', askRefused = false;
+  function playerRequest(u) {
+    try {
+      var url = new URL(u, location.href);
+      return url.pathname === '/youtubei/v1/player' && ["youtube.com","www.youtube.com","m.youtube.com","music.youtube.com","youtube-nocookie.com","www.youtube-nocookie.com"].indexOf(url.hostname) >= 0;
+    } catch (e) { return false; }
+  }
+  // The request's params with `ask`'s fields appended (in a
+  // protobuf the last value of a field wins), in the same alphabet
+  // and padding; null if they can't be read.
+  function withAsk(params) {
+    if (params === undefined || params === null || params === '') return ask;
+    if (typeof params !== 'string' || typeof rawAtob !== 'function' || typeof rawBtoa !== 'function') return null;
+    var url = /[-_]/.test(params), padded = params.indexOf('=') >= 0, text = params.replace(/=+$/, '');
+    var std = text.replace(/-/g, '+').replace(/_/g, '/');
+    while (std.length % 4) std += '=';
+    var mine = ask.replace(/-/g, '+').replace(/_/g, '/');
+    while (mine.length % 4) mine += '=';
+    var joined;
+    try { joined = apply(rawBtoa, window, [apply(rawAtob, window, [std]) + apply(rawAtob, window, [mine])]); } catch (e) { return null; }
+    if (url) joined = joined.replace(/\+/g, '-').replace(/\//g, '_');
+    return padded ? joined : joined.replace(/=+$/, '');
+  }
+  // The request's text as it should go, or null to send it as it is.
+  function rephrase(text) {
+    if (!ask || askRefused || typeof text !== 'string') return null;
+    var o;
+    try { o = apply(rawParse, JSON, [text]); } catch (e) { return null; }
+    if (!plain(o) || typeof o.videoId !== 'string' || !plain(o.context) || !plain(o.context.client)) return null;
+    var name = o.context.client.clientName;
+    if (name !== 'WEB' && name !== 'MWEB') return null;
+    var params = withAsk(o.params);
+    if (params === null) return null;
+    o.params = params;
+    var playback = o.playbackContext, content = plain(playback) && playback.contentPlaybackContext;
+    if (plain(content) && typeof content.referer === 'string' && content.referer.indexOf('#') < 0) content.referer += '#reloadxhr';
+    return apply(rawStringify, JSON, [o]);
+  }
+  // A request whose body may be gzip, as the player sends it: read,
+  // rephrased, and packed again the same way. Null: send as it is.
+  var RawRequest = window.Request, RawResponse = window.Response, RawBlob = window.Blob;
+  var Unzip = window.DecompressionStream, Zip = window.CompressionStream;
+  var Encoder = window.TextEncoder, Decoder = window.TextDecoder;
+  function bytesOf(input, init) {
+    var body = init && init.body;
+    if (typeof body === 'string') return Promise.resolve(body);
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return Promise.resolve(body);
+    if (body == null && RawRequest && input instanceof RawRequest && input.method === 'POST') return input.clone().arrayBuffer();
+    return null;
+  }
+  function rephraseBody(body) {
+    if (typeof body === 'string') return Promise.resolve(rephrase(body));
+    var view = new Uint8Array(ArrayBuffer.isView(body) ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) : body);
+    var zipped = view.length > 2 && view[0] === 0x1f && view[1] === 0x8b;
+    if (zipped && !(Unzip && Zip)) return Promise.resolve(null);
+    if (!zipped && !(Encoder && Decoder)) return Promise.resolve(null);
+    var text = zipped
+      ? new RawResponse(new RawBlob([view]).stream().pipeThrough(new Unzip('gzip'))).text()
+      : Promise.resolve(new Decoder().decode(view));
+    return text.then(function (t) {
+      var again = rephrase(t);
+      if (again === null) return null;
+      if (!zipped) return new Encoder().encode(again);
+      return new RawResponse(new RawBlob([again]).stream().pipeThrough(new Zip('gzip'))).arrayBuffer();
+    });
+  }
+  // Whether an answer to an asked request is one to keep: HTTP OK
+  // and a playability status of OK. Anything unreadable is kept.
+  function playable(response) {
+    if (!response || typeof response.status !== 'number') return Promise.resolve(true);
+    if (response.status >= 400 && response.status < 500) { askRefused = true; return Promise.resolve(false); }
+    if (!response.ok || typeof response.clone !== 'function') return Promise.resolve(true);
+    return response.clone().text().then(function (t) {
+      var o = apply(rawParse, JSON, [t]);
+      var status = plain(o) && plain(o.playabilityStatus) && o.playabilityStatus.status;
+      return typeof status !== 'string' || status === 'OK';
+    }, function () { return true; }).then(null, function () { return true; });
+  }
   try {
     var fetch = window.fetch;
     if (typeof fetch === 'function') {
       window.fetch = ({ fetch(input, init) {
         var u = typeof input === 'string' || input instanceof URL ? input : input && input.url;
         if (u && answered(u)) return Promise.resolve(new Response('', { status: 200, statusText: 'OK' }));
+        if (u && ask && !askRefused && playerRequest(u)) {
+          var self = this, args = arguments, read = null, original = args;
+          try {
+            // The request as it came, kept whole for a second send.
+            if (RawRequest && input instanceof RawRequest) original = [input.clone()];
+            read = bytesOf(input, init);
+          } catch (e) { read = null; }
+          if (read) {
+            var asIs = function () { return apply(fetch, self, original); };
+            return read.then(rephraseBody).then(function (body) {
+              if (body === null) return asIs();
+              var changed = assign({}, init, { body: body });
+              var sent = RawRequest && input instanceof RawRequest
+                ? apply(fetch, self, [new RawRequest(input, changed)])
+                : apply(fetch, self, [input, changed]);
+              return sent.then(function (response) {
+                return playable(response).then(function (keep) { return keep ? response : asIs(); });
+              });
+            }, asIs);
+          }
+        }
         return apply(fetch, this, arguments);
       } }).fetch;
     }
