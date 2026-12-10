@@ -202,6 +202,9 @@ pub struct Visit {
 /// bookmarks.json
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Bookmark {
+    /// What sync knows it by, as the Mac's Bookmark.id: given when it first syncs (syncing.rs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub title: String,
     pub url: String,
     /// The folder it is in, "Work / Docs" when nested; empty at the top.
@@ -516,9 +519,26 @@ impl Default for Spaces {
 
 /// Counts the visit, the newest first, and keeps the file small.
 pub fn visit(history: &mut Vec<Visit>, url: &str, title: &str) {
-    let count = history.iter().position(|v| v.url == url).map_or(0, |i| history.remove(i).count);
-    history.insert(0, Visit { url: url.into(), title: title.into(), count: count + 1, last: now() });
+    let (count, known) = history.iter().position(|v| v.url == url).map_or((0, String::new()), |i| {
+        let was = history.remove(i);
+        (was.count, was.title)
+    });
+    // A page with no title yet keeps the one it had; retitle gives it the new one when it comes.
+    let title = if title.is_empty() { known } else { title.into() };
+    history.insert(0, Visit { url: url.into(), title, count: count + 1, last: now() });
     history.truncate(5000);
+}
+
+/// A page's title come after its visit was kept (the Mac's History.retitle): the visit takes it,
+/// its count and time as they were. Whether it changed.
+pub fn retitle(history: &mut [Visit], url: &str, title: &str) -> bool {
+    match history.iter_mut().find(|v| v.url == url) {
+        Some(v) if !title.is_empty() && v.title != title => {
+            v.title = title.into();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Another browser's visits in with ours, newest first: a page both have is one, visited as often as
@@ -554,6 +574,22 @@ mod tests {
         assert_eq!(merge_history(&mut ours, vec![v("https://a/", "A", 3, 20), v("https://c/", "C", 1, 30)]), 1);
         let got: Vec<_> = ours.iter().map(|h| (h.url.as_str(), h.title.as_str(), h.count, h.last)).collect();
         assert_eq!(got, [("https://a/", "A", 5, 50), ("https://c/", "C", 1, 30), ("https://b/", "B", 1, 10)]);
+    }
+
+    #[test]
+    fn title_after_visit() {
+        // Kept before the page had a title; the title comes, the visit takes it and is still one visit.
+        let mut history = Vec::new();
+        visit(&mut history, "https://a/", "");
+        assert!(retitle(&mut history, "https://a/", "A page"));
+        assert_eq!((history[0].title.as_str(), history[0].count), ("A page", 1));
+        assert!(!retitle(&mut history, "https://a/", "A page"));
+        assert!(!retitle(&mut history, "https://a/", ""));
+        assert!(!retitle(&mut history, "https://b/", "B"));
+        assert_eq!(history.len(), 1);
+        // Visited again before its title came: it keeps the one it had.
+        visit(&mut history, "https://a/", "");
+        assert_eq!((history[0].title.as_str(), history[0].count), ("A page", 2));
     }
 
     #[test]

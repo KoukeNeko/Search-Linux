@@ -99,6 +99,9 @@ struct WebPort {
 
 thread_local! {
     static WEB_PORTS: std::cell::RefCell<std::collections::HashMap<String, WebPort>> = std::cell::RefCell::default();
+    /// Ports with one end in a tab's page (its content script, or the extension's own page in a
+    /// tab): the extension and that tab's view, so the other end hears when the page goes.
+    static TAB_PORTS: std::cell::RefCell<std::collections::HashMap<String, (String, glib::WeakRef<webkit::WebView>)>> = std::cell::RefCell::default();
     /// An extension's fetches still under way, by "id/name", for net.abort.
     static FETCHES: std::cell::RefCell<std::collections::HashMap<String, gio::Cancellable>> = std::cell::RefCell::default();
 }
@@ -311,12 +314,31 @@ fn permissions(manifest: &Value) -> Vec<String> {
     strings(&manifest["permissions"]).into_iter().filter(|p| !p.contains("://") && p != "<all_urls>").collect()
 }
 
-/// A Chrome match pattern as WebKit's user content takes it; None for every page.
+/// A host as a match pattern or an address writes it, and the port it names, if any.
+fn host_port(host: &str) -> (&str, Option<&str>) {
+    match host.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && !p.contains(']') => (h, Some(p)),
+        _ => (host, None),
+    }
+}
+
+/// A pattern's host with a port in it: WebKit's allow lists compare the host alone, so such a
+/// pattern never matched. None for a pattern with no port.
+fn without_port(pattern: &str) -> Option<String> {
+    let (scheme, rest) = pattern.split_once("://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    match host_port(host) {
+        (h, Some(_)) => Some(format!("{scheme}://{h}/{path}")),
+        _ => None,
+    }
+}
+
+/// A Chrome match pattern as WebKit's user content takes it; None for every page. One with a
+/// port is taken in without it, and the script it brings checks the port itself (`guarded`).
 fn webkit_pattern(pattern: &str) -> Option<String> {
     match pattern {
         "<all_urls>" | "*://*/*" => None,
-        p if p.starts_with("file://") => Some(p.to_string()),
-        p => Some(p.to_string()),
+        p => Some(without_port(p).unwrap_or_else(|| p.to_string())),
     }
 }
 
@@ -325,6 +347,33 @@ fn patterns(list: &[String]) -> Vec<String> {
         return Vec::new();
     }
     list.iter().filter_map(|p| webkit_pattern(p)).collect()
+}
+
+/// A match pattern as a JavaScript regular expression over the page's address, ports and all.
+fn href_regex(pattern: &str) -> Option<String> {
+    let (scheme, rest) = pattern.split_once("://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = host_port(host);
+    // A `*` host takes in every port.
+    let port = port.filter(|p| *p != "*" && host != "*");
+    let lit = |s: &str| s.split('*').map(|part| part.chars().map(|c| if c.is_ascii_alphanumeric() || c == '/' { c.to_string() } else { format!("\\{c}") }).collect::<String>()).collect::<Vec<_>>().join(".*");
+    let scheme = if scheme == "*" { "https?".to_string() } else { lit(scheme) };
+    let host = match host {
+        "*" => "[^/]*".to_string(),
+        h => h.strip_prefix("*.").map_or_else(|| lit(h), |d| format!("([^/:]*\\.)?{}", lit(d))),
+    };
+    let port = port.map_or_else(|| "(:\\d+)?".to_string(), |p| format!(":{}", lit(p)));
+    Some(format!("^{scheme}://{host}{port}/{}$", lit(path)))
+}
+
+/// A script for the pages of `list`, which WebKit was given without their ports: run only where
+/// the page's address, port and all, is one of them. As it was when no pattern names a port.
+fn guarded(source: &str, list: &[String]) -> String {
+    if !list.iter().any(|p| without_port(p).is_some()) || list.iter().any(|p| webkit_pattern(p).is_none()) {
+        return source.to_string();
+    }
+    let regexes: Vec<String> = list.iter().filter_map(|p| href_regex(p)).collect();
+    format!("if ({}.some((r) => new RegExp(r).test(location.href.split('#')[0]))) {{\n{source}\n}}", json!(regexes))
 }
 
 /// Whether a Chrome match pattern takes in `url`.
@@ -344,14 +393,21 @@ pub fn matches(pattern: &str, url: &str) -> bool {
     let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
     let (url_host, url_path) = url_rest.split_once('/').map_or((url_rest, ""), |(h, p)| (h, p));
     let url_host = url_host.rsplit('@').next().unwrap_or(url_host);
-    let url_host = url_host.split(':').next().unwrap_or(url_host);
-    let host = host.split(':').next().unwrap_or(host);
+    let (url_host, url_port) = host_port(url_host);
+    let (host, port) = host_port(host);
     let host_ok = match host {
         "*" => true,
         h if h.starts_with("*.") => url_host == &h[2..] || url_host.ends_with(&h[1..]),
         h => h == url_host,
     };
-    host_ok && glob(path, url_path)
+    // A port named is that port, the scheme's own when the address names none; a `*` host, any.
+    let default = match url_scheme {
+        "http" | "ws" => Some("80"),
+        "https" | "wss" => Some("443"),
+        _ => None,
+    };
+    let port_ok = host == "*" || port.is_none_or(|p| p == "*" || url_port.or(default) == Some(p));
+    host_ok && port_ok && glob(path, url_path)
 }
 
 /// `*` for any run of characters, as match patterns and include_globs use it.
@@ -1022,10 +1078,11 @@ impl Browser {
         }
         // Pages an extension lists in externally_connectable get chrome.runtime.sendMessage to it;
         // no other page gets a `chrome` that would tell it this is Chrome.
-        let listed: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled).flat_map(|e| strings(&e.manifest["externally_connectable"]["matches"])).filter_map(|p| webkit_pattern(&p)).collect();
+        let listed: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled).flat_map(|e| strings(&e.manifest["externally_connectable"]["matches"])).filter(|p| webkit_pattern(p).is_some()).collect();
         if !listed.is_empty() {
-            let allow: Vec<&str> = listed.iter().map(String::as_str).collect();
-            content.add_script(&webkit::UserScript::new(&EXTERNAL.replace("HANDLER", PAGE_HANDLER), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, &allow, &[]));
+            let allow = patterns(&listed);
+            let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+            content.add_script(&webkit::UserScript::new(&guarded(&EXTERNAL.replace("HANDLER", PAGE_HANDLER), &listed), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, &allow, &[]));
         }
         let exts: Vec<(String, Vec<Value>, String, Vec<Value>, Option<webkit::UserContentFilter>)> = self
             .exts
@@ -1064,7 +1121,7 @@ impl Browser {
             if !scripts.is_empty() {
                 let allow = patterns(&every);
                 let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
-                content.add_script(&webkit::UserScript::for_world(&api, webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &world, &allow, &PROTECTED));
+                content.add_script(&webkit::UserScript::for_world(&guarded(&api, &every), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &world, &allow, &PROTECTED));
             }
             for script in &scripts {
                 let ext_id = id.clone();
@@ -1072,6 +1129,7 @@ impl Browser {
                 if source.is_empty() {
                     continue;
                 }
+                let source = guarded(&source, &strings(&script["matches"]));
                 let allow = patterns(&strings(&script["matches"]));
                 let block = excluded(&script["exclude_matches"]);
                 let frames = if script["all_frames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
@@ -1092,6 +1150,7 @@ impl Browser {
                 content.add_script(&webkit::UserScript::for_world(&user_api, webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &user_world, &[], &[]));
                 for script in &user_scripts {
                     let source: String = script["js"].as_array().into_iter().flatten().filter_map(|part| part["code"].as_str().map(String::from).or_else(|| part["file"].as_str().and_then(|f| self.ext(&id, |e| e.read(f)).flatten()))).collect::<Vec<_>>().join("\n;\n");
+                    let source = guarded(&source, &strings(&script["matches"]));
                     let allow = patterns(&strings(&script["matches"]));
                     let block = excluded(&script["excludeMatches"]);
                     let frames = if script["allFrames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
@@ -1109,6 +1168,7 @@ impl Browser {
     }
 
     /// The stylesheets content scripts bring, added with the hidden elements' own.
+    /// shortcut: a pattern with a port gives its sheet to every port of that host, as a sheet can't check the page's address; when one minds.
     pub fn ext_styles(&self, content: &webkit::UserContentManager) {
         let sheets: Vec<(String, Vec<String>, Vec<String>, bool)> = self
             .exts
@@ -1630,8 +1690,9 @@ impl Browser {
         let tries = if request.is_retry() { RETRIES.get() + 1 } else { 0 };
         RETRIES.set(tries);
         if tries > 3 {
+            // The proxy's refusal (407) shown, as Chrome's page after a wrong answer.
             match proxy {
-                true => request.cancel(),
+                true => request.authenticate(None),
                 false => self.site_sign_in(request),
             }
             return true;
@@ -1657,9 +1718,8 @@ impl Browser {
             let given = answer.as_ref().and_then(|a| Some((a["username"].as_str()?.to_string(), a["password"].as_str().unwrap_or("").to_string())));
             match given {
                 Some((user, password)) => request.authenticate(Some(&webkit::Credential::new(&user, &password, webkit::CredentialPersistence::ForSession))),
-                // {cancel: true} comes as null.
-                None if answer.is_some() => request.cancel(),
-                None if proxy => request.authenticate(None),
+                // {cancel: true} comes as null: on without a name, so the page shows the 401 or 407, as in Chrome.
+                None if answer.is_some() || proxy => request.authenticate(None),
                 None => b.site_sign_in(&request),
             }
         });
@@ -1754,11 +1814,21 @@ impl Browser {
                 } else {
                     self.ext_places(id, false).into_iter().filter(|(v, _)| Some(v) != own.as_ref()).collect()
                 };
+                // The end in a tab's page, so the other hears when that page goes (ext_ports_gone).
+                let in_tab = if call == "tabs.connect" {
+                    places.first().map(|(v, _)| v.clone())
+                } else {
+                    own.filter(|_| matches!(ctx, Ctx::Content(_) | Ctx::Page(_, Some(_))))
+                };
+                if let (Some(view), Some(key)) = (in_tab, port.as_str()) {
+                    TAB_PORTS.with_borrow_mut(|p| p.insert(key.to_string(), (id.to_string(), view.downgrade())));
+                }
                 let message = json!({"event": "runtime.onConnect", "args": [port, name, sender]});
                 let (b, ext_id, port_id) = (self.clone(), id.to_string(), port.clone());
                 self.ext_ask(places, message, move |answer| match answer {
                     Some(_) => reply(Ok(Value::Null)),
                     None => {
+                        TAB_PORTS.with_borrow_mut(|p| p.remove(port_id.as_str().unwrap_or("")));
                         b.ext_emit(Some(&ext_id), "port.disconnect", json!([port_id]), true);
                         reply(Err("Could not establish connection. Receiving end does not exist.".into()))
                     }
@@ -1770,6 +1840,9 @@ impl Browser {
                     return reply(Ok(Value::Null));
                 }
                 let event = if call == "port.post" { "port.message" } else { "port.disconnect" };
+                if call == "port.disconnect" {
+                    TAB_PORTS.with_borrow_mut(|p| p.remove(&port));
+                }
                 let own = self.view_of_ctx(id, &ctx);
                 let places: Vec<_> = self.ext_places(id, true).into_iter().filter(|p| Some(p) != own.as_ref()).collect();
                 self.ext_ask(places, json!({"event": event, "args": [port, arg(1)]}), |_| {});
@@ -2725,7 +2798,7 @@ impl Browser {
             }
             "create" => {
                 let b = args.first().cloned().unwrap_or(Value::Null);
-                let bookmark = store::Bookmark { title: b["title"].as_str().unwrap_or("").to_string(), url: b["url"].as_str().unwrap_or("").to_string(), folder: String::new() };
+                let bookmark = store::Bookmark { id: String::new(), title: b["title"].as_str().unwrap_or("").to_string(), url: b["url"].as_str().unwrap_or("").to_string(), folder: String::new() };
                 if bookmark.url.is_empty() {
                     return reply(Err("Extensions can't make bookmark folders in Search".into()));
                 }
@@ -3573,6 +3646,7 @@ impl Browser {
         match event {
             webkit::LoadEvent::Started => self.ext_tab_event(page, "webNavigation.onBeforeNavigate", json!({"url": url})),
             webkit::LoadEvent::Committed => {
+                self.ext_ports_gone(view);
                 self.ext_tab_event(page, "webNavigation.onCommitted", json!({"url": url, "transitionType": "link", "transitionQualifiers": []}));
                 self.ext_tab_event(page, "tabs.onUpdated", json!({"status": "loading", "url": url}));
                 self.devtools_navigated(page, &url);
@@ -3589,10 +3663,24 @@ impl Browser {
         }
     }
 
+    /// The page in a tab gone, left for another, closed or its process ended: the ports it held, a
+    /// website's or a content script's, closed for the extension, as Chrome's port.onDisconnect.
+    pub fn ext_ports_gone(&self, view: &webkit::WebView) {
+        let gone = |v: &glib::WeakRef<webkit::WebView>| v.upgrade().is_none_or(|v| v == *view);
+        let mut ports: Vec<(String, String)> = WEB_PORTS.with_borrow_mut(|p| p.extract_if(|_, w| gone(&w.view)).map(|(k, w)| (w.ext, k)).collect());
+        ports.extend(TAB_PORTS.with_borrow_mut(|p| p.extract_if(|_, (_, v)| gone(v)).map(|(k, (ext, _))| (ext, k)).collect::<Vec<_>>()));
+        for (ext, port) in ports {
+            self.ext_emit(Some(&ext), "port.disconnect", json!([port]), true);
+        }
+    }
+
     /// A tab closed: its state is already gone, so only its id is told.
-    pub fn ext_tab_removed(&self, id: u32, content: Option<webkit::UserContentManager>) {
-        if let Some(content) = content {
-            self.ext_forget(&content);
+    pub fn ext_tab_removed(&self, id: u32, view: Option<&webkit::WebView>) {
+        if let Some(view) = view {
+            self.ext_ports_gone(view);
+            if let Some(content) = view.user_content_manager() {
+                self.ext_forget(&content);
+            }
         }
         for e in self.exts.borrow_mut().iter_mut() {
             e.action.tab.remove(&id);
@@ -3755,6 +3843,32 @@ mod tests {
         assert!(!matches("https://example.com/a/*", "https://example.com/b"));
         assert!(!matches("*://*/*", "file:///etc/passwd"));
         assert!(matches("file:///*", "file:///etc/passwd"));
+        // A port named is that port; none named, or a `*` host, any.
+        assert!(matches("http://127.0.0.1:8894/*", "http://127.0.0.1:8894/page.html"));
+        assert!(!matches("http://127.0.0.1:8894/*", "http://127.0.0.1:8895/page.html"));
+        assert!(matches("http://127.0.0.1/*", "http://127.0.0.1:8895/page.html"));
+        assert!(matches("http://*:8894/*", "http://127.0.0.1:8895/"));
+        assert!(matches("https://example.com:443/*", "https://example.com/x"));
+        assert!(matches("http://[::1]:8894/*", "http://[::1]:8894/x"));
+    }
+
+    #[test]
+    fn ported_patterns() {
+        // WebKit compares hosts without ports: a pattern with one is given without it...
+        assert_eq!(webkit_pattern("http://127.0.0.1:8894/*").as_deref(), Some("http://127.0.0.1/*"));
+        assert_eq!(webkit_pattern("https://*.example.com/a/*").as_deref(), Some("https://*.example.com/a/*"));
+        assert_eq!(webkit_pattern("file:///home/*").as_deref(), Some("file:///home/*"));
+        // ...and its script checks the address, port and all.
+        let list = vec!["http://127.0.0.1:8894/*".to_string(), "*://*.example.com/a/*".to_string()];
+        let script = guarded("go()", &list);
+        assert!(script.starts_with("if (") && script.ends_with("go()\n}"));
+        let re = |p: &str| href_regex(p).unwrap();
+        assert_eq!(re("http://127.0.0.1:8894/*"), r"^http://127\.0\.0\.1:8894/.*$");
+        assert_eq!(re("*://*.example.com/a/*"), r"^https?://([^/:]*\.)?example\.com(:\d+)?/a/.*$");
+        assert_eq!(re("http://*:8894/*"), r"^http://[^/]*(:\d+)?/.*$");
+        // No port named, or every page: as before.
+        assert_eq!(guarded("go()", &["https://example.com/*".to_string()]), "go()");
+        assert_eq!(guarded("go()", &["<all_urls>".to_string(), "http://h:1/*".to_string()]), "go()");
     }
 
     #[test]

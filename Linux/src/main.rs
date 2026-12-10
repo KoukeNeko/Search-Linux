@@ -861,6 +861,12 @@ impl Browser {
                     p.set_title(&title);
                 }
                 b.ext_tab_event(&p, "tabs.onUpdated", serde_json::json!({"title": title.to_string()}));
+                // A title that comes after the visit was kept names it (the Mac's History.retitle).
+                let url = view.uri().unwrap_or_default();
+                if !private && url.starts_with("http") && store::retitle(&mut b.history.borrow_mut(), &url, &title) {
+                    b.history_changed.set(true);
+                    b.save_soon();
+                }
             }
         });
         let (b, p) = (self.clone(), page.clone());
@@ -1023,6 +1029,12 @@ impl Browser {
                     decision.ignore();
                     return true;
                 }
+                // An address for another app is never WebKit's to load: the desktop's (the Mac's handOff).
+                if let Some(uri) = action.request().and_then(|r| r.uri()).filter(|u| !extras::web_scheme(u)) {
+                    decision.ignore();
+                    b.hand_off(&p, view, &uri, link);
+                    return true;
+                }
                 // Shift-click: a peek at the link, over the page.
                 let shift = action.modifiers() & gdk::ModifierType::SHIFT_MASK.bits() != 0;
                 if let Some(url) = action.request().and_then(|r| r.uri()).filter(|u| link && shift && !control && action.mouse_button() != 2 && u.starts_with("http")) {
@@ -1044,12 +1056,20 @@ impl Browser {
             }
             false
         });
-        // A page whose process went away comes back rather than staying blank.
-        let b = self.clone();
+        // A page whose process went away comes back rather than staying blank, but not for ever: one
+        // that keeps taking its process down says so and waits for Try Again (the Mac's recoverFromCrash).
+        let (b, deaths) = (self.clone(), RefCell::new(Vec::new()));
         view.connect_web_process_terminated(move |view, reason| {
-            eprintln!("search: a page's process ended ({reason:?}): {}", view.uri().unwrap_or_default());
-            b.toast("The page stopped working and was loaded again");
-            view.reload();
+            let uri = view.uri().unwrap_or_default();
+            let again = extras::another_crash(&mut deaths.borrow_mut(), glib::monotonic_time());
+            eprintln!("search: a page's process ended ({reason:?}): {uri}: {}", if again { "loaded again" } else { "kept dying, left for Try Again" });
+            b.ext_ports_gone(view);
+            if again {
+                b.toast("The page stopped working and was loaded again");
+                view.reload();
+            } else if !uri.is_empty() {
+                view.load_alternate_html(&extras::crashed_page(&uri, reason == webkit::WebProcessTerminationReason::ExceededMemoryLimit), &uri, None);
+            }
         });
         // A video gone full screen takes the whole window.
         let b = self.clone();
@@ -2179,7 +2199,7 @@ impl Browser {
             // Taken out of its holder, the page and its process are really gone.
             let tab = b.state.borrow_mut().remove(page);
             if let Some(tab) = tab {
-                b.ext_tab_removed(tab.id, tab.view.as_ref().and_then(|v| v.user_content_manager()));
+                b.ext_tab_removed(tab.id, tab.view.as_ref());
                 tab.holder.set_child(gtk::Widget::NONE);
                 // Checked in development builds: nothing may still hold it a moment later.
                 if let Some(view) = tab.view.as_ref().filter(|_| cfg!(debug_assertions)).map(|view| view.downgrade()) {
@@ -2595,7 +2615,7 @@ impl Browser {
                 if had {
                     bookmarks.retain(|k| k.url != url);
                 } else {
-                    bookmarks.insert(0, store::Bookmark { title: page.title().into(), url, folder: String::new() });
+                    bookmarks.insert(0, store::Bookmark { id: String::new(), title: page.title().into(), url, folder: String::new() });
                 }
                 had
             };

@@ -49,7 +49,7 @@ impl Browser {
         let Some(page) = self.current().filter(|p| !self.url(p).is_empty()) else { return };
         let url = self.url(&page);
         if !self.bookmarks.borrow().iter().any(|k| k.url == url) {
-            self.bookmarks.borrow_mut().insert(0, Bookmark { title: page.title().into(), url: url.clone(), folder: String::new() });
+            self.bookmarks.borrow_mut().insert(0, Bookmark { id: String::new(), title: page.title().into(), url: url.clone(), folder: String::new() });
             self.bookmarks_changed();
         }
         let Some(mark) = self.bookmarks.borrow().iter().find(|k| k.url == url).cloned() else { return };
@@ -107,7 +107,7 @@ impl Browser {
     /// Bookmarks › Bookmark All Tabs…: the window's tabs as they are now, in a new folder of the name
     /// you give, at the top or inside a folder there is. An agent's tabs are left out.
     pub fn bookmark_all_tabs(self: &Rc<Self>) {
-        let pages: Vec<Bookmark> = self.pages().iter().filter(|p| !crate::agent::is_agents(p)).map(|p| Bookmark { title: p.title().into(), url: self.url(p), folder: String::new() }).filter(|k| !k.url.is_empty()).collect();
+        let pages: Vec<Bookmark> = self.pages().iter().filter(|p| !crate::agent::is_agents(p)).map(|p| Bookmark { id: String::new(), title: p.title().into(), url: self.url(p), folder: String::new() }).filter(|k| !k.url.is_empty()).collect();
         if pages.is_empty() {
             return self.toast("No tabs to bookmark");
         }
@@ -172,7 +172,7 @@ impl Browser {
                 return;
             };
             if !b.bookmarks.borrow().iter().any(|k| k.url == url) {
-                b.bookmarks.borrow_mut().insert(0, Bookmark { title: if title.is_empty() { address::pretty(&url) } else { title }, url, folder: String::new() });
+                b.bookmarks.borrow_mut().insert(0, Bookmark { id: String::new(), title: if title.is_empty() { address::pretty(&url) } else { title }, url, folder: String::new() });
                 b.bookmarks_changed();
             }
             b.show_bookmarks();
@@ -672,7 +672,7 @@ fn walk(nodes: &serde_json::Value, folder: &str, out: &mut Vec<Bookmark>) {
             };
             walk(kids, &path, out);
         } else if let Some(url) = node.get("url").or(node.get("uri")).and_then(|u| u.as_str()).filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
-            out.push(Bookmark { title: if name.is_empty() { url.to_string() } else { name }, url: url.to_string(), folder: folder.to_string() });
+            out.push(Bookmark { id: String::new(), title: if name.is_empty() { url.to_string() } else { name }, url: url.to_string(), folder: folder.to_string() });
         }
     }
 }
@@ -783,7 +783,7 @@ pub fn import(html: &str) -> Vec<Bookmark> {
                     let title = unescape(html[end + 1..close].trim());
                     // The outermost list is the file itself, not a folder.
                     let folder = folders.iter().skip(1).filter(|f| !f.is_empty()).cloned().collect::<Vec<_>>().join(" / ");
-                    found.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url, folder });
+                    found.push(Bookmark { id: String::new(), title: if title.is_empty() { url.clone() } else { title }, url, folder });
                 }
                 at = close;
                 continue;
@@ -800,7 +800,7 @@ mod tests {
     use super::*;
 
     fn mark(title: &str, url: &str, folder: &str) -> Bookmark {
-        Bookmark { title: title.into(), url: url.into(), folder: folder.into() }
+        Bookmark { id: String::new(), title: title.into(), url: url.into(), folder: folder.into() }
     }
 
     #[test]

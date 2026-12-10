@@ -697,9 +697,62 @@ impl Browser {
     }
 }
 
+/// One more death of a page's process at `now` (µs): whether loading it again is still worth it.
+/// Twice in a minute, yes; more, it would only die again (the Mac's CrashCount).
+pub fn another_crash(times: &mut Vec<i64>, now: i64) -> bool {
+    times.retain(|t| now - t < 60_000_000);
+    times.push(now);
+    times.len() <= 2
+}
+
+/// What a page that kept crashing shows instead, with Try Again, which asks for its address again
+/// (the Mac's PageEnd.message; WebKit reloads a page put in place as about:blank). No title of its
+/// own, so the tab and its history keep the page's.
+pub fn crashed_page(uri: &str, memory: bool) -> String {
+    let said = if memory { "This page kept running out of memory." } else { "This page kept crashing." };
+    let uri = serde_json::to_string(uri).unwrap_or_default().replace("</", "<\\/");
+    format!(
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content='light dark'>\
+         <body style='font:15px system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0'>\
+         <div style='text-align:center'><p style='font-size:20px;font-weight:600'>{said}</p>\
+         <button id=again style='font:inherit;padding:6px 18px'>Try Again</button></div>\
+         <script>again.onclick = () => location.replace({uri})</script>"
+    )
+}
+
+/// Whether WebKit loads an address itself: the Mac's list, with what WebKitGTK serves of its own.
+/// Anything else is an address for another app (Browser.handOff). A `javascript:` one stays WebKit's.
+pub fn web_scheme(uri: &str) -> bool {
+    glib::Uri::peek_scheme(uri).is_none_or(|s| ["http", "https", "file", "about", "data", "blob", "javascript", "resource", "webkit-pdfjs-viewer", crate::extensions::SCHEME].contains(&s.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use gtk::prelude::FileExt;
+
+    #[test]
+    fn crashes_in_a_minute() {
+        use super::another_crash;
+        let mut times = Vec::new();
+        let s = 1_000_000;
+        // Loaded again after the first and the second; the third in a minute gives up.
+        assert!(another_crash(&mut times, 0));
+        assert!(another_crash(&mut times, 10 * s));
+        assert!(!another_crash(&mut times, 20 * s));
+        // A minute after the first two, it is worth another go.
+        assert!(another_crash(&mut times, 81 * s));
+    }
+
+    #[test]
+    fn other_apps() {
+        use super::web_scheme;
+        for app in ["zoommtg://zoom.us/join?confno=1", "sv4app://open", "MAILTO:a@b.example", "tel:+15551234"] {
+            assert!(!web_scheme(app), "{app}");
+        }
+        for web in ["https://a.example/", "HTTP://a.example/", "file:///tmp/x", "about:blank", "javascript:void(0)", "chrome-extension://abc/p.html", "data:text/plain,x", ""] {
+            assert!(web_scheme(web), "{web}");
+        }
+    }
 
     #[test]
     fn local_text() {

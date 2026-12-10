@@ -17,6 +17,8 @@ use webkit::MediaCaptureState as Capture;
 thread_local! {
     /// Each tab row's place for its camera and microphone marks.
     static MARKS: RefCell<HashMap<adw::TabPage, glib::WeakRef<gtk::Box>>> = RefCell::default();
+    /// The tabs asking now whether to open another app: one question each at a time.
+    static HANDING: RefCell<std::collections::HashSet<adw::TabPage>> = RefCell::default();
 }
 
 /// A page's origin, scheme://host[:port], which its answers are kept by.
@@ -190,6 +192,46 @@ impl Browser {
         });
         self.ask_over(page, dialog);
         true
+    }
+
+    /// An address for another app — a meeting, a call, an app's own link (the Mac's handOff): the
+    /// desktop's app for it opens once you have said so, a mail or phone link just clicked at once,
+    /// as it is exactly what it says. No app for it, nothing happens, as on the Mac.
+    /// shortcut: WebKitGTK names no asking frame, so a frame of another site asking without a click is asked about too, one question a tab at a time; when it names one.
+    pub fn hand_off(self: &Rc<Self>, page: &adw::TabPage, view: &webkit::WebView, uri: &str, clicked: bool) {
+        let Some(scheme) = glib::Uri::peek_scheme(uri) else { return };
+        let Some(app) = gtk::gio::AppInfo::default_for_uri_scheme(&scheme) else {
+            eprintln!("search: no app for {scheme}: links");
+            return;
+        };
+        // The app named in the question, not the portal's choice, which would ask a second time.
+        let open = {
+            let (uri, app, context) = (uri.to_string(), app.clone(), WidgetExt::display(&self.window).app_launch_context());
+            move || {
+                if let Err(e) = app.launch_uris(&[&uri], Some(&context)) {
+                    eprintln!("search: {} didn't open: {e}", app.display_name());
+                }
+            }
+        };
+        if clicked && (scheme == "mailto" || scheme == "tel") {
+            return open();
+        }
+        if !HANDING.with_borrow_mut(|h| h.insert(page.clone())) {
+            return;
+        }
+        let name = app.display_name();
+        let host = view.uri().and_then(|u| glib::Uri::parse(&u, glib::UriFlags::NONE).ok()).and_then(|u| u.host()).map_or("This page".to_string(), |h| h.to_string());
+        let dialog = adw::AlertDialog::builder().heading(format!("Open “{name}”?")).body(format!("{host} wants to open {name}.")).close_response("cancel").default_response("open").build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
+        dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
+        let p = page.clone();
+        dialog.connect_response(None, move |_, answer| {
+            HANDING.with_borrow_mut(|h| h.remove(&p));
+            if answer == "open" {
+                open();
+            }
+        });
+        self.ask_over(page, dialog);
     }
 
     /// Asked on the tab that asks, as the Mac's question sits on its tab: one behind waits.

@@ -45,7 +45,8 @@ impl Browser {
         let r = request.clone();
         dialog.connect_response(None, move |_, response| match response {
             "sign-in" => r.authenticate(Some(&webkit::Credential::new(&name.text(), &password.text(), webkit::CredentialPersistence::ForSession))),
-            _ => r.cancel(),
+            // Cancel goes on without a name, so the page shows the site's own refusal, as Chrome and the Mac do.
+            _ => r.authenticate(None),
         });
         // The page went, or loaded something else: the box goes too.
         let d = dialog.downgrade();

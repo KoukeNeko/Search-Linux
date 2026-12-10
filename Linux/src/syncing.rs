@@ -144,6 +144,42 @@ fn merged_spaces(live: &BTreeMap<String, String>, local: &[store::Space], front:
     if list.is_empty() { local.to_vec() } else { list }
 }
 
+/// Each bookmark without an id, or with one another has, given one, as the Mac keeps a UUID on
+/// each: so two of one address, in two folders or under two names, are two items. Made from what
+/// the bookmark is, so computers that already had the same bookmarks give them the same ids.
+/// Whether any was given.
+fn give_ids(marks: &mut [store::Bookmark]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut gave = false;
+    for m in marks.iter_mut() {
+        if !m.id.is_empty() && seen.insert(m.id.clone()) {
+            continue;
+        }
+        let id = (0u32..)
+            .map(|n| {
+                let hash = glib::compute_checksum_for_string(glib::ChecksumType::Sha256, format!("{}\n{}\n{}\n{n}", m.url, m.title, m.folder)).unwrap_or_default().to_uppercase();
+                format!("{}-{}-{}-{}-{}", &hash[..8], &hash[8..12], &hash[12..16], &hash[16..20], &hash[20..32])
+            })
+            .find(|id| !seen.contains(id))
+            .unwrap_or_default();
+        seen.insert(id.clone());
+        m.id = id;
+        gave = true;
+    }
+    gave
+}
+
+/// The bookmarks the merged items say there are: this computer's order for the ones it has, the
+/// new ones after. An item of the build before ids (keyed by address, with no "url") is none.
+fn merged_marks(live: &BTreeMap<String, String>, local: &[store::Bookmark]) -> Vec<store::Bookmark> {
+    let mark = |id: &str| -> Option<store::Bookmark> {
+        let v: Value = serde_json::from_str(live.get(&format!("bm:{id}"))?).ok()?;
+        Some(store::Bookmark { id: id.into(), url: v["url"].as_str()?.into(), title: v["title"].as_str()?.into(), folder: v["folder"].as_str().unwrap_or("").into() })
+    };
+    let ids: Vec<String> = live.keys().filter_map(|k| k.strip_prefix("bm:")).map(String::from).collect();
+    ordered(&ids, &[], &local.iter().map(|m| m.id.clone()).collect::<Vec<_>>()).iter().filter_map(|id| mark(id)).collect()
+}
+
 /// A space's pins as the merged items say: (home, folder), in order.
 fn merged_pins(live: &BTreeMap<String, String>, space: &str, local: &[String]) -> Vec<(String, String)> {
     let prefix = format!("pin:{space}:");
@@ -272,8 +308,14 @@ impl Browser {
                 out.insert(format!("set:{key}"), v.to_string());
             }
         }
+        {
+            let mut marks = self.bookmarks.borrow_mut();
+            if give_ids(&mut marks) {
+                store::write("bookmarks.json", &*marks);
+            }
+        }
         for m in self.bookmarks.borrow().iter() {
-            out.insert(format!("bm:{}", m.url), json!({"title": m.title, "folder": m.folder}).to_string());
+            out.insert(format!("bm:{}", m.id), json!({"title": m.title, "url": m.url, "folder": m.folder}).to_string());
         }
         let now = self.session();
         {
@@ -373,21 +415,7 @@ impl Browser {
         }
         let marks = |m: &BTreeMap<String, String>| m.iter().filter(|(k, _)| k.starts_with("bm:")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
         if marks(live) != marks(before) {
-            // This computer's order for the ones it has, the new ones after.
-            let mut list: Vec<store::Bookmark> = Vec::new();
-            let mark = |url: &str, text: &str| -> Option<store::Bookmark> {
-                let v: Value = serde_json::from_str(text).ok()?;
-                Some(store::Bookmark { url: url.into(), title: v["title"].as_str()?.into(), folder: v["folder"].as_str().unwrap_or("").into() })
-            };
-            let had: Vec<String> = self.bookmarks.borrow().iter().map(|m| m.url.clone()).collect();
-            for url in had.iter().chain(live.keys().filter_map(|k| k.strip_prefix("bm:")).map(String::from).collect::<Vec<_>>().iter()) {
-                if list.iter().any(|m| m.url == *url) {
-                    continue;
-                }
-                if let Some(m) = live.get(&format!("bm:{url}")).and_then(|text| mark(url, text)) {
-                    list.push(m);
-                }
-            }
+            let list = merged_marks(live, &self.bookmarks.borrow());
             *self.bookmarks.borrow_mut() = list;
             self.bookmarks_changed();
         }
@@ -545,6 +573,28 @@ mod tests {
         repin(&mut a, &merged_pins(&live, "a", &[]));
         assert_eq!(a.tabs.iter().map(|e| (e.url.as_str(), e.folder.as_str(), e.pin.is_some())).collect::<Vec<_>>(), [("https://y/", "", true), ("https://x/2", "F", true), ("https://t/", "", false)]);
         assert_eq!(a.active, 2);
+    }
+
+    #[test]
+    fn bookmarks_of_one_address() {
+        let mark = |title: &str, url: &str, folder: &str| store::Bookmark { id: String::new(), title: title.into(), url: url.into(), folder: folder.into() };
+        // One address three times, two of them alike in everything, and another.
+        let mut marks = vec![mark("Top One", "https://a/", ""), mark("In Work", "https://a/", "Work"), mark("In Work", "https://a/", "Work"), mark("B", "https://b/", "")];
+        assert!(give_ids(&mut marks));
+        let ids: std::collections::HashSet<&str> = marks.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+        // Another computer with the same bookmarks gives the same ids; given once, they stay.
+        let mut again = marks.iter().map(|m| store::Bookmark { id: String::new(), ..m.clone() }).collect::<Vec<_>>();
+        give_ids(&mut again);
+        assert_eq!(again.iter().map(|m| &m.id).collect::<Vec<_>>(), marks.iter().map(|m| &m.id).collect::<Vec<_>>());
+        assert!(!give_ids(&mut marks));
+        // Through a pass and back, every one is kept, in this computer's order.
+        let current: BTreeMap<String, String> = marks.iter().map(|m| (format!("bm:{}", m.id), json!({"title": m.title, "url": m.url, "folder": m.folder}).to_string())).collect();
+        let merged = live(&pass(&current, None, &[], "A", 100.0));
+        let back = merged_marks(&merged, &marks);
+        assert_eq!(back.iter().map(|m| (m.title.as_str(), m.folder.as_str(), m.id.as_str())).collect::<Vec<_>>(), marks.iter().map(|m| (m.title.as_str(), m.folder.as_str(), m.id.as_str())).collect::<Vec<_>>());
+        // The build before ids keyed them by address: such an item is no bookmark here.
+        assert!(merged_marks(&items(&[("bm:https://a/", r#"{"title":"Old"}"#)]), &[]).is_empty());
     }
 
     #[test]
