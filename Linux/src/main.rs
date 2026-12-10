@@ -229,13 +229,21 @@ fn bare(url: &str) -> &str {
 }
 
 /// The first web place, history before bookmarks, that reads as `completed` once its scheme,
-/// www. and a last / are off it: its own address.
+/// www. and a last / are off it: its own address. The field finishes a site alone from a page
+/// inside it (`completion`): then the first place on that site, at its front door with its own
+/// scheme and www.
 fn finished<'a>(completed: &str, places: impl Iterator<Item = &'a str>) -> Option<String> {
     let text = completed.trim().trim_end_matches('/');
     if text.is_empty() {
         return None;
     }
-    places.filter(|url| url.starts_with("http://") || url.starts_with("https://")).find(|url| bare(url).trim_end_matches('/').eq_ignore_ascii_case(text)).map(String::from)
+    let web: Vec<&str> = places.filter(|url| url.starts_with("http://") || url.starts_with("https://")).collect();
+    let site = |url: &str| bare(url).split(['/', '?', '#']).next().unwrap_or("").eq_ignore_ascii_case(text);
+    web.iter().find(|url| bare(url).trim_end_matches('/').eq_ignore_ascii_case(text)).map(|url| url.to_string()).or_else(|| {
+        let url = web.iter().find(|url| site(url))?;
+        let (scheme, rest) = url.split_once("://")?;
+        Some(format!("{scheme}://{}/", rest.split(['/', '?', '#']).next()?))
+    })
 }
 
 /// A name in `dir` that nothing has yet: "file.pdf", then "file (2).pdf".
@@ -2358,14 +2366,7 @@ impl Browser {
                 }
             }
         });
-        action!("reopen-tab", ["<Ctrl><Shift>t"], |b| {
-            let last = b.closed.borrow_mut().pop();
-            if let Some(last) = last {
-                let page = b.add_page(&last.url, Some(&last.title), false, None);
-                b.tabs.set_selected_page(&page);
-                b.group_returning(&page, &last.group);
-            }
-        });
+        action!("reopen-tab", ["<Ctrl><Shift>t"], |b| b.reopen_closed());
         action!("fold-groups", ["<Alt>bracketleft"], |b| b.fold_all_groups(true));
         action!("unfold-groups", ["<Alt>bracketright"], |b| b.fold_all_groups(false));
         action!("duplicate-tab", ["<Ctrl>d"], |b| {
@@ -3044,6 +3045,11 @@ mod tests {
         assert_eq!(finished("youtube.com/feed", places.into_iter()).as_deref(), Some("https://youtube.com/feed"));
         // None that reads so: the words as an address, as before.
         assert_eq!(finished("youtube.co", places.into_iter()), None);
+        // Finished as the site alone from a page inside it: that site's front door, www. and all.
+        let inside = ["http://www.localtest.me:8771/b.html", "https://www.example.org/a?q=1"];
+        assert_eq!(finished("localtest.me:8771", inside.into_iter()).as_deref(), Some("http://www.localtest.me:8771/"));
+        assert_eq!(finished("example.org", inside.into_iter()).as_deref(), Some("https://www.example.org/"));
+        assert_eq!(finished("localtest.me:8771/b.html", inside.into_iter()).as_deref(), Some("http://www.localtest.me:8771/b.html"));
         assert_eq!(finished("example.org", ["file:///example.org"].into_iter()), None);
     }
 }

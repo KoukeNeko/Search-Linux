@@ -22,6 +22,46 @@ thread_local! {
     /// Groups that went with their last tab, and where they were among the others, kept while
     /// Reopen Closed Tab can bring a tab of theirs back (the Mac's closedGroups).
     static GONE: RefCell<HashMap<String, (store::Group, usize)>> = RefCell::default();
+    /// Groups gone by Close Group, to come back whole at one Reopen Closed Tab: how many of
+    /// their tabs went, and where among them the tab in front was (it went last).
+    static WHOLE: RefCell<HashMap<String, (usize, Option<usize>)>> = RefCell::default();
+    /// Each group's heading as last drawn, for the actions that act on it.
+    static HEADINGS: RefCell<HashMap<String, glib::WeakRef<gtk::Button>>> = RefCell::default();
+    /// The group whose heading is being dragged, to be let go on another's.
+    static CARRIED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Group `id` put at `to` among the others (the Mac's moveTabGroup); false if nothing moves.
+pub fn reorder(groups: &mut Vec<store::Group>, id: &str, to: usize) -> bool {
+    let Some(from) = groups.iter().position(|g| g.id == id) else { return false };
+    if to >= groups.len() || from == to {
+        return false;
+    }
+    let group = groups.remove(from);
+    groups.insert(to, group);
+    true
+}
+
+/// How many of the last closed tabs, whose groups are `groups` oldest first, came from closing
+/// group `id` at once: those at the end in it, `most` at most.
+pub fn together(groups: &[&str], id: &str, most: usize) -> usize {
+    groups.iter().rev().take_while(|g| **g == id).count().min(most)
+}
+
+/// The order `n` tabs closed together go back in, as indices into their closing order: that
+/// order, but for the tab in front, closed last, which goes back to `front` among them.
+pub fn row_order(n: usize, front: Option<usize>) -> Vec<usize> {
+    match front.filter(|f| *f < n) {
+        Some(f) => (0..f).chain(std::iter::once(n - 1)).chain(f..n - 1).collect(),
+        None => (0..n).collect(),
+    }
+}
+
+/// A peek's order: the tab in front first, then the one looked at last (FolderPeek's groupPeek).
+pub fn looked_first(tabs: &[(u64, bool)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(tabs[i].1), std::cmp::Reverse(tabs[i].0)));
+    order
 }
 
 /// The number an extension knows a group by, as Chrome numbers its groups: taken from its id, as
@@ -174,7 +214,15 @@ impl Browser {
         line.append(&gtk::Label::builder().label(&group.name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["dim-label"]).build());
         line.append(&gtk::Image::builder().icon_name(if group.collapsed { "pan-end-symbolic" } else { "pan-down-symbolic" }).css_classes(["dim-label"]).build());
         // "folder-line": a row showing it in its tab's place keeps the tab aside (folders.rs).
-        let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line", "group-line"]).focus_on_click(false).margin_top(4).tooltip_text(if group.collapsed { "Unfold group" } else { "Fold group" }).build();
+        let button = gtk::Button::builder().child(&line).css_classes(["flat", "folder-line", "group-line"]).focus_on_click(false).margin_top(4).build();
+        // Folded, the peek says what is in it.
+        if !group.collapsed {
+            button.set_tooltip_text(Some("Fold group"));
+        } else {
+            let id = group.id.clone();
+            self.peek_on_hover(&button, move |b| b.group_peek(&id));
+        }
+        HEADINGS.with_borrow_mut(|h| h.insert(group.id.clone(), button.downgrade()));
         wash(&button, group.colour);
         let (b, id) = (self.clone(), group.id.clone());
         button.connect_clicked(move |_| {
@@ -198,6 +246,17 @@ impl Browser {
             item(&colours, name, "win.group-colour", &format!("{} {i}", group.id));
         }
         own.append_submenu(Some("Colour"), &colours);
+        // The whole group into another space, still a group there; only the first window's
+        // tabs are a space's.
+        let spaces = self.spaces.borrow();
+        if self.first && spaces.list.len() > 1 {
+            let to = gio::Menu::new();
+            for (i, space) in spaces.list.iter().enumerate().filter(|(i, _)| *i != spaces.current) {
+                item(&to, &space.name, "win.group-space", &format!("{} {i}", group.id));
+            }
+            own.append_submenu(Some("Move Group to Space"), &to);
+        }
+        drop(spaces);
         menu.append_section(None, &own);
         let end = gio::Menu::new();
         item(&end, "Ungroup Tabs", "win.group-ungroup", &group.id);
@@ -218,11 +277,28 @@ impl Browser {
             popover.popup();
         });
         button.add_controller(click);
+        // Picked up, the heading carries its group to another's place (the Mac's search-group: drag).
+        let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
+        let id = group.id.clone();
+        drag.connect_prepare(move |_, _, _| {
+            CARRIED.replace(Some(id.clone()));
+            Some(gdk::ContentProvider::for_value(&format!("search-group:{id}").to_value()))
+        });
+        let b2 = button.clone();
+        drag.connect_drag_begin(move |drag, _| drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&b2))), 0, 0));
+        drag.connect_drag_end(|_, _, _| drop(CARRIED.take()));
+        button.add_controller(drag);
         let target = gtk::DropTarget::builder().actions(gdk::DragAction::MOVE).build();
         target.set_types(&[glib::Type::STRING]);
-        target.connect_accept(|_, _| crate::split::dragging());
+        target.connect_accept(|_, _| crate::split::dragging() || CARRIED.with_borrow(Option::is_some));
         let (b, id) = (self.clone(), group.id.clone());
         target.connect_drop(move |_, _, _, _| {
+            if let Some(carried) = CARRIED.take() {
+                let to = b.groups.borrow().iter().position(|g| g.id == id);
+                let b = b.clone();
+                glib::idle_add_local_once(move || to.into_iter().for_each(|to| b.move_group(&carried, to)));
+                return true;
+            }
             let Some(at) = crate::split::take_dragged() else { return false };
             let (b, id, page) = (b.clone(), id.clone(), b.tabs.nth_page(at as i32));
             glib::idle_add_local_once(move || b.join(&page, &id, None));
@@ -230,6 +306,72 @@ impl Browser {
         });
         button.add_controller(target);
         button.upcast()
+    }
+
+    /// A folded group's tabs as its peek lists them: the one in front, then the one looked at last.
+    fn group_peek(&self, id: &str) -> Vec<adw::TabPage> {
+        if !self.group(id).is_some_and(|g| g.collapsed) {
+            return Vec::new();
+        }
+        let front = self.current();
+        let members: Vec<_> = self.pages().into_iter().filter(|p| self.group_of(p).as_deref() == Some(id)).collect();
+        let looked: Vec<(u64, bool)> = members.iter().map(|p| (self.tab(p, |t| t.seen).unwrap_or(0), front.as_ref() == Some(p))).collect();
+        looked_first(&looked).into_iter().map(|i| members[i].clone()).collect()
+    }
+
+    /// The peek of group `id` at its heading, as the pointer resting there opens it.
+    pub fn show_group_peek(self: &Rc<Self>, id: &str) {
+        let Some(heading) = HEADINGS.with_borrow(|h| h.get(id).and_then(glib::WeakRef::upgrade)) else { return };
+        let controllers = heading.observe_controllers();
+        let Some(motion) = (0..controllers.n_items()).find_map(|i| controllers.item(i).and_downcast::<gtk::EventControllerMotion>()) else { return };
+        self.list_peek(&heading, &motion, self.group_peek(id));
+    }
+
+    /// Group `id` put at `to` among the groups, its tabs with it in the row.
+    pub fn move_group(self: &Rc<Self>, id: &str, to: usize) {
+        if reorder(&mut self.groups.borrow_mut(), id, to) {
+            self.groups_changed();
+        }
+    }
+
+    /// Move Group to Space (the Mac's move(group:toSpace:)): every tab of the group, in its order,
+    /// into space `to`'s row, where it is the same group after that space's own, loading there in
+    /// that space's session when it is opened. The tab in front going with it, the one after the
+    /// group comes to the front, or else the one before.
+    /// shortcut: the Mac asks first when a page has unsaved form entries; here the move is at once.
+    pub fn move_group_to_space(self: &Rc<Self>, id: &str, to: usize) {
+        let (now, count) = (self.spaces.borrow().current, self.spaces.borrow().list.len());
+        let Some(group) = self.group(id).filter(|_| self.first && to != now && to < count) else { return };
+        let members: Vec<_> = self.pages().into_iter().filter(|p| self.group_of(p).as_deref() == Some(id)).collect();
+        let entries: Vec<store::Entry> = self.session().tabs.into_iter().filter(|e| e.group == id).collect();
+        if let Some(front) = self.current().filter(|f| members.contains(f)) {
+            let at = self.tabs.page_position(&front);
+            let stay: Vec<_> = self.pages().into_iter().filter(|p| !members.contains(p)).collect();
+            let next = stay.iter().find(|p| self.tabs.page_position(p) > at).or_else(|| stay.last()).cloned();
+            match next {
+                Some(next) => self.tabs.set_selected_page(&next),
+                None => drop(self.new_tab("", false)),
+            }
+        }
+        let name = {
+            let mut spaces = self.spaces.borrow_mut();
+            let space = &mut spaces.list[to];
+            if !space.groups.iter().any(|g| g.id == id) {
+                space.groups.push(group.clone());
+            }
+            space.tabs.extend(entries);
+            space.name.clone()
+        };
+        // Taken away, not closed: they are not in Reopen Closed Tab.
+        self.restoring.set(true);
+        for page in &members {
+            self.tabs.close_page(page);
+        }
+        self.restoring.set(false);
+        self.groups_changed();
+        self.spaces_changed();
+        self.save();
+        self.toast(&format!("Moved {} to {name}", group.name));
     }
 
     /// A row of the column takes a tab dragged onto it: in front of it, in its group or in none,
@@ -349,13 +491,44 @@ impl Browser {
     }
 
     /// Close Group: every tab in it, the one on screen last, so no neighbour wakes only to be
-    /// closed. Each comes back into the group with Reopen Closed Tab.
+    /// closed. One Reopen Closed Tab brings the group back whole, as on the Mac.
     pub fn close_group(&self, id: &str) {
         let front = self.tabs.selected_page();
         let mut going: Vec<_> = self.pages().into_iter().filter(|p| self.group_of(p).as_deref() == Some(id)).collect();
+        // Only the tabs Reopen Closed Tab can bring back count: those with a page.
+        let kept: Vec<_> = going.iter().filter(|p| self.tab(p, |t| !t.url.is_empty()).unwrap_or(false)).collect();
+        let front_at = kept.iter().position(|p| Some(*p) == front.as_ref());
+        WHOLE.with_borrow_mut(|w| w.insert(id.to_string(), (kept.len(), front_at)));
         going.sort_by_key(|p| Some(p) == front.as_ref());
         for page in going {
             self.close(&page);
+        }
+    }
+
+    /// Reopen Closed Tab: the tab closed last, in its group again; a group gone by Close Group
+    /// comes back whole, its tabs in their order and the one that was in front in front.
+    pub fn reopen_closed(self: &Rc<Self>) {
+        let batch = {
+            let mut closed = self.closed.borrow_mut();
+            let Some(last) = closed.last() else { return };
+            let whole = WHOLE.with_borrow_mut(|w| w.remove(&last.group)).filter(|_| !last.group.is_empty());
+            let n = whole.map_or(1, |(most, _)| together(&closed.iter().map(|e| e.group.as_str()).collect::<Vec<_>>(), &last.group, most).max(1));
+            let from = closed.len() - n;
+            let batch = closed.split_off(from);
+            (batch, whole.and_then(|(_, front)| front))
+        };
+        let (batch, front) = batch;
+        let mut shown = None;
+        for i in row_order(batch.len(), front) {
+            let entry = &batch[i];
+            let page = self.add_page(&entry.url, Some(&entry.title), false, None);
+            self.group_returning(&page, &entry.group);
+            if i == batch.len() - 1 {
+                shown = Some(page);
+            }
+        }
+        if let Some(page) = shown {
+            self.tabs.set_selected_page(&page);
         }
     }
 
@@ -513,7 +686,12 @@ impl Browser {
     /// group of the tab in front), the colour after it for Colour.
     pub fn group_actions(self: &Rc<Self>) {
         type Run = fn(&Rc<Browser>, &str);
-        let commands: [(&str, Run); 7] = [
+        // "ID N": a group's id and a number after it, the number parsed.
+        fn and_number(b: &Rc<Browser>, t: &str) -> Option<(String, usize)> {
+            let (target, n) = t.rsplit_once(' ')?;
+            Some((b.group_named(target)?, n.parse().ok()?))
+        }
+        let commands: [(&str, Run); 10] = [
             ("menu-group", |b, target| {
                 let Some(page) = b.menu_tab() else { return };
                 if target.is_empty() {
@@ -535,6 +713,10 @@ impl Browser {
             }),
             ("group-ungroup", |b, t| b.group_named(t).into_iter().for_each(|id| b.ungroup(&id))),
             ("group-close", |b, t| b.group_named(t).into_iter().for_each(|id| b.close_group(&id))),
+            // What the heading's own hover and drag do, and its Move Group to Space, by name.
+            ("group-peek", |b, t| b.group_named(t).into_iter().for_each(|id| b.show_group_peek(&id))),
+            ("group-move", |b, t| and_number(b, t).into_iter().for_each(|(id, to)| b.move_group(&id, to))),
+            ("group-space", |b, t| and_number(b, t).into_iter().for_each(|(id, to)| b.move_group_to_space(&id, to))),
         ];
         for (name, run) in commands {
             let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
@@ -591,6 +773,40 @@ mod tests {
         assert_eq!(landed("a", "b", "c"), "", "between two groups: out of them");
         assert_eq!(landed("", "", "a"), "", "among the loose: out");
         assert_eq!(landed("a", "", ""), "");
+    }
+
+    #[test]
+    fn groups_reordered() {
+        let ids = |g: &[store::Group]| g.iter().map(|g| g.id.clone()).collect::<Vec<_>>().join("");
+        let mut g = vec![group("a"), group("b"), group("c")];
+        assert!(reorder(&mut g, "a", 2), "onto the last heading: last");
+        assert_eq!(ids(&g), "bca");
+        assert!(reorder(&mut g, "a", 0));
+        assert_eq!(ids(&g), "abc");
+        assert!(!reorder(&mut g, "b", 1), "onto itself: nothing");
+        assert!(!reorder(&mut g, "b", 3) && !reorder(&mut g, "x", 0));
+        assert_eq!(ids(&g), "abc");
+    }
+
+    #[test]
+    fn a_closed_group_comes_back_whole() {
+        // Closed one by one before, then Close Group of g's three.
+        assert_eq!(together(&["g", "", "g", "g", "g"], "g", 3), 3, "not the g tab closed on its own before");
+        assert_eq!(together(&["g", "g"], "g", 3), 2, "one cleared from history since");
+        assert_eq!(together(&["g", "h"], "g", 3), 0);
+        // Closed in order, the front (row place 1) last: a, c, b back as a, b, c.
+        assert_eq!(row_order(3, Some(1)), [0, 2, 1]);
+        assert_eq!(row_order(3, Some(0)), [2, 0, 1]);
+        assert_eq!(row_order(3, Some(2)), [0, 1, 2]);
+        assert_eq!(row_order(3, None), [0, 1, 2], "the front was elsewhere");
+        assert_eq!(row_order(2, Some(5)), [0, 1], "fewer came back than went");
+        assert_eq!(row_order(1, Some(0)), [0]);
+    }
+
+    #[test]
+    fn peek_lists_front_then_looked_at_last() {
+        assert_eq!(looked_first(&[(5, false), (9, false), (1, true), (7, false)]), [2, 1, 3, 0]);
+        assert!(looked_first(&[]).is_empty());
     }
 
     #[test]

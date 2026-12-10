@@ -111,6 +111,11 @@ impl Browser {
 
     /// History › Clear History…: the last hour, today, … or all of it, or from a day and time of yours.
     pub fn clear_history(self: &Rc<Self>) {
+        // The History panel goes, as its own Clear… takes it: from the menu bar it stayed, still
+        // listing the pages cleared.
+        if let Some(panel) = self.window.visible_dialog().filter(|d| d.title() == "History") {
+            panel.close();
+        }
         let range = adw::ComboRow::builder().title("Time range").model(&gtk::StringList::new(&SPANS)).selected(ALL).build();
         let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
         rows.append(&range);

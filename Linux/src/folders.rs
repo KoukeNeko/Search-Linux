@@ -233,7 +233,11 @@ impl Browser {
     pub fn glance(self: &Rc<Self>, row: &gtk::ListBoxRow, page: &adw::TabPage) {
         row.set_has_tooltip(true);
         let (b, page) = (self.clone(), page.clone());
-        row.connect_query_tooltip(move |_, _, _, _, tip| {
+        row.connect_query_tooltip(move |row, _, _, _, tip| {
+            // A folded folder's or group's line in the tab's place: not the hidden tab's title.
+            if row.child().is_some_and(|c| c.has_css_class("folder-line")) {
+                return false;
+            }
             let title = page.title();
             if !page.is_pinned() || b.current().as_ref() == Some(&page) || b.in_pair(&page) {
                 tip.set_text(Some(&title));
@@ -464,38 +468,46 @@ impl Browser {
         });
         button.add_controller(target);
         if folded {
-            self.peek_on_hover(&button, folder);
+            let name = folder.to_string();
+            self.peek_on_hover(&button, move |b| b.folder_pages(&name));
         }
         button.upcast()
     }
 
-    /// The pointer resting on a folded folder's line shows its tabs beside it, the one looked at
-    /// last first (the Mac's FolderPeek); a click goes to one, the folder staying folded. It never
-    /// takes the keys from the page, and goes once the pointer has been off the line and the list a moment.
-    fn peek_on_hover(self: &Rc<Self>, line: &gtk::Button, folder: &str) {
+    /// A folder's pinned tabs, the one looked at last first.
+    fn folder_pages(&self, folder: &str) -> Vec<adw::TabPage> {
+        let mut pages: Vec<(u64, adw::TabPage)> = self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(&p, |t| within(&t.folder, folder).then_some(t.seen)).flatten().map(|seen| (seen, p))).collect();
+        pages.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
+        pages.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// The pointer resting on a folded folder's line (or a folded group's heading, groups.rs)
+    /// shows its tabs beside it, `pages` as they are then (the Mac's FolderPeek); a click goes to
+    /// one, the folder staying folded. It never takes the keys from the page, and goes once the
+    /// pointer has been off the line and the list a moment.
+    pub fn peek_on_hover(self: &Rc<Self>, line: &gtk::Button, pages: impl Fn(&Browser) -> Vec<adw::TabPage> + 'static) {
         let motion = gtk::EventControllerMotion::new();
-        let (b, name, anchor) = (self.clone(), folder.to_string(), line.clone());
+        let (b, anchor, pages) = (self.clone(), line.clone(), Rc::new(pages));
         motion.connect_enter(move |motion, _, _| {
-            let (b, name, anchor, motion) = (b.clone(), name.clone(), anchor.clone(), motion.clone());
+            let (b, anchor, motion, pages) = (b.clone(), anchor.clone(), motion.clone(), pages.clone());
             glib::timeout_add_local_once(Duration::from_millis(500), move || {
-                let open = std::iter::successors(anchor.first_child(), |c| c.next_sibling()).any(|c| c.is::<gtk::Popover>());
-                if motion.contains_pointer() && !open {
-                    b.folder_peek(&anchor, &motion, &name);
+                if motion.contains_pointer() {
+                    b.list_peek(&anchor, &motion, pages(&b));
                 }
             });
         });
         line.add_controller(motion);
     }
 
-    fn folder_peek(self: &Rc<Self>, anchor: &gtk::Button, on_line: &gtk::EventControllerMotion, folder: &str) {
-        let mut pages: Vec<(u64, adw::TabPage)> = self.pages().into_iter().filter(|p| p.is_pinned()).filter_map(|p| self.tab(&p, |t| within(&t.folder, folder).then_some(t.seen)).flatten().map(|seen| (seen, p))).collect();
-        if pages.is_empty() {
+    /// The peek's list beside `anchor`, unless one or its menu is open there already.
+    pub fn list_peek(self: &Rc<Self>, anchor: &gtk::Button, on_line: &gtk::EventControllerMotion, pages: Vec<adw::TabPage>) {
+        let open = std::iter::successors(anchor.first_child(), |c| c.next_sibling()).any(|c| c.is::<gtk::Popover>());
+        if pages.is_empty() || open {
             return;
         }
-        pages.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
         let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
         let popover = gtk::Popover::builder().child(&list).autohide(false).has_arrow(false).position(gtk::PositionType::Right).build();
-        for (_, page) in pages {
+        for page in pages {
             let row = gtk::Box::builder().spacing(8).build();
             let icon = page.icon().map(|i| gtk::Image::from_gicon(&i)).unwrap_or_else(|| gtk::Image::from_icon_name("web-browser-symbolic"));
             row.append(&icon);
