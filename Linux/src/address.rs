@@ -265,9 +265,28 @@ pub fn clean(url: &str) -> String {
     out
 }
 
+/// The address without a name and password written into it (user:pass@), as History keeps it.
+pub fn without_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_left_out() {
+        assert_eq!(without_credentials("https://me:secret@example.com/a?b=c@d#e@f"), "https://example.com/a?b=c@d#e@f");
+        assert_eq!(without_credentials("http://me@localhost:3000/"), "http://localhost:3000/");
+        assert_eq!(without_credentials("https://a:b@c@example.com"), "https://example.com");
+        assert_eq!(without_credentials("https://example.com/@me"), "https://example.com/@me");
+        assert_eq!(without_credentials("mailto:a@b.c"), "mailto:a@b.c");
+    }
 
     #[test]
     fn only_the_site() {

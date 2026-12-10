@@ -42,6 +42,8 @@ fn includes(record: &str, site: &str) -> bool {
 
 /// Everything a session keeps, cookies, storage and caches, removed.
 pub fn clear_all(network: &webkit::NetworkSession) {
+    // And the session cookies kept for the next launch.
+    crate::session_cookies::forget(network);
     if let Some(manager) = network.website_data_manager() {
         // Not in webkit6's bindings; a time span of 0 is everything.
         unsafe { webkit::ffi::webkit_website_data_manager_clear(manager.to_glib_none().0, webkit::WebsiteDataTypes::ALL.into_glib(), 0, std::ptr::null_mut(), None, std::ptr::null_mut()) };

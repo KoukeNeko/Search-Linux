@@ -6,6 +6,20 @@ use gtk::{gio, glib};
 use std::rc::Rc;
 use webkit::prelude::*;
 
+/// A site shortcut's address as typed: one written without its scheme (www.youtube.com/…%s) is
+/// taken as https, as the field takes a site typed without one (the Mac's Keyword.address, #1654).
+fn keyword_address(typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.contains("://") || !typed.starts_with(char::is_alphanumeric) { typed.to_string() } else { format!("https://{typed}") }
+}
+
+#[test]
+fn keyword_addresses() {
+    assert_eq!(keyword_address(" www.youtube.com/results?search_query=%s"), "https://www.youtube.com/results?search_query=%s");
+    assert_eq!(keyword_address("http://a.org/?q=%s"), "http://a.org/?q=%s");
+    assert_eq!(keyword_address("/relative?q=%s"), "/relative?q=%s");
+}
+
 impl Browser {
     /// What the settings say, put on what is already open.
     pub fn apply_settings(&self) {
@@ -183,7 +197,7 @@ impl Browser {
     fn edit_keywords(self: &Rc<Self>) {
         let text: String = self.settings.borrow().keywords.iter().map(|(k, t)| format!("{k} {t}\n")).collect();
         self.text_dialog("Keywords", "A word, a space, and an address with %s where the rest goes. \"yt cats\" then searches YouTube:\nyt https://www.youtube.com/results?search_query=%s", &text, |b, text| {
-            b.settings.borrow_mut().keywords = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(k, t)| (k.to_string(), t.trim().to_string())).filter(|(_, t)| t.starts_with("http") && t.contains("%s")).collect();
+            b.settings.borrow_mut().keywords = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(k, t)| (k.to_string(), keyword_address(t))).filter(|(_, t)| t.starts_with("http") && t.contains("%s")).collect();
             b.save_settings();
         });
     }
@@ -211,7 +225,10 @@ impl Browser {
             ActionGroupExt::activate_action(&b.window, "engine", Some(&id.to_variant()));
         });
         let custom = self.open_row("Custom engine…", "Any site's search: an address with %s where the words go", |b| b.edit_custom_engine());
-        let restore = self.switch("Reopen last time's tabs", "When Search opens", s.restore, |b, on| b.settings.borrow_mut().restore = on);
+        let restore = self.switch("Reopen last time's tabs", "When Search opens. Off, pinned, grouped and named tabs still come back, and no sign-ins kept for the session", s.restore, |b, on| {
+            b.settings.borrow_mut().restore = on;
+            crate::session_cookies::set_on(on);
+        });
         let next = self.switch("Open new tabs next to the current one", "", s.new_tab_next, |b, on| b.settings.borrow_mut().new_tab_next = on);
         let sidebar = adw::SwitchRow::builder().title("Show tabs in the sidebar").subtitle("Or across the top").active(!s.tabs_on_top).build();
         let b = self.clone();
@@ -412,6 +429,7 @@ impl Browser {
             b.set_privacy_signal(on);
         });
         let offer = self.switch("Offer to save passwords", "Kept in your desktop's keyring", s.offer_passwords, |b, on| b.settings.borrow_mut().offer_passwords = on);
+        let ask_fill = self.switch("Ask for your password before filling", "Before a saved password goes into a page, once a minute for each site. Nothing is filled until you pick it", s.ask_before_filling, |b, on| b.settings.borrow_mut().ask_before_filling = on);
         let portal = self.switch("Tell when Wi-Fi wants a sign-in", "From what NetworkManager finds", s.captive_portal, |b, on| {
             b.settings.borrow_mut().captive_portal = on;
             b.portal_banner.set_revealed(on && gio::NetworkMonitor::default().connectivity() == gio::NetworkConnectivity::Portal);
@@ -423,7 +441,7 @@ impl Browser {
         let card = self.open_row("Your card…", "Offered under a form's name, email, phone and address boxes", |b| b.edit_me_card());
         let address = self.open_row("Add an address…", "Another address of yours, offered beside your card", |b| b.add_address());
         let cards = self.switch("Save and fill payment cards", "In the keyring: the number, name and expiry, never the security code. Only on https pages", s.cards, |b, on| b.settings.borrow_mut().cards = on);
-        privacy.add(&group("Passwords", &[offer.upcast_ref(), card.upcast_ref(), address.upcast_ref(), Self::button_row("Saved addresses", "", "win.addresses").upcast_ref(), cards.upcast_ref(), Self::button_row("Saved cards", "", "win.cards").upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
+        privacy.add(&group("Passwords", &[offer.upcast_ref(), ask_fill.upcast_ref(), card.upcast_ref(), address.upcast_ref(), Self::button_row("Saved addresses", "", "win.addresses").upcast_ref(), cards.upcast_ref(), Self::button_row("Saved cards", "", "win.cards").upcast_ref(), Self::button_row("Saved passwords", "", "win.passwords").upcast_ref(), Self::button_row("Import passwords…", "From a CSV file Chrome, Firefox or a password manager exports", "win.import-passwords").upcast_ref()]));
         let agents = self.switch("Let coding agents use Search", "Each asks you first, then works only in tabs of its own. search-mcp connects them", s.agents, |b, on| {
             b.settings.borrow_mut().agents = on;
             b.agents_listen(on);

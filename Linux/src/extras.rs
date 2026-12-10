@@ -495,7 +495,8 @@ impl Browser {
         });
     }
 
-    /// Every minute: a tab not looked at for long enough gives its page back.
+    /// Every minute: a tab not looked at for long enough gives its page back. Not one playing
+    /// sound, using the camera, microphone or screen, or holding something typed (the Mac's busy).
     pub fn watch_sleep(self: &Rc<Self>) {
         let b = Rc::downgrade(self);
         glib::timeout_add_seconds_local(60, move || {
@@ -513,11 +514,12 @@ impl Browser {
                     .state
                     .borrow()
                     .iter()
-                    .filter(|(_, t)| t.view.as_ref().is_some_and(|v| !v.is_playing_audio()) && now.saturating_sub(t.seen) > u64::from(minutes) * 60)
+                    .filter(|(_, t)| t.view.as_ref().is_some_and(|v| !v.is_playing_audio() && !on_a_call(v)) && left_long_enough(now, t.seen, t.heard, u64::from(minutes) * 60))
                     .map(|(p, _)| p.clone())
                     .collect();
+                // Something typed and not sent keeps a tab awake (the Mac's sleep).
                 for page in idle.iter().filter(|p| !front.contains(p)) {
-                    b.sleep_tab(page);
+                    b.sleep_unless_typed(page, false);
                 }
             }
             glib::ControlFlow::Continue
@@ -785,6 +787,19 @@ impl Browser {
     }
 }
 
+/// A page using the camera, the microphone or the screen: a call goes on behind (the Mac's busy).
+fn on_a_call(view: &webkit::WebView) -> bool {
+    let none = webkit::MediaCaptureState::None;
+    view.camera_capture_state() != none || view.microphone_capture_state() != none || view.display_capture_state() != none
+}
+
+/// Whether a tab has been left `wait` seconds since it was looked at (`seen`) and, a page that
+/// played sound, at least two hours since it was last heard, so a paused player is still where it
+/// was when you come back (the Mac's leftLongEnough, #1906). `heard` 0 is never.
+pub fn left_long_enough(now: u64, seen: u64, heard: u64, wait: u64) -> bool {
+    now.saturating_sub(seen) > wait && (heard == 0 || now.saturating_sub(heard) >= wait.max(2 * 3600))
+}
+
 /// One more death of a page's process at `now` (µs): whether loading it again is still worth it.
 /// Twice in a minute, yes; more, it would only die again (the Mac's CrashCount).
 pub fn another_crash(times: &mut Vec<i64>, now: i64) -> bool {
@@ -817,6 +832,19 @@ pub fn web_scheme(uri: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use gtk::prelude::FileExt;
+
+    #[test]
+    fn a_paused_player_sleeps_late() {
+        use super::left_long_enough;
+        let (now, hour) = (100_000, 3600);
+        assert!(left_long_enough(now, now - hour, 0, 1800));
+        assert!(!left_long_enough(now, now - 60, 0, 1800));
+        // Heard an hour ago: two hours from then, whatever the wait.
+        assert!(!left_long_enough(now, now - hour, now - hour, 1800));
+        assert!(left_long_enough(now, now - 3 * hour, now - 2 * hour, 1800));
+        // A wait longer than two hours is the wait.
+        assert!(!left_long_enough(now, now - 4 * hour, now - 2 * hour - 1, 3 * hour));
+    }
 
     #[test]
     fn crashes_in_a_minute() {

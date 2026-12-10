@@ -370,7 +370,7 @@ impl Browser {
 
     /// Whether any of `views` holds form entries typed and not sent (drafts.js, the Mac's
     /// PageDrafts), told to `done` once all have answered: the top frames'; the others tell themselves.
-    fn drafts(&self, views: Vec<webkit::WebView>, done: impl FnOnce(bool) + 'static) {
+    pub(crate) fn drafts(&self, views: Vec<webkit::WebView>, done: impl FnOnce(bool) + 'static) {
         // What to do, how many are still to answer, and whether one said yes.
         type Asking = (RefCell<Option<Box<dyn FnOnce(bool)>>>, Cell<usize>, Cell<bool>);
         fn answered(a: &Asking) {
@@ -564,29 +564,38 @@ impl Browser {
 
     /// Reopen Closed Tab: the tab closed last, in its group again; a group gone by Close Group
     /// comes back whole, its tabs in their order and the one that was in front in front.
+    /// Tabs closed together by Close Other Tabs or Close Tabs Below come back together, behind
+    /// the tab in front, as they were closed from it (the Mac's reopen(batch:)). Each with its name,
+    /// mute and own history.
     pub fn reopen_closed(self: &Rc<Self>) {
         let batch = {
             let mut closed = self.closed.borrow_mut();
             let Some(last) = closed.last() else { return };
-            let whole = WHOLE.with_borrow_mut(|w| w.remove(&last.group)).filter(|_| !last.group.is_empty());
-            let n = whole.map_or(1, |(most, _)| together(&closed.iter().map(|e| e.group.as_str()).collect::<Vec<_>>(), &last.group, most).max(1));
+            let behind = last.batch != 0;
+            let (n, front) = if behind {
+                (closed.iter().rev().take_while(|e| e.batch == last.batch).count(), None)
+            } else {
+                let whole = WHOLE.with_borrow_mut(|w| w.remove(&last.group)).filter(|_| !last.group.is_empty());
+                (whole.map_or(1, |(most, _)| together(&closed.iter().map(|e| e.group.as_str()).collect::<Vec<_>>(), &last.group, most).max(1)), whole.and_then(|(_, front)| front))
+            };
             let from = closed.len() - n;
-            let batch = closed.split_off(from);
-            (batch, whole.and_then(|(_, front)| front))
+            (closed.split_off(from), behind, front)
         };
-        let (batch, front) = batch;
+        let (batch, behind, front) = batch;
         let mut shown = None;
         for i in row_order(batch.len(), front) {
             let entry = &batch[i];
             let page = self.add_page(&entry.url, Some(&entry.title), false, None);
+            self.tab(&page, |t| (t.named, t.muted, t.kept) = (entry.named, entry.muted, entry.state.clone()));
             self.group_returning(&page, &entry.group);
             if i == batch.len() - 1 {
                 shown = Some(page);
             }
         }
-        if let Some(page) = shown {
+        if let Some(page) = shown.filter(|_| !behind) {
             self.tabs.set_selected_page(&page);
         }
+        self.save_soon();
     }
 
     /// New Tab in Group: a new tab at the group's end, in front.
@@ -656,6 +665,8 @@ impl Browser {
             }
         }
         self.sleep_tab(page);
+        // Put away, it starts afresh where it was, as the Mac's rest() does.
+        self.tab(page, |t| t.kept = None);
         self.save_soon();
     }
 

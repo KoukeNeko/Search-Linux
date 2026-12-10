@@ -35,6 +35,7 @@ mod proxy;
 mod pull_request;
 mod recorder;
 mod secrets;
+mod session_cookies;
 mod shield;
 mod shortcuts;
 mod site_data;
@@ -63,6 +64,11 @@ const NO_CANCEL: Option<&gio::Cancellable> = None;
 const YOUTUBE: &[&str] = &["*://youtube.com/*", "*://www.youtube.com/*", "*://m.youtube.com/*", "*://music.youtube.com/*", "*://youtube-nocookie.com/*", "*://www.youtube-nocookie.com/*"];
 
 thread_local! {
+    /// The batch the tabs closing now are remembered in (0 alone), and the last one given (`close_tabs`).
+    static BATCH: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// Downloads on their way, which quitting would stop; and quitting agreed to anyway.
+    static DOWNLOADING: RefCell<Vec<webkit::Download>> = const { RefCell::new(Vec::new()) };
+    static QUIT_AGREED: Cell<bool> = const { Cell::new(false) };
     /// Each page's colour along its top, sampled with Show only the site (`sample_top`).
     static PAGE_COLOURS: RefCell<HashMap<adw::TabPage, (u8, u8, u8)>> = RefCell::default();    /// What goes on and off a tab with the block list: the ad-wall fakes in the page's own world on
     /// the few sites they list, YouTube's in its frames (`youtube.js` there, `youtube-mute.js` in ours).
@@ -106,6 +112,13 @@ struct Tab {
     /// Its page's frames holding form entries typed and not sent, by drafts.js's id for each: a
     /// frame's fields are told from the frame, as nothing here can ask one (groups.rs).
     draft_frames: HashSet<String>,
+    /// Silenced by hand: put on each page it is made with, before it loads (the Mac's Tab.muted).
+    muted: bool,
+    /// When its page last played sound, so a paused player sleeps late (extras.rs watch_sleep).
+    heard: u64,
+    /// Its page's own history, back, forward and scroll, while it has no page (asleep, a copy, or
+    /// reopened): the next page made takes it up (the Mac's Tab.memory). In memory only.
+    kept: Option<webkit::WebViewSessionState>,
 }
 
 /// What View › Show Toolbar off moves to the sidebar's top (`show_toolbar`), as Arc's: the page's
@@ -455,7 +468,11 @@ impl Browser {
 
         let (network, context, web_settings) = match &twin {
             Some((b, _)) => (b.network.clone(), b.context.clone(), b.web_settings.clone()),
-            None => pages_engine(&settings.borrow().proxy, settings.borrow().privacy_signal),
+            None => {
+                // Start with a fresh window brings back no sign-ins either.
+                session_cookies::set_on(settings.borrow().restore);
+                pages_engine(&settings.borrow().proxy, settings.borrow().privacy_signal)
+            }
         };
         let shared = |b: &Rc<Browser>| (b.filter.clone(), b.history.clone(), b.bookmarks.clone(), b.hidden.clone(), b.downloads.clone(), b.exts.clone(), b.spaces.clone(), b.site_styles.clone());
         let (filter, history, bookmarks, hidden, downloads, exts, spaces, site_styles) = match &twin {
@@ -470,6 +487,13 @@ impl Browser {
                     spaces::sweep(&spaces.list);
                 }
                 spaces.current = spaces.current.min(spaces.list.len() - 1);
+                // A fresh window in every space: each keeps its pins, groups and named tabs.
+                if !settings.borrow().restore {
+                    for space in &mut spaces.list {
+                        let row = store::fresh(store::Session { tabs: std::mem::take(&mut space.tabs), active: space.active, groups: std::mem::take(&mut space.groups) });
+                        (space.tabs, space.active, space.groups) = (row.tabs, row.active, row.groups);
+                    }
+                }
                 (
                     Rc::default(),
                     // The space in front's: its own, signed out of the others.
@@ -641,6 +665,8 @@ fn network_at(data: &Path, cache: &Path) -> webkit::NetworkSession {
     if let Some(cookies) = network.cookie_manager() {
         cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
     }
+    // Those WebKit keeps in memory only, kept beside them.
+    session_cookies::keep(&network, data);
     if let Some(manager) = network.website_data_manager() {
         manager.set_favicons_enabled(true);
     }
@@ -722,7 +748,7 @@ impl Browser {
         let id = self.next_tab.replace(self.next_tab.get() + 1);
         // A tab opened from a grouped one, a link's or a copy, is in its group (the Mac's opener).
         let group = after.filter(|_| !private).and_then(|p| self.group_of(p)).unwrap_or_default();
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None, live_icon: String::new(), draft_frames: Default::default() });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None, live_icon: String::new(), draft_frames: Default::default(), muted: false, heard: 0, kept: None });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -755,12 +781,32 @@ impl Browser {
             return existing;
         }
         let view = self.make_view(page, private, None);
-        self.tab(page, |t| t.view = Some(view.clone()));
+        let kept = self.tab(page, |t| {
+            t.view = Some(view.clone());
+            t.kept.take()
+        });
         holder.set_child(Some(&view));
         if !url.is_empty() {
-            self.load_view(page, &view, &url);
+            match kept.flatten() {
+                Some(state) => self.load_kept(page, &view, &state, &url),
+                None => self.load_view(page, &view, &url),
+            }
         }
         Some(view)
+    }
+
+    /// A page made again with the history its tab kept: back to the page it was on, where it was
+    /// scrolled, Back and Forward as they were (the Mac's interactionState).
+    fn load_kept(&self, page: &adw::TabPage, view: &webkit::WebView, state: &webkit::WebViewSessionState, url: &str) {
+        view.restore_session_state(state);
+        match view.back_forward_list().and_then(|list| list.current_item()).filter(|_| self.held.borrow().is_none()) {
+            Some(item) => {
+                self.tune(page, item.uri().as_deref());
+                let view = view.clone();
+                session_cookies::after_restore(move || view.go_to_back_forward_list_item(&item));
+            }
+            None => self.load_view(page, view, url),
+        }
     }
 
     fn load(self: &Rc<Self>, page: &adw::TabPage, url: &str) {
@@ -783,9 +829,10 @@ impl Browser {
             held.push((view.clone(), url.to_string()));
             return;
         }
-        // The block list is on before the first request goes out.
+        // The block list is on before the first request goes out, and last time's session cookies.
         self.tune(page, Some(url));
-        view.load_uri(url);
+        let (view, url) = (view.clone(), url.to_string());
+        session_cookies::after_restore(move || view.load_uri(&url));
     }
 
     fn make_view(self: &Rc<Self>, page: &adw::TabPage, private: bool, opener: Option<&webkit::WebView>) -> webkit::WebView {
@@ -821,6 +868,12 @@ impl Browser {
         self.retry_dns(&view);
         self.device_offline_page(&view);
         view.set_zoom_level(self.settings.borrow().zoom);
+        view.set_is_muted(self.tab(page, |t| t.muted).unwrap_or(false));
+        // Sound starting or stopping: when it was last heard (watch_sleep).
+        let (b, p) = (self.clone(), page.clone());
+        view.connect_is_playing_audio_notify(move |_| {
+            b.tab(&p, |t| t.heard = store::now());
+        });
         let (b, p) = (self.clone(), page.clone());
         view.connect_has_focus_notify(move |view| {
             if view.has_focus() {
@@ -887,7 +940,7 @@ impl Browser {
             // A document in the tab keeps its address; the view's is a file it was refused.
             let Some(uri) = view.uri().filter(|uri| !uri.is_empty() && !markdown::showing(&p)) else { return };
             b.tab(&p, |t| t.url = uri.to_string());
-            if view.title().is_none_or(|t| t.is_empty()) {
+            if view.title().is_none_or(|t| t.is_empty()) && b.tab(&p, |t| t.named) != Some(true) {
                 p.set_title(&address::pretty(&uri));
             }
             // Another address of the page's own (pushState): its pull request read again.
@@ -1161,7 +1214,9 @@ impl Browser {
             }
         }
         let Some(page) = self.current() else { return };
-        let Some((url, has_view)) = self.tab(&page, |t| (t.url.clone(), t.view.is_some())) else { return };
+        let Some((url, has_view, private)) = self.tab(&page, |t| (t.url.clone(), t.view.is_some(), t.private)) else { return };
+        // An extension's side panel waits, held as it was, while a private tab is in front (the Mac's #677).
+        self.side_panel.set_visible(self.side_panel.child().is_some() && !private);
         self.stop_picking();
         self.find_bar.set_search_mode(false);
         self.list.select_row(self.list.row_at_index(self.tabs.page_position(&page)).as_ref());
@@ -1182,18 +1237,24 @@ impl Browser {
         self.tabs.close_page(page);
     }
 
-    /// Every tab but the one in front, or only those after it; pinned tabs stay.
+    /// Every tab but the one in front, or only those after it; pinned tabs stay. Remembered
+    /// together, so one Reopen Closed Tab brings them all back (the Mac's batch).
     fn close_tabs(&self, below: bool) {
         let Some(front) = self.current() else { return };
         let at = self.tabs.page_position(&front);
+        let batch = BATCH.get().1.wrapping_add(1).max(1);
+        BATCH.set((batch, batch));
         for page in self.pages().into_iter().enumerate().filter(|(i, p)| p != &front && !p.is_pinned() && (!below || *i as i32 > at)).map(|(_, p)| p) {
             self.close(&page);
         }
+        BATCH.set((0, batch));
     }
 
-    /// A name of the user's own for the tab; empty gives the page's title back.
+    /// A name of the user's own for the tab; empty gives the page's title back, and the title
+    /// left as it came changes nothing (the Mac's #1450).
     fn rename_tab(self: &Rc<Self>, page: &adw::TabPage) {
-        let entry = gtk::Entry::builder().text(page.title()).activates_default(true).build();
+        let was = page.title().to_string();
+        let entry = gtk::Entry::builder().text(&was).activates_default(true).build();
         let dialog = adw::AlertDialog::builder().heading("Rename Tab").extra_child(&entry).focus_widget(&entry).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("rename", "Rename")]);
         dialog.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
@@ -1202,6 +1263,9 @@ impl Browser {
         let (b, p) = (self.clone(), page.clone());
         dialog.connect_response(Some("rename"), move |_, _| {
             let name = entry.text().trim().to_string();
+            if name == was.trim() {
+                return;
+            }
             b.tab(&p, |t| t.named = !name.is_empty());
             let title = if name.is_empty() { b.view(&p).and_then(|v| v.title()).map(String::from).unwrap_or_else(|| address::pretty(&b.url(&p))) } else { name };
             p.set_title(&title);
@@ -1218,7 +1282,32 @@ impl Browser {
         self.drop_view(page);
     }
 
+    /// Put to sleep by hand (`by_hand`) or for being left alone, as the Mac's sleep: a page
+    /// holding something typed and not sent stays awake, or by hand asks first.
+    pub fn sleep_unless_typed(self: &Rc<Self>, page: &adw::TabPage, by_hand: bool) {
+        let Some(view) = self.view(page) else { return };
+        if by_hand && (self.current().as_ref() == Some(page) || self.in_pair(page) || self.floating().as_ref() == Some(page)) {
+            return self.toast("The tab in front can't sleep");
+        }
+        let (b, p) = (self.clone(), page.clone());
+        self.drafts(vec![view], move |typed| {
+            // A frame of the page says itself whether it holds any (drafts.js).
+            if !typed && b.tab(&p, |t| t.draft_frames.is_empty()) != Some(false) {
+                return b.sleep_tab(&p);
+            }
+            if !by_hand {
+                return;
+            }
+            let dialog = adw::AlertDialog::builder().heading("Put Tab to Sleep?").body("This page may have text that isn’t saved yet. Put it to sleep anyway?").close_response("cancel").default_response("sleep").build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("sleep", "Put to Sleep")]);
+            let (b2, p) = (b.clone(), p.clone());
+            dialog.connect_response(Some("sleep"), move |_, _| b2.sleep_tab(&p));
+            dialog.present(Some(&b.window));
+        });
+    }
+
     /// The tab's page let go, to be made again when it is looked at; a document isn't a page, and may hold edits.
+    /// Its history and place are kept for that (the Mac's Tab.sleep), but not while a page is arriving.
     fn drop_view(&self, page: &adw::TabPage) {
         if markdown::showing(page) {
             return;
@@ -1228,19 +1317,23 @@ impl Browser {
         if let Some(content) = view.user_content_manager() {
             self.ext_forget(&content);
         }
+        let kept = if view.is_loading() { None } else { view.session_state() };
         self.tab(page, |t| {
             t.shielded = false;
             t.device = None;
             t.draft_frames.clear();
+            t.kept = kept;
         });
         holder.set_layout_manager(Some(gtk::BinLayout::new()));
         holder.set_child(gtk::Widget::NONE);
         page.set_loading(false);
     }
 
+    /// A copy with the tab's Back and Forward, a sleeping tab's too (the Mac's #2075).
     fn duplicate(self: &Rc<Self>, page: &adw::TabPage) {
-        let Some((url, private)) = self.tab(page, |t| (t.url.clone(), t.private)) else { return };
+        let Some((url, private, kept)) = self.tab(page, |t| (t.url.clone(), t.private, t.view.as_ref().map_or_else(|| t.kept.clone(), |v| v.session_state()))) else { return };
         let copy = self.add_page(&url, Some(&page.title()), private, Some(page));
+        self.tab(&copy, |t| t.kept = kept);
         self.tabs.set_selected_page(&copy);
     }
 
@@ -1546,7 +1639,7 @@ impl Browser {
             self.tune(&page, None);
         }
         for (view, url) in held {
-            view.load_uri(&url);
+            session_cookies::after_restore(move || view.load_uri(&url));
         }
     }
 
@@ -1743,6 +1836,11 @@ impl Browser {
     fn watch_downloads(self: &Rc<Self>, network: &webkit::NetworkSession, private: bool) {
         let b = self.clone();
         network.connect_download_started(move |_, download| {
+            DOWNLOADING.with_borrow_mut(|all| {
+                if !all.contains(download) {
+                    all.push(download.clone());
+                }
+            });
             let (b1, from) = (b.clone(), download.web_view());
             download.connect_decide_destination(move |download, suggested| {
                 let folder = b1.downloads_folder();
@@ -1767,6 +1865,7 @@ impl Browser {
             });
             let b = b.clone();
             download.connect_finished(move |download| {
+                DOWNLOADING.with_borrow_mut(|all| all.retain(|d| d != download));
                 let Some(path) = download.destination().filter(|_| !failed.get()) else { return };
                 let name = Path::new(path.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 if !private {
@@ -2132,16 +2231,20 @@ impl Browser {
         for page in self.pages() {
             // shortcut: a pin's home is taken at the first save after pinning, not the moment of it.
             let pinned = page.is_pinned();
-            let Some((url, private, touched, folder, home)) = self.tab(&page, |t| {
+            let Some((url, private, touched, folder, home, named, muted)) = self.tab(&page, |t| {
                 if !pinned {
                     t.home.clear();
                 } else if t.home.is_empty() {
                     t.home.clone_from(&t.url);
                 }
-                (t.url.clone(), t.private, t.seen, t.folder.clone(), t.home.clone())
+                (t.url.clone(), t.private, t.seen, t.folder.clone(), t.home.clone(), t.named, t.muted)
             }) else { continue };
-            // Private tabs and an agent's are never written down.
+            // Private tabs and an agent's are never written down. One in front: the tab kept just
+            // before it is, not the first of the row; an empty one stays an empty one (the Mac's).
             if private || url.is_empty() || agent::is_agents(&page) {
+                if front.as_ref() == Some(&page) && (private || !url.is_empty()) {
+                    session.active = session.tabs.len().max(1) as i32 - 1;
+                }
                 continue;
             }
             let mut touched = touched;
@@ -2153,7 +2256,7 @@ impl Browser {
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
             let folder = if pin.is_some() { folder } else { String::new() };
             let group = self.group_of(&page).unwrap_or_default();
-            session.tabs.push(store::Entry { url, title, pin, touched, folder, home, group });
+            session.tabs.push(store::Entry { url, title, pin, touched, folder, home, group, named, muted, ..Default::default() });
         }
         // A group whose tabs are none of those written (private ones) isn't kept.
         session.groups.retain(|g| session.tabs.iter().any(|t| t.group == g.id));
@@ -2175,7 +2278,9 @@ impl Browser {
 
     /// Last session's tabs come back, and only the one in front loads.
     fn restore(self: &Rc<Self>, opening: bool) {
-        let session: store::Session = if self.settings.borrow().restore { store::read("session.json") } else { store::Session::default() };
+        // Start with a fresh window keeps what you said to keep: pins, groups and named tabs.
+        let session: store::Session = store::read("session.json");
+        let session = if self.settings.borrow().restore { session } else { store::fresh(session) };
         self.open_session(&session);
         // Started for a link: the link is the page in front, and last time's stays asleep.
         if opening {
@@ -2201,9 +2306,12 @@ impl Browser {
             .map(|entry| {
                 let page = self.add_page(&entry.url, Some(&entry.title), false, None);
                 self.tabs.set_page_pinned(&page, entry.pin.is_some());
-                if entry.touched > 0 {
-                    self.tab(&page, |t| t.seen = entry.touched);
-                }
+                self.tab(&page, |t| {
+                    if entry.touched > 0 {
+                        t.seen = entry.touched;
+                    }
+                    (t.named, t.muted) = (entry.named, entry.muted);
+                });
                 if entry.pin.is_some() {
                     self.tab(&page, |t| (t.folder.clone_from(&entry.folder), t.home.clone_from(&entry.home)));
                 } else {
@@ -2239,10 +2347,17 @@ impl Browser {
                 b.leave_split(page);
             }
             // Switching spaces takes tabs away without closing them.
-            if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                // When it closed, for Clear History's range; its group, to come back into.
+            if let Some((url, false, named, muted, state)) = b.tab(page, |t| (t.url.clone(), t.private, t.named, t.muted, t.view.as_ref().map_or_else(|| t.kept.clone(), |v| if v.is_loading() { None } else { v.session_state() }))).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
+                // When it closed, for Clear History's range; its group, to come back into; its
+                // name, mute and own history, to come back with (the Mac's Ghost).
                 let group = b.group_leaving(page);
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: store::now(), folder: String::new(), home: String::new(), group });
+                let mut closed = b.closed.borrow_mut();
+                closed.push(store::Entry { url, title: page.title().into(), touched: store::now(), group, named, muted, state, batch: BATCH.get().0, ..Default::default() });
+                // The pages' histories of the last 25 kept, the addresses of all.
+                if let Some(old) = closed.len().checked_sub(26).and_then(|i| closed.get_mut(i)) {
+                    old.state = None;
+                }
+                drop(closed);
                 b.enable("reopen-tab", true);
             }
             if closes {
@@ -2509,6 +2624,21 @@ impl Browser {
                 owner.leave_markdown(&page, move || window.close());
                 return glib::Propagation::Stop;
             }
+            // Quitting stops the downloads under way: asked first, Cancel the default (the Mac's shouldQuit).
+            let running = DOWNLOADING.with_borrow(Vec::len);
+            if b.first && running > 0 && !QUIT_AGREED.get() {
+                let body = if running == 1 { "A download is still in progress. Quitting now will stop it.".to_string() } else { format!("{running} downloads are still in progress. Quitting now will stop them.") };
+                let dialog = adw::AlertDialog::builder().heading("Quit Search?").body(body).close_response("cancel").default_response("cancel").build();
+                dialog.add_responses(&[("cancel", "Cancel"), ("quit", "Quit")]);
+                dialog.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+                let w = window.clone();
+                dialog.connect_response(Some("quit"), move |_, _| {
+                    QUIT_AGREED.set(true);
+                    w.close();
+                });
+                dialog.present(Some(window));
+                return glib::Propagation::Stop;
+            }
             b.closing.set(true);
             // The first window's size is the one a new start takes.
             if b.first {
@@ -2517,6 +2647,9 @@ impl Browser {
             }
             b.save_settings();
             b.save();
+            if let Some(app) = window.application().filter(|_| b.first) {
+                session_cookies::save_before_quit(&app);
+            }
             b.window_closing();
             glib::Propagation::Proceed
         });
@@ -2544,7 +2677,8 @@ impl Browser {
         }
         let none: [&str; 0] = [];
 
-        action!("new-tab", ["<Ctrl>t"], |b| drop(b.new_tab("", false)));
+        // From a private tab, a private one, as the Mac's #121.
+        action!("new-tab", ["<Ctrl>t"], |b| drop(b.new_tab("", b.current().and_then(|p| b.tab(&p, |t| t.private)).unwrap_or(false))));
         action!("new-window", ["<Ctrl>n"], |b| b.new_window());
         action!("new-private-tab", ["<Ctrl><Shift>n"], |b| drop(b.new_tab("", true)));
         action!("close-tab", ["<Ctrl>w"], |b| {
@@ -2873,7 +3007,7 @@ impl Browser {
         action!("menu-sleep", none, |b| {
             let page = b.menu_page.borrow().clone();
             if let Some(page) = page {
-                b.sleep_tab(&page);
+                b.sleep_unless_typed(&page, true);
             }
         });
         action!("clear-data", ["<Ctrl><Shift>Delete"], |b| {
@@ -2887,6 +3021,8 @@ impl Browser {
                 store::write(&b2.history_file(), &*b2.history.borrow());
                 omni::forget_learned();
                 b2.closed.borrow_mut().clear();
+                // The copies of the rows of tabs too, as the Mac's Backups.wipe.
+                store::backups::wipe(&store::dir(), None);
                 b2.sync();
                 site_data::clear_all(&b2.network);
                 // Every space's: those signed out of the others, their cookies and the history each kept alone.
@@ -2898,8 +3034,10 @@ impl Browser {
         action!("close-others", none, |b| b.close_tabs(false));
         action!("close-below", none, |b| b.close_tabs(true));
         action!("mute", ["<Ctrl><Shift>m"], |b| {
-            if let Some(view) = b.current_view() {
+            if let (Some(page), Some(view)) = (b.current(), b.current_view()) {
                 view.set_is_muted(!view.is_muted());
+                b.tab(&page, |t| t.muted = view.is_muted());
+                b.save_soon();
             }
         });
         action!("clear-history", none, |b| b.clear_history());

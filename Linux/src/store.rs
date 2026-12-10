@@ -116,8 +116,10 @@ pub fn read<T: DeserializeOwned + Default>(name: &str) -> T {
         if fs::rename(&file, dir().join(format!("{name}.unreadable-{}", now()))).is_err() && file.exists() {
             eprintln!("search: {name} didn't read and couldn't be set aside; not written over");
             HELD.lock().unwrap_or_else(|e| e.into_inner()).push(file);
+            return T::default();
         }
-        T::default()
+        // The newest copy Backups kept that does read, put back in its place (the Mac's Store.recover).
+        backups::recover(&dir(), name, |data| serde_json::from_slice::<T>(data).is_ok()).and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
     })
 }
 
@@ -131,8 +133,150 @@ pub fn write<T: Serialize>(name: &str, value: &T) {
     let Ok(data) = serde_json::to_vec(value) else { return };
     // Written beside and moved over, so a crash midway leaves the old file.
     let part = dir().join(format!("{name}.part"));
-    if fs::write(&part, data).is_ok() {
-        let _ = fs::rename(part, dir().join(name));
+    backups::before(&dir(), name, data.len());
+    if fs::write(&part, &data).is_ok() && fs::rename(part, dir().join(name)).is_ok() {
+        backups::wrote(&dir(), name, &data);
+    }
+}
+
+/// Copies of the files that hold the shape of somebody's browser, in Backups/ beside them (the
+/// Mac's Backups): latest/NAME, what was last written; YYYY-MM-DD/NAME, the file before that day's
+/// first write, the last 14 days; shrunk/STEM.MS.json, the file before it shrank under a quarter,
+/// the last 30. Read back only when a file doesn't read (`read`); they hold tab addresses, so they
+/// go when history is cleared (`wipe`). Never synced.
+pub mod backups {
+    use std::{fs, path::Path};
+
+    const DAYS: usize = 14;
+    const MOST: usize = 30;
+
+    pub fn keeps(name: &str) -> bool {
+        matches!(name, "spaces.json" | "session.json" | "windows.json")
+    }
+
+    fn stem(name: &str) -> &str {
+        name.strip_suffix(".json").unwrap_or(name)
+    }
+
+    fn today() -> String {
+        gtk::glib::DateTime::now_local().and_then(|d| d.format("%Y-%m-%d")).map(String::from).unwrap_or_default()
+    }
+
+    fn millis() -> u128 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+    }
+
+    fn day_folders(folder: &Path) -> Vec<String> {
+        let mut days: Vec<String> = fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.len() == 10 && n.starts_with(|c: char| c.is_ascii_digit())).collect();
+        days.sort();
+        days
+    }
+
+    /// `name` in `dir` is about to be replaced by `size` bytes: the copies that calls for.
+    pub fn before(dir: &Path, name: &str, size: usize) {
+        before_on(dir, name, size, &today());
+    }
+
+    pub(super) fn before_on(dir: &Path, name: &str, size: usize, today: &str) {
+        let file = dir.join(name);
+        let Some(old) = fs::metadata(&file).ok().map(|m| m.len() as usize).filter(|_| keeps(name)) else { return };
+        let folder = dir.join("Backups");
+        let day = folder.join(today);
+        if !day.join(name).exists() {
+            let fresh = !day.exists();
+            let _ = fs::create_dir_all(&day);
+            let _ = fs::copy(&file, day.join(name));
+            if fresh {
+                let days = day_folders(&folder);
+                for old in &days[..days.len().saturating_sub(DAYS)] {
+                    let _ = fs::remove_dir_all(folder.join(old));
+                }
+            }
+        }
+        if old > 1024 && size * 4 < old {
+            let shrunk = folder.join("shrunk");
+            let _ = fs::create_dir_all(&shrunk);
+            let _ = fs::copy(&file, shrunk.join(format!("{}.{}.json", stem(name), millis())));
+            let mut all: Vec<_> = fs::read_dir(&shrunk).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            all.sort_by_key(|p| std::cmp::Reverse(stamp(p)));
+            for old in all.iter().skip(MOST) {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
+
+    /// `name` was just written with `data`: the same bytes in latest/.
+    pub fn wrote(dir: &Path, name: &str, data: &[u8]) {
+        if keeps(name) {
+            let latest = dir.join("Backups").join("latest");
+            let _ = fs::create_dir_all(&latest);
+            let part = latest.join(format!("{name}.part"));
+            if fs::write(&part, data).is_ok() {
+                let _ = fs::rename(part, latest.join(name));
+            }
+        }
+    }
+
+    /// A shrunk copy's stamp (ms); a day's copy is that day's start, as it holds the file before it.
+    fn stamp(copy: &Path) -> u128 {
+        let name = copy.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if let Some(ms) = name.strip_suffix(".json").and_then(|n| n.rsplit_once('.')).and_then(|(_, ms)| ms.parse().ok()) {
+            return ms;
+        }
+        let day = copy.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let parts: Vec<i32> = day.split('-').filter_map(|p| p.parse().ok()).collect();
+        match parts[..] {
+            [y, m, d] => gtk::glib::DateTime::from_local(y, m, d, 0, 0, 0.0).map_or(0, |t| t.to_unix().max(0) as u128 * 1000),
+            _ => 0,
+        }
+    }
+
+    /// Every kept copy of `name`, newest first: latest, then the shrunk and the days' by their time.
+    fn copies(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
+        let folder = dir.join("Backups");
+        let prefix = format!("{}.", stem(name));
+        let mut rest: Vec<_> = fs::read_dir(folder.join("shrunk")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix))).collect();
+        rest.extend(day_folders(&folder).into_iter().map(|d| folder.join(d).join(name)).filter(|p| p.exists()));
+        rest.sort_by_key(|p| std::cmp::Reverse(stamp(p)));
+        std::iter::once(folder.join("latest").join(name)).filter(|p| p.exists()).chain(rest).collect()
+    }
+
+    /// A kept file that didn't read and was set aside: the newest copy that `reads`, put back in
+    /// its place, and what it holds. None when there is none.
+    pub fn recover(dir: &Path, name: &str, reads: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        if !keeps(name) {
+            return None;
+        }
+        let data = copies(dir, name).into_iter().filter_map(|c| fs::read(c).ok()).find(|d| reads(d))?;
+        eprintln!("search: {name} didn't read; the last copy that does was put back");
+        let part = dir.join(format!("{name}.part"));
+        if fs::write(&part, &data).is_ok() {
+            let _ = fs::rename(part, dir.join(name));
+        }
+        Some(data)
+    }
+
+    /// History cleared from `since` (seconds) on, or all of it: the days' copies from that day,
+    /// latest/ and shrunk/, which may hold any time's tabs; with all of it, every copy and the files
+    /// set aside for not reading.
+    pub fn wipe(dir: &Path, since: Option<i64>) {
+        let folder = dir.join("Backups");
+        let Some(since) = since else {
+            let _ = fs::remove_dir_all(&folder);
+            for name in fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()) {
+                if name.split_once(".unreadable-").is_some_and(|(was, _)| keeps(was)) {
+                    let _ = fs::remove_file(dir.join(name));
+                }
+            }
+            return;
+        };
+        let first = gtk::glib::DateTime::from_unix_local(since).and_then(|d| d.format("%Y-%m-%d")).map(String::from).unwrap_or_default();
+        for day in day_folders(&folder).into_iter().filter(|d| *d >= first) {
+            let _ = fs::remove_dir_all(folder.join(day));
+        }
+        for sub in ["latest", "shrunk"] {
+            let _ = fs::remove_dir_all(folder.join(sub));
+        }
     }
 }
 
@@ -156,6 +300,19 @@ pub struct Entry {
     /// The tab group a tab not pinned is in (groups.rs), by the group's id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// Renamed by hand: `title` is the name you gave it (the Mac's Entry.name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
+    /// Silenced by hand (the Mac's Entry.muted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// A closed tab's own history, back, forward and where it was scrolled, for Reopen Closed Tab
+    /// (the Mac's keepsake): in memory only, never written, as it can hold what was typed.
+    #[serde(skip)]
+    pub state: Option<webkit::WebViewSessionState>,
+    /// Closed together with the others of the same number, to come back together; 0 alone.
+    #[serde(skip)]
+    pub batch: u32,
 }
 
 /// A tab group (the Mac's TabGroup): a named run of ordinary tabs in a space's row, its tabs
@@ -188,6 +345,14 @@ pub struct Session {
     pub active: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+}
+
+/// A row as Start with a fresh window leaves it (the Mac's Session.fresh): its pins, the tabs in
+/// its groups with the groups, and the tabs you named; none in front, so a new tab opens beside them.
+pub fn fresh(row: Session) -> Session {
+    let tabs: Vec<Entry> = row.tabs.into_iter().filter(|t| t.pin.is_some() || t.named || row.groups.iter().any(|g| g.id == t.group)).collect();
+    let groups = row.groups.into_iter().filter(|g| tabs.iter().any(|t| t.group == g.id)).collect();
+    Session { tabs, active: -1, groups }
 }
 
 /// history.json
@@ -262,6 +427,9 @@ pub struct Settings {
     pub javascript: bool,
     pub zoom: f64,
     pub offer_passwords: bool,
+    /// Your own password (polkit) before a saved one is filled into a page (the Mac's Ask for Touch
+    /// ID before filling); off at first.
+    pub ask_before_filling: bool,
     /// Empty for the Downloads folder.
     pub download_dir: String,
     /// allow, no-sound or never: video and sound starting by themselves.
@@ -426,6 +594,7 @@ impl Default for Settings {
             javascript: true,
             zoom: 1.0,
             offer_passwords: true,
+            ask_before_filling: false,
             download_dir: String::new(),
             autoplay: "no-sound".into(),
             filter_lists: vec![],
@@ -525,6 +694,9 @@ impl Default for Spaces {
 
 /// Counts the visit, the newest first, and keeps the file small.
 pub fn visit(history: &mut Vec<Visit>, url: &str, title: &str) {
+    // A name and password written into the address are never kept (the Mac's History).
+    let url = crate::address::without_credentials(url);
+    let url = url.as_str();
     let (count, known) = history.iter().position(|v| v.url == url).map_or((0, String::new()), |i| {
         let was = history.remove(i);
         (was.count, was.title)
@@ -538,6 +710,7 @@ pub fn visit(history: &mut Vec<Visit>, url: &str, title: &str) {
 /// A page's title come after its visit was kept (the Mac's History.retitle): the visit takes it,
 /// its count and time as they were. Whether it changed.
 pub fn retitle(history: &mut [Visit], url: &str, title: &str) -> bool {
+    let url = crate::address::without_credentials(url);
     match history.iter_mut().find(|v| v.url == url) {
         Some(v) if !title.is_empty() && v.title != title => {
             v.title = title.into();
@@ -596,6 +769,59 @@ mod tests {
         // Visited again before its title came: it keeps the one it had.
         visit(&mut history, "https://a/", "");
         assert_eq!((history[0].title.as_str(), history[0].count), ("A page", 2));
+    }
+
+    #[test]
+    fn fresh_keeps_pins_groups_and_names() {
+        let e = |url: &str, pin: bool, named: bool, group: &str| Entry { url: url.into(), pin: pin.then(|| "P".into()), named, group: group.into(), ..Entry::default() };
+        let g = |id: &str| Group { id: id.into(), name: id.into(), ..Group::default() };
+        let row = Session { tabs: vec![e("https://pin/", true, false, ""), e("https://plain/", false, false, ""), e("https://named/", false, true, ""), e("https://grouped/", false, false, "g1"), e("https://lost/", false, false, "gone")], active: 1, groups: vec![g("g1"), g("g2")] };
+        let left = fresh(row);
+        assert_eq!(left.tabs.iter().map(|t| t.url.as_str()).collect::<Vec<_>>(), ["https://pin/", "https://named/", "https://grouped/"]);
+        assert_eq!(left.groups, [g("g1")]);
+        assert_eq!(left.active, -1);
+        // Named and muted are written only when on, and read back.
+        let json = serde_json::to_string(&Entry { named: true, muted: true, ..e("https://a/", false, false, "") }).unwrap();
+        let back: Entry = serde_json::from_str(&json).unwrap();
+        assert!(back.named && back.muted && back.state.is_none());
+        assert!(!serde_json::to_string(&e("https://a/", false, false, "")).unwrap().contains("named"));
+    }
+
+    #[test]
+    fn backups_bring_back_the_last_copy_that_reads() {
+        let dir = std::env::temp_dir().join(format!("search-backups-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = format!("{{\"tabs\":[{}],\"active\":0}}", vec!["{\"url\":\"https://a/\",\"title\":\"A\"}"; 40].join(","));
+        let write = |data: &str, day: &str| {
+            backups::before_on(&dir, "session.json", data.len(), day);
+            fs::write(dir.join("session.json"), data).unwrap();
+            backups::wrote(&dir, "session.json", data.as_bytes());
+        };
+        write(&big, "2026-01-01");
+        write(&big, "2026-01-02");
+        // Replaced by something far smaller: the big one is kept in shrunk/ too.
+        write("{\"tabs\":[],\"active\":0}", "2026-01-02");
+        assert!(dir.join("Backups/2026-01-02/session.json").exists());
+        assert_eq!(fs::read_dir(dir.join("Backups/shrunk")).unwrap().count(), 1);
+        // latest/ is what was written last; if it doesn't read, the newest that does comes back.
+        fs::write(dir.join("Backups/latest/session.json"), "{broken").unwrap();
+        let reads = |d: &[u8]| serde_json::from_slice::<Session>(d).is_ok();
+        let back = backups::recover(&dir, "session.json", reads).unwrap();
+        assert_eq!(serde_json::from_slice::<Session>(&back).unwrap().tabs.len(), 40);
+        assert_eq!(fs::read(dir.join("session.json")).unwrap(), back);
+        // Only the files that hold the browser's shape are kept.
+        assert!(backups::recover(&dir, "history.json", reads).is_none());
+        backups::before_on(&dir, "history.json", 1, "2026-01-03");
+        assert!(!dir.join("Backups/2026-01-03").exists());
+        // Fifteen days of copies keep the last fourteen.
+        for d in 3..=17 {
+            write(&big, &format!("2026-01-{d:02}"));
+        }
+        assert!(!dir.join("Backups/2026-01-03").exists() && dir.join("Backups/2026-01-04").exists());
+        backups::wipe(&dir, None);
+        assert!(!dir.join("Backups").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

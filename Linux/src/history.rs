@@ -192,6 +192,8 @@ impl Browser {
             window.closed.borrow_mut().retain(|e| !gone(e.touched));
             window.sync();
         }
+        // Backups' copies of the rows of tabs hold where you have been too (the Mac's wipe(since:)).
+        store::backups::wipe(&store::dir(), cutoff);
         let mut archive: Vec<store::Archived> = store::read("archive.json");
         archive.retain(|a| !gone(a.closed));
         store::write("archive.json", &archive);
