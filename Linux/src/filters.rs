@@ -133,6 +133,72 @@ pub fn convert(text: &str) -> Vec<Value> {
     rules
 }
 
+/// A `$removeparam` filter (uBlock Origin's): parameters taken off an address before it is asked
+/// for, which WebKit's content rules can't do, so the web process extension does it
+/// (web_request.c): (exception, keep the ones that match instead, address pattern as `pattern`
+/// writes it or "" for any, the page's sites, the sites it isn't on, Sec-Fetch-Dest values or none
+/// for documents and frames, a parameter's name, a pattern over `name=value`). Neither name nor
+/// pattern: every parameter.
+pub type Strip = (bool, bool, String, Vec<String>, Vec<String>, Vec<String>, String, String);
+
+fn strip_rule(line: &str) -> Option<Strip> {
+    let line = line.trim();
+    let (exception, line) = match line.strip_prefix("@@") {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
+    // The options start at the last $ before `removeparam`, whose value may hold $ and commas of its own.
+    let at = line.match_indices("removeparam").map(|(i, _)| i).find(|&i| i > 0 && matches!(&line[i - 1..i], "$" | ","))?;
+    let dollar = line[..at].rfind('$')?;
+    let address = &line[..dollar];
+    let url = if address.is_empty() || address == "*" { String::new() } else { pattern(address)? };
+    let (mut yes, mut no, mut types, mut param) = (vec![], vec![], vec![], None);
+    // Commas split the options, but not an escaped one (\,) in a pattern.
+    let options = line[dollar + 1..].replace("\\,", "\u{1}");
+    for option in options.split(',').map(|o| o.trim().replace('\u{1}', ",")) {
+        match option.as_str() {
+            "important" | "match-case" | "" => {}
+            "removeparam" => param = Some(String::new()),
+            o if o.starts_with("removeparam=") => param = Some(o[12..].to_string()),
+            o if o.starts_with("domain=") || o.starts_with("from=") => {
+                for d in o.split_once('=')?.1.split('|').map(str::trim).filter(|d| !d.is_empty()) {
+                    match d.strip_prefix('~') {
+                        Some(d) => no.push(d.to_ascii_lowercase()),
+                        None => yes.push(d.to_ascii_lowercase()),
+                    }
+                }
+            }
+            "document" | "doc" => types.push("document".into()),
+            "subdocument" | "frame" => types.extend(["iframe".into(), "frame".into()]),
+            "xmlhttprequest" | "xhr" => types.push("empty".into()),
+            "script" => types.push("script".into()),
+            "image" => types.push("image".into()),
+            "stylesheet" | "css" => types.push("style".into()),
+            "font" => types.push("font".into()),
+            "media" => types.extend(["audio".into(), "video".into(), "track".into()]),
+            // Anything else (third-party, a redirect, a type WebKit doesn't say): the whole line is left out.
+            _ => return None,
+        }
+    }
+    let param = param?;
+    let (invert, param) = match param.strip_prefix('~') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, param),
+    };
+    // /pattern/ or /pattern/i, over name=value; else a name.
+    let (name, regex) = match param.strip_prefix('/').and_then(|p| p.rsplit_once('/')) {
+        Some((body, flags)) if !body.is_empty() && flags.chars().all(|f| f == 'i') => (String::new(), if flags.is_empty() { body.to_string() } else { format!("(?i){body}") }),
+        Some(_) => return None,
+        None => (param, String::new()),
+    };
+    Some((exception, invert, url, yes, no, types, name, regex))
+}
+
+/// The `$removeparam` filters of a list.
+pub fn strips(text: &str) -> Vec<Strip> {
+    text.lines().filter(|l| l.contains("removeparam") && !l.trim_start().starts_with('!')).filter_map(strip_rule).collect()
+}
+
 fn cached(url: &str) -> PathBuf {
     let mut hasher = std::hash::DefaultHasher::new();
     url.hash(&mut hasher);
@@ -141,15 +207,16 @@ fn cached(url: &str) -> PathBuf {
     dir.join(format!("{:x}.txt", hasher.finish()))
 }
 
-/// Your filters and the lists' last copies, as rules.
-pub fn custom(lists: &[String]) -> Vec<Value> {
+/// Your filters and the lists' last copies.
+pub fn custom(lists: &[String]) -> String {
     let mut text = fs::read_to_string(store::dir().join("my-filters.txt")).unwrap_or_default();
     for url in lists {
         text.push('\n');
         text.push_str(&fs::read_to_string(cached(url)).unwrap_or_default());
     }
-    convert(&text)
+    text
 }
+
 
 impl Browser {
     /// Fetches the lists not fetched today, and builds the block list again when any came.
@@ -202,5 +269,29 @@ mod tests {
         assert_eq!(rules[3]["trigger"]["resource-type"], json!(["image"]));
         assert_eq!(rules[3]["trigger"]["load-type"], json!(["third-party"]));
         assert_eq!(rules[4]["trigger"]["resource-type"], json!(["script"]));
+    }
+
+    #[test]
+    fn removeparam_lines() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // A name anywhere; nothing but the name, on documents and frames.
+        assert_eq!(strip_rule("$removeparam=utm_source"), Some((false, false, String::new(), vec![], vec![], vec![], "utm_source".into(), String::new())));
+        // An address, sites, a type, a pattern with an escaped comma and its flag.
+        let (exception, invert, url, yes, no, types, name, regex) = strip_rule("||example.com^$xhr,removeparam=/^(fbclid|gclid)=[a-z]{1\\,9}/i,domain=a.example|~b.example").unwrap();
+        assert!(!exception && !invert && name.is_empty());
+        assert_eq!(url, "^[^:]+://+([^/]+\\.)?example\\.com[/:?&=]");
+        assert_eq!((yes, no, types), (s(&["a.example"]), s(&["b.example"]), s(&["empty"])));
+        assert_eq!(regex, "(?i)^(fbclid|gclid)=[a-z]{1,9}");
+        // Every parameter but one; every one; an exception.
+        assert_eq!(strip_rule("||news.example^$removeparam=~id").map(|r| (r.1, r.6)), Some((true, "id".into())));
+        assert_eq!(strip_rule("||t.example^$removeparam,doc").map(|r| (r.5, r.6, r.7)), Some((s(&["document"]), String::new(), String::new())));
+        assert_eq!(strip_rule("@@||shop.example^$removeparam=ref").map(|r| r.0), Some(true));
+        // What it can't do is left out: other options, a redirect, a plain block, a regex address.
+        for line in ["$removeparam=x,third-party", "||a.example^$redirect=noop.js", "||ads.example^", "/ads/$removeparam=x", "$removeparam=/x/g"] {
+            assert_eq!(strip_rule(line), None, "{line}");
+        }
+        // Only those lines, not comments; and the block rules skip them.
+        assert_eq!(strips("! $removeparam=a\n$removeparam=b\n||x.example^").len(), 1);
+        assert!(convert("$removeparam=b\n||x.example^$removeparam=c").is_empty());
     }
 }

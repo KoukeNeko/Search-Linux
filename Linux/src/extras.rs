@@ -151,7 +151,7 @@ thread_local! {
     static GPC: webkit::UserScript = webkit::UserScript::new("Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true});", webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &[], &[]);
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// Form entries typed and not sent, asked before a page is opened again elsewhere (groups.rs).
-    static DRAFTS: webkit::UserScript = webkit::UserScript::for_world(include_str!("drafts.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+    static DRAFTS: webkit::UserScript = webkit::UserScript::for_world(include_str!("drafts.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// A page that changes its icon after loading says to what (the Mac's IconRelay): WebKit asks
     /// for a page's icon once, so Search fetches the new one (live_icon). Changes close together are
     /// one, at most every two seconds; the top page only.

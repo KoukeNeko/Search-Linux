@@ -1009,6 +1009,19 @@ impl Browser {
                 lent = mobile && b.device_lend();
                 view.load_uri("about:blank");
                 settle(&view, 5, 200, &still).await;
+                // Lighthouse's storage reset, its part that loses nothing of yours: the site's cached
+                // files, on disk and in memory, so each is fetched and counted again.
+                if let Some(site) = crate::site_data::site(&url).filter(|_| still()) {
+                    let cleared = Rc::new(Cell::new(false));
+                    let c = cleared.clone();
+                    crate::site_data::remove(&view, &site, webkit::WebsiteDataTypes::DISK_CACHE | webkit::WebsiteDataTypes::MEMORY_CACHE, move || c.set(true));
+                    for _ in 0..250 {
+                        if cleared.get() {
+                            break;
+                        }
+                        glib::timeout_future(std::time::Duration::from_millis(20)).await;
+                    }
+                }
                 let content = view.user_content_manager();
                 let script = webkit::UserScript::for_world(include_str!("lighthouse-observer.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
                 if let Some(content) = &content {

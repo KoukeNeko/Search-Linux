@@ -337,6 +337,10 @@ pub struct Settings {
     pub pane_toolbars: bool,
     /// A GitHub pull request's state beside its tab's title (pull_request.rs).
     pub pull_request_status: bool,
+    /// Pages at 120 Hz (the Mac's FastPages): "never", "on-power" or "always" (framerate.rs).
+    pub fast_pages: String,
+    /// The address field from any app, on a key the desktop gives (hotkey.rs, the Mac's Launcher).
+    pub launcher: bool,
 }
 
 /// Settings › Privacy › Proxy (proxy.rs): mode "" (the desktop's own), "http" or "socks5". Its
@@ -461,6 +465,8 @@ impl Default for Settings {
             site_only_address: false,
             pane_toolbars: false,
             pull_request_status: false,
+            fast_pages: "never".into(),
+            launcher: false,
         }
     }
 }

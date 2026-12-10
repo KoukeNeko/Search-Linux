@@ -849,7 +849,33 @@
       cancelChooseDesktopMedia: () => {},
       DesktopCaptureSourceType: { SCREEN: "screen", WINDOW: "window", TAB: "tab", AUDIO: "audio" },
     };
-    const shared = (options) => navigator.mediaDevices.getDisplayMedia({ video: true, audio: !!(options && options.audio) });
+    // WebKit starts a recording only from a click being handled. With none (a background or an
+    // offscreen document recording on a message), Search asks you, then calls getDisplayMedia here
+    // itself, which WebKit counts as a click: through the copy kept before the extension's own code
+    // ran, the stream kept under a token until handed over (the Mac's ExtensionCapture).
+    const display = navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia ? navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices) : null;
+    const held = new Map();
+    if (display && !content) {
+      Object.defineProperty(globalThis, Symbol.for("search.capture"), {
+        value: (token, audio) => display({ video: true, audio: !!audio }).then((stream) => (held.set(token, stream), { ok: true }), (e) => ({ error: e.name, message: e.message })),
+      });
+    }
+    const shared = (options) => {
+      const audio = !!(options && options.audio);
+      if (!display) return Promise.reject(new DOMException("Screen capture is not available", "NotSupportedError"));
+      return display({ video: true, audio }).catch((e) => {
+        // No click being handled, or a page in no window, which has no focus: Search starts it.
+        if (content || !/gesture|focus/i.test(e.message)) throw e;
+        return send("capture.start", [{ audio }]).then(({ token }) => {
+          const stream = held.get(token);
+          held.delete(token);
+          if (!stream) throw new DOMException("Permission denied", "NotAllowedError");
+          return stream;
+        }, (error) => {
+          throw new DOMException(error.message, "NotAllowedError");
+        });
+      });
+    };
     const tabCapture = {
       capture: (options, callback) => {
         const stream = shared(options);

@@ -326,6 +326,7 @@ impl Browser {
         let scroller = gtk::ScrolledWindow::builder().child(&source).visible(false).build();
         let settings = webkit::Settings::new();
         settings.set_enable_javascript_markup(false);
+        crate::framerate::watch(&settings);
         let preview = webkit::WebView::builder().network_session(&webkit::NetworkSession::new_ephemeral()).settings(&settings).hexpand(true).vexpand(true).build();
         let paned = gtk::Paned::builder().start_child(&scroller).end_child(&preview).shrink_start_child(false).shrink_end_child(false).vexpand(true).build();
 

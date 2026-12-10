@@ -957,6 +957,7 @@ impl Browser {
         let content = webkit::UserContentManager::new();
         content.register_script_message_handler_with_reply(PAGE_HANDLER, None);
         let settings = webkit::Settings::builder().enable_developer_extras(true).javascript_can_access_clipboard(true).javascript_can_open_windows_automatically(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions)).build();
+        crate::framerate::watch(&settings);
         let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&settings).user_content_manager(&content).build();
         // The screen shared with an extension that asks for desktopCapture or tabCapture, the
         // desktop's own picker saying what (ext_api.js); camera, microphone and the rest refused.
@@ -1506,7 +1507,8 @@ impl Browser {
         let mut places: Vec<(webkit::WebView, Option<String>)> = self
             .ext(id, |e| {
                 e.pages.retain(|w| w.upgrade().is_some());
-                e.background.iter().chain(e.offscreen.iter()).cloned().chain(e.pages.iter().filter_map(|w| w.upgrade())).map(|v| (v, None)).collect()
+                // The offscreen document is one of its pages too: heard once.
+                e.background.iter().chain(e.offscreen.iter()).cloned().chain(e.pages.iter().filter_map(|w| w.upgrade()).filter(|v| e.offscreen.as_ref() != Some(v))).map(|v| (v, None)).collect()
             })
             .unwrap_or_default();
         // Its pages opened in tabs.
@@ -2444,6 +2446,8 @@ impl Browser {
                 }
             }
 
+            // -- a recording started with no click (ext_api.js)
+            "capture.start" => self.ext_capture(id, &ctx, arg(0)["audio"] == true, reply),
             // -- offscreen documents and the side panel
             "offscreen.create" => {
                 if self.ext(id, |e| e.offscreen.is_some()).unwrap_or(false) {
@@ -3409,6 +3413,93 @@ impl Browser {
             "remove" => self.ext_ask_remove(id),
             _ => {}
         }
+    }
+
+    /// A recording an extension's page starts with no click of yours, from its background or its
+    /// offscreen document on a message (the Mac's ExtensionCapture): asked of you first, unless the
+    /// page is in a tab, whose own question asks; then getDisplayMedia called in that page by
+    /// Search, which WebKit counts as a click, the desktop's picker following. Refused once, an
+    /// extension isn't asked again until Search starts afresh, so it can't wear you down.
+    fn ext_capture(self: &Rc<Self>, id: &str, ctx: &Ctx, audio: bool, reply: Reply) {
+        thread_local!(static REFUSED: RefCell<HashSet<String>> = RefCell::default());
+        let Some((view, None)) = self.view_of_ctx(id, ctx) else { return reply(Err("Not allowed here".into())) };
+        let Some(name) = self.ext(id, |e| (e.has("desktopCapture") || e.has("tabCapture")).then(|| e.name.clone())).flatten() else {
+            return reply(Err("It didn't ask to record your screen".into()));
+        };
+        if REFUSED.with_borrow(|r| r.contains(id)) {
+            return reply(Err("Permission denied".into()));
+        }
+        if let Ctx::Page(_, Some(tab)) = ctx {
+            self.tabs.set_selected_page(tab);
+            return self.ext_record(view, audio, reply);
+        }
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("“{name}” wants to record your screen or a window."))
+            .body("Your desktop asks next what to share.")
+            .close_response("deny")
+            .default_response("allow")
+            .build();
+        dialog.add_responses(&[("deny", "Don't Allow"), ("allow", "Continue")]);
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+        let (b, ext) = (self.clone(), id.to_string());
+        let reply = RefCell::new(Some((view, reply)));
+        dialog.connect_response(None, move |_, answer| {
+            let Some((view, reply)) = reply.take() else { return };
+            if answer == "allow" {
+                b.ext_record(view, audio, reply);
+            } else {
+                REFUSED.with_borrow_mut(|r| r.insert(ext.clone()));
+                reply(Err("Permission denied".into()));
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// getDisplayMedia called in the page by Search, which WebKit takes as a click, through the
+    /// copy ext_api.js kept. WebKit starts one only in a document that has the keys: the page has
+    /// them for the call, and gives them back after. One in no window (a background, an offscreen
+    /// document) is lent to this one for that and for as long as it records, as the Mac's lends one
+    /// to its pill: an unseen pixel in the page's corner.
+    fn ext_record(self: &Rc<Self>, view: webkit::WebView, audio: bool, reply: Reply) {
+        let area = self.status.parent().and_downcast::<gtk::Overlay>().filter(|_| view.parent().is_none());
+        if let Some(area) = &area {
+            view.set_size_request(1, 1);
+            view.set_halign(gtk::Align::End);
+            view.set_valign(gtk::Align::End);
+            view.set_opacity(0.0);
+            view.set_can_target(false);
+            area.add_overlay(&view);
+            let a = area.downgrade();
+            view.connect_notify_local(Some("display-capture-state"), move |view, _| {
+                if let Some(a) = a.upgrade().filter(|a| view.display_capture_state() == webkit::MediaCaptureState::None && view.parent().as_ref() == Some(a.upcast_ref())) {
+                    a.remove_overlay(view);
+                }
+            });
+        }
+        let before = gtk::prelude::GtkWindowExt::focus(&self.window);
+        // Once it is on screen.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            view.grab_focus();
+            let token = glib::uuid_string_random().to_string();
+            let args = glib::VariantDict::new(None);
+            args.insert("token", token.as_str());
+            let v = view.clone();
+            // In the source: WebKit takes no booleans as arguments.
+            let source = format!("return await globalThis[Symbol.for('search.capture')](token, {audio});");
+            view.call_async_javascript_function(&source, Some(&args.end()), None, None, NO_CANCEL, move |result| {
+                if let Some(before) = before {
+                    before.grab_focus();
+                }
+                let answer: Value = result.ok().and_then(|v| v.to_json(0)).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+                if answer["ok"] == true {
+                    return reply(Ok(json!({"token": token})));
+                }
+                if let Some(area) = area.filter(|a| v.parent().as_ref() == Some(a.upcast_ref())) {
+                    area.remove_overlay(&v);
+                }
+                reply(Err(answer["message"].as_str().unwrap_or("The recording didn't start").to_string()));
+            });
+        });
     }
 
     fn ext_ask_remove(self: &Rc<Self>, id: &str) {

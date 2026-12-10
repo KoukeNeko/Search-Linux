@@ -57,6 +57,10 @@ thread_local! {
     /// Where each tab the device toolbar throttles is going (devices.rs), and its throttling: a
     /// page made for it in a new process takes it from its first request.
     static NAVIGATIONS: RefCell<Vec<Going>> = const { RefCell::new(Vec::new()) };
+    /// Your lists' `$removeparam` filters (filters.rs), and what the web processes were told of
+    /// them: the filters while the block list is on, and the sites it is off for.
+    static STRIPS: RefCell<Vec<crate::filters::Strip>> = const { RefCell::new(Vec::new()) };
+    static STRIPS_TOLD: RefCell<(Vec<crate::filters::Strip>, Vec<String>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// A throttled tab's view, where it is going, the latency, offline.
@@ -66,7 +70,8 @@ type Going = (glib::WeakRef<webkit::WebView>, String, u32, bool);
 fn told() -> glib::Variant {
     let (watching, blocking, gpc) = TOLD.get();
     let going: Vec<(String, u32, bool)> = NAVIGATIONS.with_borrow(|all| all.iter().filter(|n| n.0.upgrade().is_some()).map(|n| (n.1.clone(), n.2, n.3)).collect());
-    (watching, blocking, gpc, going).to_variant()
+    let (strips, paused) = STRIPS_TOLD.with_borrow(Clone::clone);
+    (watching, blocking, gpc, going, strips, paused).to_variant()
 }
 
 /// Whether `l` hears `event` for a request of `kind` to `url` in tab `tab`.
@@ -184,6 +189,21 @@ impl Browser {
             return;
         }
         self.wr_send();
+    }
+
+    /// Your `$removeparam` filters, newly read, or the block list turned on or off, for a site or
+    /// all: told to the web processes when that changes what they do. None to do, nothing is looked at.
+    pub(crate) fn wr_strips(&self, strips: Option<Vec<crate::filters::Strip>>) {
+        if let Some(strips) = strips {
+            STRIPS.replace(strips);
+        }
+        let s = self.settings.borrow();
+        let now = (if s.shield { STRIPS.with_borrow(Clone::clone) } else { vec![] }, s.shield_paused.clone());
+        drop(s);
+        if STRIPS_TOLD.with_borrow(|told| *told != now) {
+            STRIPS_TOLD.replace(now);
+            self.wr_send();
+        }
     }
 
     fn wr_send(&self) {

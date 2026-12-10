@@ -346,10 +346,13 @@ impl Browser {
         if self.group(id).is_none() || !self.first || to == now || to >= count {
             return;
         }
-        let views: Vec<webkit::WebView> = self.pages().iter().filter(|p| self.group_of(p).as_deref() == Some(id)).filter_map(|p| self.view(p)).collect();
+        let members: Vec<_> = self.pages().into_iter().filter(|p| self.group_of(p).as_deref() == Some(id)).collect();
+        // A frame inside a page says itself whether it holds any (drafts.js); the top is asked.
+        let framed = members.iter().any(|p| self.tab(p, |t| !t.draft_frames.is_empty()) == Some(true));
+        let views: Vec<webkit::WebView> = members.iter().filter_map(|p| self.view(p)).collect();
         let (b, id, name) = (self.clone(), id.to_string(), self.spaces.borrow().list[to].name.clone());
         self.drafts(views, move |unsaved| {
-            if !unsaved {
+            if !unsaved && !framed {
                 return b.finish_group_move(&id, to);
             }
             let dialog = adw::AlertDialog::builder()
@@ -366,8 +369,7 @@ impl Browser {
     }
 
     /// Whether any of `views` holds form entries typed and not sent (drafts.js, the Mac's
-    /// PageDrafts), told to `done` once all have answered.
-    /// shortcut: the top frame's fields only, as WebKitGTK runs a script in no other frame of a page.
+    /// PageDrafts), told to `done` once all have answered: the top frames'; the others tell themselves.
     fn drafts(&self, views: Vec<webkit::WebView>, done: impl FnOnce(bool) + 'static) {
         // What to do, how many are still to answer, and whether one said yes.
         type Asking = (RefCell<Option<Box<dyn FnOnce(bool)>>>, Cell<usize>, Cell<bool>);

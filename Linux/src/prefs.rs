@@ -17,6 +17,7 @@ impl Browser {
             }
         }
         self.web_settings.set_enable_javascript(s.javascript);
+        crate::framerate::set_mode(&s.fast_pages);
     }
 
     pub fn downloads_folder(&self) -> std::path::PathBuf {
@@ -399,6 +400,7 @@ impl Browser {
         // Privacy.
         let shield = self.switch("Block ads and trackers", "Turn it off for one site from the View menu", s.shield, |b, on| {
             b.settings.borrow_mut().shield = on;
+            b.wr_strips(None);
             for page in b.pages() {
                 b.tune(&page, None);
             }
@@ -476,8 +478,21 @@ impl Browser {
                 b.save_settings();
             }
         });
+        // The Mac's FastPages (framerate.rs).
+        const FAST: [(&str, &str); 3] = [("never", "Never"), ("on-power", "On power"), ("always", "Always")];
+        let names: Vec<&str> = FAST.iter().map(|f| f.1).collect();
+        let fast = adw::ComboRow::builder().title("Pages at 120 Hz").subtitle("Smoother scrolling on screens that can. On power spares the battery").model(&gtk::StringList::new(&names)).build();
+        fast.set_selected(FAST.iter().position(|f| f.0 == s.fast_pages).unwrap_or(0) as u32);
+        let b = self.clone();
+        fast.connect_selected_notify(move |row| {
+            if let Some((id, _)) = FAST.get(row.selected() as usize) {
+                b.settings.borrow_mut().fast_pages = id.to_string();
+                b.save_settings();
+                crate::framerate::set_mode(id);
+            }
+        });
         let pages = adw::PreferencesPage::builder().name("pages").title("Pages").icon_name("web-browser-symbolic").build();
-        pages.add(&group("Content", &[javascript.upcast_ref(), autoplay.upcast_ref(), zoom.upcast_ref()]));
+        pages.add(&group("Content", &[javascript.upcast_ref(), autoplay.upcast_ref(), zoom.upcast_ref(), fast.upcast_ref()]));
         pages.add(&group("Bookmarks", &[Self::button_row("Import from another browser…", "Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Firefox and the like on this computer", "win.import-browsers").upcast_ref(), Self::button_row("Import bookmarks…", "From an HTML file any browser exports", "win.import-bookmarks").upcast_ref(), Self::button_row("Export bookmarks…", "", "win.export-bookmarks").upcast_ref()]));
         pages.add(&group("Extensions", &[Self::button_row("Manage extensions…", "", "win.extensions").upcast_ref(), Self::button_row("Chrome Web Store", "", "win.web-store").upcast_ref()]));
 

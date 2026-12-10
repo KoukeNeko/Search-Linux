@@ -55,6 +55,20 @@ impl Browser {
         let page = adw::PreferencesPage::builder().name("shortcuts").title("Shortcuts").icon_name("input-keyboard-symbolic").build();
         let Some(app) = self.window.application() else { return page };
         let Some(bar) = app.menubar() else { return page };
+        // The Mac's Settings › Keyboard › From any app (hotkey.rs).
+        let anywhere = adw::SwitchRow::builder().title("Open the address field from any app").active(self.settings.borrow().launcher).build();
+        crate::hotkey::show_in(&anywhere);
+        let b = self.clone();
+        anywhere.connect_active_notify(move |row| {
+            b.settings.borrow_mut().launcher = row.is_active();
+            b.save_settings();
+            if let Some(app) = b.window.application().and_downcast::<adw::Application>() {
+                crate::hotkey::set(&app, row.is_active());
+            }
+        });
+        let g = adw::PreferencesGroup::builder().title("From any app").build();
+        g.add(&anywhere);
+        page.add(&g);
         let mut all = vec![];
         commands(&bar, "", &mut all);
         let mut group: Option<(String, adw::PreferencesGroup)> = None;

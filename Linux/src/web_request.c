@@ -3,7 +3,7 @@
  * signal. Each http(s) request is said to the tab's view while an extension listens; while one
  * may block (webRequestBlocking), the request waits here for the answer, two seconds at most,
  * and is let go, cancelled, sent elsewhere or sent with the headers the extension gave.
- * It also says which process a page is in (search-pid, for a tab's memory), and holds or fails the
+ * It takes your filter lists' $removeparam parameters off an address before it goes. It also says which process a page is in (search-pid, for a tab's memory), and holds or fails the
  * requests of a page the device toolbar throttles. A tab's next site may be in a new process,
  * whose page can't ask its view (WebKit drops a provisional page's messages), so Search tells
  * every process where each throttled tab is going, and a new page whose first request goes there
@@ -18,6 +18,135 @@
  * navigation: its address (no fragment), the latency its requests are held (ms), offline. */
 static gboolean watching, blocking, gpc;
 static GVariant *navigations;
+
+/* Your filter lists' $removeparam filters (filters.rs): the parameters taken off an address before
+ * it is asked for, on no page of a site the block list is off for. None, nothing is looked at. */
+typedef struct {
+  gboolean exception, invert;
+  GRegex *url;                /* NULL: any address */
+  char **sites, **not_sites;  /* the page's site is one of, is none of */
+  char **types;               /* Sec-Fetch-Dest values; none: documents and frames */
+  char *name;                 /* a parameter's name, */
+  GRegex *pair;               /* or a pattern over name=value; neither, every parameter */
+} Strip;
+static GPtrArray *strips;
+static char **paused;
+
+static void strip_free(gpointer data)
+{
+  Strip *s = data;
+  if (s->url)
+    g_regex_unref(s->url);
+  if (s->pair)
+    g_regex_unref(s->pair);
+  g_strfreev(s->sites);
+  g_strfreev(s->not_sites);
+  g_strfreev(s->types);
+  g_free(s->name);
+  g_free(s);
+}
+
+static void strips_told(GVariant *list)
+{
+  g_clear_pointer(&strips, g_ptr_array_unref);
+  if (!list || !g_variant_n_children(list))
+    return;
+  strips = g_ptr_array_new_with_free_func(strip_free);
+  GVariantIter each;
+  gboolean exception, invert;
+  const char *url, *name, *pair;
+  char **sites, **not_sites, **types;
+  g_variant_iter_init(&each, list);
+  while (g_variant_iter_next(&each, "(bb&s^as^as^as&s&s)", &exception, &invert, &url, &sites, &not_sites, &types, &name, &pair)) {
+    Strip *s = g_new0(Strip, 1);
+    s->exception = exception;
+    s->invert = invert;
+    s->sites = sites;
+    s->not_sites = not_sites;
+    s->types = types;
+    s->name = *name ? g_strdup(name) : NULL;
+    /* A pattern GLib can't read: the filter is left out. */
+    if ((*url && !(s->url = g_regex_new(url, G_REGEX_OPTIMIZE, 0, NULL))) || (*pair && !(s->pair = g_regex_new(pair, G_REGEX_OPTIMIZE, 0, NULL)))) {
+      strip_free(s);
+      continue;
+    }
+    g_ptr_array_add(strips, s);
+  }
+}
+
+/* A host that is `site` or a name under it. */
+static gboolean on_site(const char *host, char **list)
+{
+  size_t length = strlen(host);
+  for (char **site = list; site && *site; site++) {
+    size_t n = strlen(*site);
+    if (!g_ascii_strcasecmp(host, *site) || (length > n && host[length - n - 1] == '.' && !g_ascii_strcasecmp(host + length - n, *site)))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean takes(Strip *s, const char *pair, size_t name_length)
+{
+  gboolean hit = s->name ? strlen(s->name) == name_length && !strncmp(pair, s->name, name_length) : s->pair ? g_regex_match(s->pair, pair, 0, NULL) : TRUE;
+  return s->invert ? !hit : hit;
+}
+
+/* The request's address with the parameters your filters take off it, or NULL for none taken. The
+ * page's site is the document's own for a document, else the page's. */
+static char *stripped(WebKitWebPage *page, const char *uri, SoupMessageHeaders *headers)
+{
+  const char *query = strchr(uri, '?');
+  if (!strips || !query)
+    return NULL;
+  const char *dest = headers ? soup_message_headers_get_one(headers, "Sec-Fetch-Dest") : NULL;
+  dest = dest ? dest : "";
+  gboolean document = !strcmp(dest, "document");
+  GUri *at = g_uri_parse(document ? uri : webkit_web_page_get_uri(page), G_URI_FLAGS_NONE, NULL);
+  char *host = at && g_uri_get_host(at) ? g_ascii_strdown(g_uri_get_host(at), -1) : g_strdup("");
+  g_clear_pointer(&at, g_uri_unref);
+  GPtrArray *apply = NULL;
+  if (!on_site(host, paused)) {
+    for (guint i = 0; i < strips->len; i++) {
+      Strip *s = strips->pdata[i];
+      gboolean typed = s->types && *s->types ? g_strv_contains((const char *const *)s->types, dest) : document || !strcmp(dest, "iframe") || !strcmp(dest, "frame");
+      if (!typed || (s->sites && *s->sites && !on_site(host, s->sites)) || on_site(host, s->not_sites) || (s->url && !g_regex_match(s->url, uri, 0, NULL)))
+        continue;
+      if (!apply)
+        apply = g_ptr_array_new();
+      g_ptr_array_add(apply, s);
+    }
+  }
+  g_free(host);
+  if (!apply)
+    return NULL;
+  size_t end = strcspn(query, "#");
+  char *params = g_strndup(query + 1, end - 1);
+  char **pairs = g_strsplit(params, "&", -1);
+  GString *kept = g_string_new_len(uri, query - uri);
+  gboolean changed = FALSE, first = TRUE;
+  for (char **p = pairs; *p; p++) {
+    size_t name_length = strcspn(*p, "=");
+    gboolean gone = FALSE, spared = FALSE;
+    for (guint i = 0; i < apply->len && !spared; i++) {
+      Strip *s = apply->pdata[i];
+      if (takes(s, *p, name_length))
+        *(s->exception ? &spared : &gone) = TRUE;
+    }
+    if (gone && !spared && **p) {
+      changed = TRUE;
+      continue;
+    }
+    g_string_append_c(kept, first ? '?' : '&');
+    g_string_append(kept, *p);
+    first = FALSE;
+  }
+  g_string_append(kept, query + end);
+  g_strfreev(pairs);
+  g_free(params);
+  g_ptr_array_unref(apply);
+  return g_string_free(kept, !changed);
+}
 /* The pages this process holds now. */
 static guint32 pages;
 
@@ -139,6 +268,12 @@ static gboolean send_request(WebKitWebPage *page, WebKitURIRequest *request, Web
     soup_message_headers_replace(headers, "Sec-GPC", "1");
   else if (headers)
     soup_message_headers_remove(headers, "Sec-GPC");
+  char *clean = stripped(page, uri, headers);
+  if (clean) {
+    webkit_uri_request_set_uri(request, clean);
+    g_free(clean);
+    uri = webkit_uri_request_get_uri(request);
+  }
   if (!watching)
     return FALSE;
   GVariantBuilder list;
@@ -230,10 +365,14 @@ static void page_created(WebKitWebProcessExtension *extension, WebKitWebPage *pa
 
 static void told(GVariant *state)
 {
-  if (!state || !g_variant_is_of_type(state, G_VARIANT_TYPE("(bbba(sub))")))
+  if (!state || !g_variant_is_of_type(state, G_VARIANT_TYPE("(bbba(sub)a(bbsasasasss)as)")))
     return;
   g_clear_pointer(&navigations, g_variant_unref);
-  g_variant_get(state, "(bbb@a(sub))", &watching, &blocking, &gpc, &navigations);
+  g_clear_pointer(&paused, g_strfreev);
+  GVariant *list;
+  g_variant_get(state, "(bbb@a(sub)@a(bbsasasasss)^as)", &watching, &blocking, &gpc, &navigations, &list, &paused);
+  strips_told(list);
+  g_variant_unref(list);
 }
 
 static void message_received(WebKitWebProcessExtension *extension, WebKitUserMessage *message, gpointer data)

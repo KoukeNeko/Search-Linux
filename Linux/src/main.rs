@@ -13,6 +13,8 @@ mod extensions;
 mod extras;
 mod filters;
 mod float;
+mod framerate;
+mod hotkey;
 mod windows;
 mod folders;
 mod fuzzy;
@@ -45,7 +47,7 @@ mod syncing;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -62,8 +64,7 @@ const YOUTUBE: &[&str] = &["*://youtube.com/*", "*://www.youtube.com/*", "*://m.
 
 thread_local! {
     /// Each page's colour along its top, sampled with Show only the site (`sample_top`).
-    static PAGE_COLOURS: RefCell<HashMap<adw::TabPage, (u8, u8, u8)>> = RefCell::default();
-    /// What goes on and off a tab with the block list: the ad-wall fakes in the page's own world on
+    static PAGE_COLOURS: RefCell<HashMap<adw::TabPage, (u8, u8, u8)>> = RefCell::default();    /// What goes on and off a tab with the block list: the ad-wall fakes in the page's own world on
     /// the few sites they list, YouTube's in its frames (`youtube.js` there, `youtube-mute.js` in ours).
     static WITH_SHIELD: [webkit::UserScript; 3] = {
         use webkit::{UserContentInjectedFrames::*, UserScriptInjectionTime::Start};
@@ -102,6 +103,9 @@ struct Tab {
     /// The address whose page changed its icon after loading (extras.rs live_icon): WebKit's own
     /// icon for it no longer replaces that one.
     live_icon: String,
+    /// Its page's frames holding form entries typed and not sent, by drafts.js's id for each: a
+    /// frame's fields are told from the frame, as nothing here can ask one (groups.rs).
+    draft_frames: HashSet<String>,
 }
 
 /// What View › Show Toolbar off moves to the sidebar's top (`show_toolbar`), as Arc's: the page's
@@ -592,6 +596,9 @@ impl Browser {
         glib::timeout_add_seconds_local_once(10, move || b.update_filter_lists(false));
         browser.watch_sleep();
         browser.watch_portal();
+        if browser.settings.borrow().launcher {
+            hotkey::set(app, true);
+        }
         let b = browser.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| b.restyle());
         browser
@@ -620,6 +627,7 @@ fn pages_engine(proxy: &store::Proxy, gpc: bool) -> (webkit::NetworkSession, web
         // Every window a page asks for comes to connect_create, which refuses one with no click before.
         .javascript_can_open_windows_automatically(true)
         .build();
+    framerate::watch(&web_settings);
 
     (network, context, web_settings)
 }
@@ -714,7 +722,7 @@ impl Browser {
         let id = self.next_tab.replace(self.next_tab.get() + 1);
         // A tab opened from a grouped one, a link's or a copy, is in its group (the Mac's opener).
         let group = after.filter(|_| !private).and_then(|p| self.group_of(p)).unwrap_or_default();
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None, live_icon: String::new() });
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None, live_icon: String::new(), draft_frames: Default::default() });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -912,6 +920,18 @@ impl Browser {
             });
             content.add_script(&extras::LIVE_ICON.with(Clone::clone));
         }
+        // A theme-color set or changed, a new page's among them: worn at once in place of the last
+        // page's colour, and the top read again (the Mac's themeColor watch).
+        if view.find_property("theme-color").is_some() {
+            let (b, p) = (Rc::downgrade(self), page.downgrade());
+            view.connect_notify_local(Some("theme-color"), move |view, _| {
+                let (Some(b), Some(p)) = (b.upgrade(), p.upgrade()) else { return };
+                if view.property_value("theme-color").get::<Option<gtk::gdk::RGBA>>().ok().flatten().is_some_and(|c| c.alpha() > 0.0) {
+                    PAGE_COLOURS.with_borrow_mut(|all| all.remove(&p));
+                }
+                b.sample_top(&p);
+            });
+        }
         let (b, p) = (self.clone(), page.clone());
         view.connect_load_changed(move |view, event| {
             b.ext_load_event(&p, view, event);
@@ -944,6 +964,9 @@ impl Browser {
                 // A new page: the block list follows the site it is on.
                 b.tune(&p, None);
                 b.clear_pull_request(&p);
+                if event == webkit::LoadEvent::Committed {
+                    b.tab(&p, |t| t.draft_frames.clear());
+                }
                 if event == webkit::LoadEvent::Started && b.picking.borrow().as_ref() == Some(view) {
                     b.stop_picking();
                 }
@@ -1206,6 +1229,7 @@ impl Browser {
         self.tab(page, |t| {
             t.shielded = false;
             t.device = None;
+            t.draft_frames.clear();
         });
         holder.set_layout_manager(Some(gtk::BinLayout::new()));
         holder.set_child(gtk::Widget::NONE);
@@ -1287,6 +1311,16 @@ impl Browser {
     /// only with Show only the site, the row that wears it; a picture of every page costs.
     fn sample_top(self: &Rc<Self>, page: &adw::TabPage) {
         let Some(view) = self.view(page).filter(|v| v.width() > 8 && self.settings.borrow().site_only_address) else { return };
+        // Until the strip is read, or where it has no one colour, the page's theme-color, as the
+        // Mac's takeColor seeds a tab with none (WebKitGTK 2.50 on; an older one has no such property).
+        let theme = view.find_property("theme-color").and_then(|_| view.property_value("theme-color").get::<Option<gtk::gdk::RGBA>>().ok().flatten()).filter(|c| c.alpha() > 0.0);
+        if let Some(c) = theme.filter(|_| PAGE_COLOURS.with_borrow(|all| !all.contains_key(page))) {
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            PAGE_COLOURS.with_borrow_mut(|all| all.insert(page.clone(), (byte(c.red()), byte(c.green()), byte(c.blue()))));
+            if self.current().as_ref() == Some(page) {
+                self.tint_header();
+            }
+        }
         let (b, p) = (Rc::downgrade(self), page.downgrade());
         view.snapshot(webkit::SnapshotRegion::Visible, webkit::SnapshotOptions::NONE, NO_CANCEL, move |picture| {
             let (Ok(picture), Some(page), Some(b)) = (picture, p.upgrade(), b.upgrade()) else { return };
@@ -1468,7 +1502,10 @@ impl Browser {
     fn prepare_shield(self: &Rc<Self>) {
         // The built-in list, then your own filters and lists.
         let mut all: Vec<serde_json::Value> = serde_json::from_str(&shield::rules()).unwrap_or_default();
-        all.extend(filters::custom(&self.settings.borrow().filter_lists));
+        let custom = filters::custom(&self.settings.borrow().filter_lists);
+        all.extend(filters::convert(&custom));
+        // What content rules can't do, the web process extension does (web_request.c).
+        self.wr_strips(Some(filters::strips(&custom)));
         let rules = serde_json::Value::Array(all).to_string();
         let mut hasher = std::hash::DefaultHasher::new();
         rules.hash(&mut hasher);
@@ -1540,6 +1577,7 @@ impl Browser {
             }
             store::write("settings.json", &*settings);
         }
+        self.wr_strips(None);
         for page in self.pages() {
             self.tune(&page, None);
         }
@@ -1585,6 +1623,12 @@ impl Browser {
         // keys.js.
         if let Some(key) = said["key"].as_str() {
             return self.single_key(page, key);
+        }
+        // drafts.js, from a frame inside the page.
+        if let Some(frame) = said["draftFrame"].as_str() {
+            let frame = frame.to_string();
+            self.tab(page, |t| if said["has"] == true { t.draft_frames.insert(frame) } else { t.draft_frames.remove(&frame) });
+            return;
         }
         // selection.js.
         if let Some(text) = said["selected"].as_str() {

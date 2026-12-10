@@ -61,35 +61,47 @@ impl Browser {
         dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
         dialog.connect_response(Some("clear"), move |_, _| {
-            // The page's own session: a private tab's is its own.
-            let Some(manager) = view.network_session().and_then(|s| s.website_data_manager()) else { return };
-            let types = webkit::WebsiteDataTypes::ALL;
-            let (view, address, site) = (view.clone(), address.clone(), site.clone());
-            manager.clone().fetch(types, NO_CANCEL, move |records| {
-                let gone: Vec<webkit::WebsiteData> = records.unwrap_or_default().into_iter().filter(|r| r.name().is_some_and(|n| includes(&n, &site))).collect();
-                // Reloaded once the data is gone, if the tab still shows the page it was asked over.
-                let done = Box::into_raw(Box::new((view.downgrade(), address)));
-                unsafe extern "C" fn removed(source: *mut glib::gobject_ffi::GObject, result: *mut gtk::gio::ffi::GAsyncResult, data: glib::ffi::gpointer) {
-                    let (view, address) = *Box::from_raw(data as *mut (glib::WeakRef<webkit::WebView>, String));
-                    webkit::ffi::webkit_website_data_manager_remove_finish(source as *mut _, result, std::ptr::null_mut());
-                    if let Some(view) = view.upgrade().filter(|v| v.uri().as_deref() == Some(address.as_str())) {
-                        view.reload_bypass_cache();
-                    }
-                }
-                // Not in webkit6's bindings. WebKit reads the list during the call.
-                unsafe {
-                    let mut list: *mut glib::ffi::GList = std::ptr::null_mut();
-                    for record in &gone {
-                        let record: *mut webkit::ffi::WebKitWebsiteData = record.to_glib_none().0;
-                        list = glib::ffi::g_list_prepend(list, record as glib::ffi::gpointer);
-                    }
-                    webkit::ffi::webkit_website_data_manager_remove(manager.to_glib_none().0, types.into_glib(), list, std::ptr::null_mut(), Some(removed), done as glib::ffi::gpointer);
-                    glib::ffi::g_list_free(list);
+            // Reloaded once the data is gone, if the tab still shows the page it was asked over.
+            let (v, address) = (view.downgrade(), address.clone());
+            remove(&view, &site, webkit::WebsiteDataTypes::ALL, move || {
+                if let Some(view) = v.upgrade().filter(|v| v.uri().as_deref() == Some(address.as_str())) {
+                    view.reload_bypass_cache();
                 }
             });
         });
         dialog.present(Some(&self.window));
     }
+}
+
+/// `types` of `site`'s data removed from the view's own session (a private tab's is its own),
+/// then `done`.
+pub fn remove(view: &webkit::WebView, site: &str, types: webkit::WebsiteDataTypes, done: impl FnOnce() + 'static) {
+    let Some(manager) = view.network_session().and_then(|s| s.website_data_manager()) else { return done() };
+    let site = site.to_string();
+    manager.clone().fetch(types, NO_CANCEL, move |records| {
+        let gone: Vec<webkit::WebsiteData> = records.unwrap_or_default().into_iter().filter(|r| r.name().is_some_and(|n| includes(&n, &site))).collect();
+        // WebKit refuses an empty list and never answers.
+        if gone.is_empty() {
+            return done();
+        }
+        type Done = Box<dyn FnOnce()>;
+        let done = Box::into_raw(Box::new(Box::new(done) as Done));
+        unsafe extern "C" fn removed(source: *mut glib::gobject_ffi::GObject, result: *mut gtk::gio::ffi::GAsyncResult, data: glib::ffi::gpointer) {
+            let done = *Box::from_raw(data as *mut Done);
+            webkit::ffi::webkit_website_data_manager_remove_finish(source as *mut _, result, std::ptr::null_mut());
+            done();
+        }
+        // Not in webkit6's bindings. WebKit reads the list during the call.
+        unsafe {
+            let mut list: *mut glib::ffi::GList = std::ptr::null_mut();
+            for record in &gone {
+                let record: *mut webkit::ffi::WebKitWebsiteData = record.to_glib_none().0;
+                list = glib::ffi::g_list_prepend(list, record as glib::ffi::gpointer);
+            }
+            webkit::ffi::webkit_website_data_manager_remove(manager.to_glib_none().0, types.into_glib(), list, std::ptr::null_mut(), Some(removed), done as glib::ffi::gpointer);
+            glib::ffi::g_list_free(list);
+        }
+    });
 }
 
 #[cfg(test)]

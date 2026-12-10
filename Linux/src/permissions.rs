@@ -358,7 +358,12 @@ impl Browser {
             .collect();
         for e in self.exts.borrow().iter() {
             let own = e.background.iter().chain(e.offscreen.iter()).cloned().chain(e.pages.iter().filter_map(|w| w.upgrade()));
-            all.extend(own.filter(|v| v.display_capture_state() != Capture::None && !all.iter().any(|(s, _)| s == v)).map(|v| (v, e.name.clone())).collect::<Vec<_>>());
+            // The offscreen document is among its pages too: once each.
+            for v in own {
+                if v.display_capture_state() != Capture::None && !all.iter().any(|(s, _)| *s == v) {
+                    all.push((v, e.name.clone()));
+                }
+            }
         }
         all
     }

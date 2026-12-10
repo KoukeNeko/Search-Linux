@@ -444,6 +444,7 @@ impl Browser {
             }
         }
         settings.set_user_agent(Some(agent));
+        crate::framerate::watch(&settings);
         settings
     }
 
