@@ -88,6 +88,9 @@
   const event = (name) => events.get(name) || new Event(name);
   // webRequest listeners' extraInfoSpec, for onAuthRequired's "blocking" or "asyncBlocking".
   const authSpecs = new WeakMap();
+  // The other webRequest listeners, by an id Search is told with their filters and options
+  // (extensions/web_request.rs), which names the ones a request is for.
+  const requestListeners = new Map();
 
   // ---- An extension's own fetch to a site it may reach goes through Search, which sends the
   // site's cookies with it as Chrome does (WebKit counts it cross-site). Search answers "pass"
@@ -270,9 +273,30 @@
           return JSON.stringify({ error: String(error?.message || error) });
         }
       }
-      default:
-        event(m.event).emit(m.args || []);
-        return JSON.stringify({ none: true });
+      default: {
+        if (!m.to) {
+          event(m.event).emit(m.args || []);
+          return JSON.stringify({ none: true });
+        }
+        // A request, for the webRequest listeners whose filters take it; what the blocking ones
+        // answer, together: a cancel wins, then the first redirect, then the last headers.
+        const together = {};
+        for (const id of m.to) {
+          const l = requestListeners.get(id);
+          if (!l) continue;
+          try {
+            let said = l.listener(structuredClone(m.args[0]));
+            if (!l.spec.includes("blocking")) continue;
+            said = await said;
+            if (said?.cancel) together.cancel = true;
+            if (said?.redirectUrl && !together.redirectUrl) together.redirectUrl = String(said.redirectUrl);
+            if (Array.isArray(said?.requestHeaders)) together.requestHeaders = said.requestHeaders.map((h) => ({ name: String(h.name), value: String(h.value ?? "") }));
+          } catch (error) {
+            console.error(`webRequest.${l.name}:`, error);
+          }
+        }
+        return JSON.stringify(Object.keys(together).length ? { value: together } : { none: true });
+      }
     }
   };
 
@@ -574,13 +598,25 @@
       ResourceType: { MAIN_FRAME: "main_frame", SUB_FRAME: "sub_frame", STYLESHEET: "stylesheet", SCRIPT: "script", IMAGE: "image", FONT: "font", OBJECT: "object", XMLHTTPREQUEST: "xmlhttprequest", PING: "ping", CSP_REPORT: "csp_report", MEDIA: "media", WEBSOCKET: "websocket", WEBTRANSPORT: "webtransport", WEBBUNDLE: "webbundle", OTHER: "other" },
       RuleActionType: { BLOCK: "block", REDIRECT: "redirect", ALLOW: "allow", UPGRADE_SCHEME: "upgradeScheme", MODIFY_HEADERS: "modifyHeaders", ALLOW_ALL_REQUESTS: "allowAllRequests" },
     };
-    // Search can't hold a request in flight: these never fire, so nothing waits on them, but for
+    // A tab's requests, told by Search to the listeners whose filters take them (requestListeners);
     // onAuthRequired, asked when a site or a proxy an extension set wants a password (see __searchExtDeliver).
+    let requestListenerId = 0;
+    const sayListeners = () =>
+      send("webRequest.listen", [[...requestListeners].map(([id, l]) => ({ id, event: l.name, urls: l.filter.urls || [], types: l.filter.types ?? null, tabId: l.filter.tabId ?? null, windowId: l.filter.windowId ?? null, spec: l.spec }))]).catch(() => {});
     const webRequestEvent = (name) => {
       const e = event(`webRequest.${name}`);
       e.addListener = (listener, filter, spec) => {
         authSpecs.set(listener, spec || []);
+        if (typeof listener !== "function" || e.hasListener(listener)) return;
         Event.prototype.addListener.call(e, listener);
+        if (name === "onAuthRequired") return;
+        requestListeners.set(++requestListenerId, { name, listener, filter: filter || {}, spec: Array.isArray(spec) ? spec : [] });
+        sayListeners();
+      };
+      e.removeListener = (listener) => {
+        Event.prototype.removeListener.call(e, listener);
+        for (const [id, l] of requestListeners) if (l.name === name && l.listener === listener) requestListeners.delete(id);
+        sayListeners();
       };
       return e;
     };

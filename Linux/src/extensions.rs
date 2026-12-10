@@ -7,10 +7,9 @@
 //! `ExtensionShims.swift` filling in what WebKit lacks.
 //!
 //! What Search can't do, an extension is told by a rejected call or an event that never
-//! fires, never by a missing namespace: blocking web requests in flight (webRequest's
-//! events never fire; declarativeNetRequest's block, allow and upgrade rules do work, as
-//! WebKit content blockers), messages to a content script in a frame other than the top
-//! one, and the debugger.
+//! fires, never by a missing namespace: messages to a content script in a frame other than
+//! the top one, and the debugger. webRequest's events come through a web process extension
+//! (extensions/web_request.rs).
 
 use super::*;
 use crate::crx;
@@ -19,6 +18,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
 pub mod devtools;
+pub mod web_request;
 
 pub const SCHEME: &str = "chrome-extension";
 const API: &str = include_str!("ext_api.js");
@@ -862,6 +862,7 @@ impl Browser {
 
     fn ext_stop(self: &Rc<Self>, id: &str) {
         crate::proxy::extension_clear(id);
+        self.wr_forget(id);
         let old_filter = self.ext(id, |e| {
             e.background = None;
             e.offscreen = None;
@@ -2333,6 +2334,10 @@ impl Browser {
             "management.uninstallSelf" => {
                 let (b, ext_id) = (self.clone(), id.to_string());
                 glib::idle_add_local_once(move || b.ext_remove(&ext_id));
+                reply(Ok(Value::Null));
+            }
+            "webRequest.listen" => {
+                self.wr_listen(id, self.view_of_ctx(id, &ctx).map(|v| v.0), &arg(0));
                 reply(Ok(Value::Null));
             }
             "webNavigation.getFrame" | "webNavigation.getAllFrames" => {

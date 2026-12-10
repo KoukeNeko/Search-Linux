@@ -518,6 +518,8 @@ fn pages_engine(proxy: &store::Proxy) -> (webkit::NetworkSession, webkit::WebCon
         first.set_cache_model(webkit::CacheModel::DocumentBrowser);
     }
     let context = webkit::WebContext::new();
+    // chrome.webRequest's web process extension, there before the first page's process starts.
+    extensions::web_request::install(&context);
     // Calls want the camera, the microphone and WebRTC, each asked of you first (permissions.rs);
     // a test build has WebKit's stand-in devices, a machine without them having none.
     let web_settings = webkit::Settings::builder().enable_developer_extras(true).enable_back_forward_navigation_gestures(true).enable_media_stream(true).enable_webrtc(true).enable_mock_capture_devices(cfg!(debug_assertions))
@@ -698,6 +700,13 @@ impl Browser {
         });
         let b = self.clone();
         view.connect_authenticate(move |view, request| b.ext_auth(view, request));
+        // webRequest: extensions never see a private tab's requests.
+        if !private {
+            let b = self.clone();
+            view.connect_user_message_received(move |view, message| b.wr_request(view, message));
+            let (b, p) = (self.clone(), page.clone());
+            view.connect_resource_load_started(move |_, resource, request| b.wr_resource(&p, resource, request));
+        }
         let (b, p) = (self.clone(), page.downgrade());
         view.connect_permission_request(move |view, request| p.upgrade().is_some_and(|p| b.permission(view, request, &p, private)));
         self.watch_capture(&view, page);
