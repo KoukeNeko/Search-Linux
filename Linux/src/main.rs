@@ -1051,7 +1051,7 @@ impl Browser {
                 // An address for another app is never WebKit's to load: the desktop's (the Mac's handOff).
                 if let Some(uri) = action.request().and_then(|r| r.uri()).filter(|u| !extras::web_scheme(u)) {
                     decision.ignore();
-                    b.hand_off(&p, view, &uri, link);
+                    b.hand_off(&p, view, &uri, link, private);
                     return true;
                 }
                 // Shift-click: a peek at the link, over the page.

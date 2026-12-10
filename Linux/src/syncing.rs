@@ -169,15 +169,31 @@ fn give_ids(marks: &mut [store::Bookmark]) -> bool {
     gave
 }
 
+/// An item of the build before ids: keyed by its address, with no "url" in it.
+fn old_mark(key: &str, value: &str) -> bool {
+    key.strip_prefix("bm:").is_some_and(|url| url.contains(':')) && serde_json::from_str::<Value>(value).is_ok_and(|v| v.get("url").is_none())
+}
+
 /// The bookmarks the merged items say there are: this computer's order for the ones it has, the
-/// new ones after. An item of the build before ids (keyed by address, with no "url") is none.
+/// new ones after. An item of the build before ids is the bookmark at its address, taken in when
+/// none has that address and given an id as here (the next pass deletes the old item); one an
+/// old build wrote under an id, without "url", keeps the address this computer has for it.
 fn merged_marks(live: &BTreeMap<String, String>, local: &[store::Bookmark]) -> Vec<store::Bookmark> {
     let mark = |id: &str| -> Option<store::Bookmark> {
         let v: Value = serde_json::from_str(live.get(&format!("bm:{id}"))?).ok()?;
-        Some(store::Bookmark { id: id.into(), url: v["url"].as_str()?.into(), title: v["title"].as_str()?.into(), folder: v["folder"].as_str().unwrap_or("").into() })
+        let url = v["url"].as_str().map(String::from).or_else(|| local.iter().find(|m| m.id == id).map(|m| m.url.clone()))?;
+        Some(store::Bookmark { id: id.into(), url, title: v["title"].as_str()?.into(), folder: v["folder"].as_str().unwrap_or("").into() })
     };
-    let ids: Vec<String> = live.keys().filter_map(|k| k.strip_prefix("bm:")).map(String::from).collect();
-    ordered(&ids, &[], &local.iter().map(|m| m.id.clone()).collect::<Vec<_>>()).iter().filter_map(|id| mark(id)).collect()
+    let ids: Vec<String> = live.iter().filter(|(k, v)| !old_mark(k, v)).filter_map(|(k, _)| k.strip_prefix("bm:")).map(String::from).collect();
+    let mut list: Vec<store::Bookmark> = ordered(&ids, &[], &local.iter().map(|m| m.id.clone()).collect::<Vec<_>>()).iter().filter_map(|id| mark(id)).collect();
+    for (key, value) in live.iter().filter(|(k, v)| old_mark(k, v)) {
+        let (Some(url), Ok(v)) = (key.strip_prefix("bm:"), serde_json::from_str::<Value>(value)) else { continue };
+        if let (false, Some(title)) = (list.iter().any(|m| m.url == url), v["title"].as_str()) {
+            list.push(store::Bookmark { id: String::new(), url: url.into(), title: title.into(), folder: v["folder"].as_str().unwrap_or("").into() });
+        }
+    }
+    give_ids(&mut list);
+    list
 }
 
 /// A space's pins as the merged items say: (home, folder), in order.
@@ -469,8 +485,9 @@ impl Browser {
         let live = live(&merged);
         if live != current {
             self.sync_apply(&live, &current);
-            // What applying it wrote is no change of this computer's.
-            DIRTY.set(false);
+            // What applying it wrote is no change of this computer's; old items taken in are
+            // deleted by the next pass, at the next tick.
+            DIRTY.set(live.iter().any(|(k, v)| old_mark(k, v)));
         }
         if base.as_ref() != Some(&merged) || !mine.exists() {
             let file = File { format: FORMAT, device, name: Some(glib::host_name().to_string()), scope, written: now, items: merged.clone() };
@@ -593,8 +610,47 @@ mod tests {
         let merged = live(&pass(&current, None, &[], "A", 100.0));
         let back = merged_marks(&merged, &marks);
         assert_eq!(back.iter().map(|m| (m.title.as_str(), m.folder.as_str(), m.id.as_str())).collect::<Vec<_>>(), marks.iter().map(|m| (m.title.as_str(), m.folder.as_str(), m.id.as_str())).collect::<Vec<_>>());
-        // The build before ids keyed them by address: such an item is no bookmark here.
-        assert!(merged_marks(&items(&[("bm:https://a/", r#"{"title":"Old"}"#)]), &[]).is_empty());
+        // The build before ids keyed them by address: such an item is the bookmark at it.
+        let old = merged_marks(&items(&[("bm:https://a/", r#"{"title":"Old"}"#)]), &[]);
+        assert_eq!(old.iter().map(|m| (m.url.as_str(), m.title.as_str(), m.id.is_empty())).collect::<Vec<_>>(), [("https://a/", "Old", false)]);
+    }
+
+    #[test]
+    fn old_items_migrate() {
+        let mark = |title: &str, url: &str, folder: &str| store::Bookmark { id: String::new(), title: title.into(), url: url.into(), folder: folder.into() };
+        let now = |marks: &[store::Bookmark]| -> BTreeMap<String, String> { marks.iter().map(|m| (format!("bm:{}", m.id), json!({"title": m.title, "url": m.url, "folder": m.folder}).to_string())).collect() };
+        let olds = |list: &[(&str, &str, &str)], t: f64, d: &str| -> Map { list.iter().map(|(url, title, folder)| (format!("bm:{url}"), e(Some(&json!({"title": title, "folder": folder}).to_string()), t, d))).collect() };
+        let shown = |marks: &[store::Bookmark]| marks.iter().map(|m| (m.url.clone(), m.title.clone(), m.folder.clone())).collect::<Vec<_>>();
+        let old_left = |map: &Map| map.iter().filter(|(k, e)| e.v.as_ref().is_some_and(|v| old_mark(k, v))).count();
+
+        // This computer synced with the build before: its base holds its bookmarks by address.
+        let mut local = vec![mark("A", "https://a/", ""), mark("B", "https://b/", "Work")];
+        give_ids(&mut local);
+        let base = olds(&[("https://a/", "A", ""), ("https://b/", "B", "Work")], 10.0, "A");
+        let first = pass(&now(&local), Some(&base), &[], "A", 100.0);
+        assert_eq!(old_left(&first), 0, "one pass deletes the old items");
+        assert_eq!(shown(&merged_marks(&live(&first), &local)), shown(&local));
+
+        // A computer still on the build before: its file, written before that pass, with A and a new C.
+        let peer = olds(&[("https://a/", "A", ""), ("https://c/", "C", "")], 50.0, "B");
+        let second = pass(&now(&local), Some(&first), std::slice::from_ref(&peer), "A", 110.0);
+        let taken = merged_marks(&live(&second), &local);
+        assert_eq!(shown(&taken), [("https://a/".into(), "A".into(), "".into()), ("https://b/".into(), "B".into(), "Work".into()), ("https://c/".into(), "C".into(), "".into())]);
+        // The next pass keeps C by its id and deletes the old item; the peer's file again changes nothing.
+        let third = pass(&now(&taken), Some(&second), std::slice::from_ref(&peer), "A", 120.0);
+        assert_eq!(old_left(&third), 0);
+        assert_eq!(shown(&merged_marks(&live(&third), &taken)), shown(&taken));
+
+        // Renamed there later: still one bookmark at that address, not two.
+        let renamed = olds(&[("https://a/", "A renamed", "")], 200.0, "B");
+        let fourth = pass(&now(&taken), Some(&third), &[renamed], "A", 210.0);
+        assert_eq!(merged_marks(&live(&fourth), &taken).iter().filter(|m| m.url == "https://a/").count(), 1);
+
+        // An old build writes an id it read back as an address, without "url": the bookmark keeps its own.
+        let id = taken[0].id.clone();
+        let echoed: Map = [(format!("bm:{id}"), e(Some(r#"{"title":"A","folder":""}"#), 300.0, "B"))].into();
+        let fifth = pass(&now(&taken), Some(&third), &[echoed], "A", 310.0);
+        assert_eq!(shown(&merged_marks(&live(&fifth), &taken)), shown(&taken));
     }
 
     #[test]

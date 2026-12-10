@@ -74,6 +74,19 @@ fn loopback(host: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) && parts[0] == "127"
 }
 
+/// https, or this computer (the Mac's AppSites.secure): the pages Always allow is offered on.
+fn secure(uri: &str) -> bool {
+    let Ok(parsed) = glib::Uri::parse(uri, glib::UriFlags::NONE) else { return false };
+    match parsed.scheme().to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => parsed.host().is_some_and(|h| loopback(&h.to_lowercase())),
+        _ => false,
+    }
+}
+
+/// What an Always allow to open an app is kept as, after the site: this and the app's desktop id.
+const APP: &str = "app:";
+
 #[test]
 fn loopback_hosts() {
     assert!(loopback("localhost") && loopback("127.0.0.1") && loopback("127.1.2.3") && loopback("::1"));
@@ -86,6 +99,9 @@ fn site_questions() {
     assert_eq!(origin("http://127.0.0.1:8771/perm.html").as_deref(), Some("http://127.0.0.1:8771"));
     assert_eq!(origin("about:blank"), None);
     assert_eq!(question("meet.example.org", "camera and microphone"), "meet.example.org wants to use your camera and microphone");
+    // Always allow to open an app: on https and this computer only.
+    assert!(secure("https://zoom.us/j/1") && secure("http://127.0.0.1:8897/a") && secure("http://localhost/"));
+    assert!(!secure("http://zoom.us/j/1") && !secure("file:///tmp/a.html") && !secure("about:blank"));
 }
 
 /// Forgets a closed tab's row.
@@ -197,8 +213,10 @@ impl Browser {
     /// An address for another app — a meeting, a call, an app's own link (the Mac's handOff): the
     /// desktop's app for it opens once you have said so, a mail or phone link just clicked at once,
     /// as it is exactly what it says. No app for it, nothing happens, as on the Mac.
-    /// shortcut: WebKitGTK names no asking frame, so a frame of another site asking without a click is asked about too, one question a tab at a time; when it names one.
-    pub fn hand_off(self: &Rc<Self>, page: &adw::TabPage, view: &webkit::WebView, uri: &str, clicked: bool) {
+    /// Always allow (the Mac's AppSites): kept for the page's site and the app, never from a
+    /// private tab, and Settings › Privacy › Site permissions forgets it.
+    /// shortcut: WebKitGTK names no asking frame, so a frame of another site asking without a click is asked about too, one question a tab at a time, and rides the page's Always allow; when it names one.
+    pub fn hand_off(self: &Rc<Self>, page: &adw::TabPage, view: &webkit::WebView, uri: &str, clicked: bool, private: bool) {
         let Some(scheme) = glib::Uri::peek_scheme(uri) else { return };
         let Some(app) = gtk::gio::AppInfo::default_for_uri_scheme(&scheme) else {
             eprintln!("search: no app for {scheme}: links");
@@ -213,6 +231,12 @@ impl Browser {
                 }
             }
         };
+        // The pair Always allow keeps: the page's site, on https or this computer, and the app's id.
+        let site = view.uri().filter(|u| !private && secure(u)).and_then(|u| crate::site_data::site(&u));
+        let kept = site.clone().zip(app.id()).map(|(site, id)| (site, format!("{APP}{id}")));
+        if kept.as_ref().is_some_and(|(site, kind)| self.site_choice(site, kind) == Some(true)) {
+            return open();
+        }
         if clicked && (scheme == "mailto" || scheme == "tel") {
             return open();
         }
@@ -224,10 +248,19 @@ impl Browser {
         let dialog = adw::AlertDialog::builder().heading(format!("Open “{name}”?")).body(format!("{host} wants to open {name}.")).close_response("cancel").default_response("open").build();
         dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
         dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
-        let p = page.clone();
+        // Unticked each time, as the Mac's: a yes for this link is not a yes for every one after.
+        let always = kept.as_ref().map(|(site, _)| gtk::CheckButton::with_label(&format!("Always allow {site} to open {name}")));
+        if let Some(always) = &always {
+            dialog.set_extra_child(Some(always));
+        }
+        let (b, p) = (self.clone(), page.clone());
         dialog.connect_response(None, move |_, answer| {
             HANDING.with_borrow_mut(|h| h.remove(&p));
             if answer == "open" {
+                if let (Some((site, kind)), true) = (&kept, always.as_ref().is_some_and(|a| a.is_active())) {
+                    b.set_site_choice(site, kind, Some(true));
+                    b.save_settings();
+                }
                 open();
             }
         });
@@ -275,7 +308,12 @@ impl Browser {
             |b| {
                 b.settings.borrow().site_choices.iter().map(|(key, allowed)| {
                     let (site, kind) = key.split_once(' ').unwrap_or((key, ""));
-                    Item { title: site.to_string(), subtitle: format!("{}: {}", kind, if *allowed { "allowed" } else { "not allowed" }), key: key.clone() }
+                    let subtitle = match kind.strip_prefix(APP) {
+                        // The app's name as the desktop shows it; its id when it isn't here any more.
+                        Some(id) => format!("Opens {} without asking", gtk::gio::AppInfo::all().iter().find(|a| a.id().as_deref() == Some(id)).map_or_else(|| id.to_string(), |a| a.display_name().to_string())),
+                        None => format!("{}: {}", kind, if *allowed { "allowed" } else { "not allowed" }),
+                    };
+                    Item { title: site.to_string(), subtitle, key: key.clone() }
                 }).collect()
             },
             |_, _| {},

@@ -268,7 +268,8 @@ impl Browser {
             return;
         }
         use soup::prelude::*;
-        // shortcut: a session of its own sends no cookies; an icon behind a sign-in stays the old one.
+        // No cookies, as the Mac's Favicons.download fetches an IconRelay change in an ephemeral
+        // URLSession: an icon behind a sign-in stays the one WebKit gave, there as here.
         let session = crate::proxy::session();
         session.set_timeout(15);
         let Ok(message) = soup::Message::new("GET", href) else { return };

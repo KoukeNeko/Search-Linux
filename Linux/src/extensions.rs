@@ -366,10 +366,20 @@ fn href_regex(pattern: &str) -> Option<String> {
     Some(format!("^{scheme}://{host}{port}/{}$", lit(path)))
 }
 
+/// Whether `list` names a port WebKit can't check, so what it brings checks it (`guarded`).
+fn ported(list: &[String]) -> bool {
+    list.iter().any(|p| without_port(p).is_some()) && list.iter().all(|p| webkit_pattern(p).is_some())
+}
+
+/// A content script's stylesheet as a script, for a page `guarded` lets it on.
+fn sheet_script(css: &str) -> String {
+    format!("{{ const sheet = new CSSStyleSheet(); sheet.replaceSync({}); document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]; }}", json!(css))
+}
+
 /// A script for the pages of `list`, which WebKit was given without their ports: run only where
 /// the page's address, port and all, is one of them. As it was when no pattern names a port.
 fn guarded(source: &str, list: &[String]) -> String {
-    if !list.iter().any(|p| without_port(p).is_some()) || list.iter().any(|p| webkit_pattern(p).is_none()) {
+    if !ported(list) {
         return source.to_string();
     }
     let regexes: Vec<String> = list.iter().filter_map(|p| href_regex(p)).collect();
@@ -1125,17 +1135,23 @@ impl Browser {
             }
             for script in &scripts {
                 let ext_id = id.clone();
+                let matches = strings(&script["matches"]);
+                let allow = patterns(&matches);
+                let block = excluded(&script["exclude_matches"]);
+                let frames = if script["all_frames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
+                let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+                let block: Vec<&str> = block.iter().map(String::as_str).collect();
+                // Its stylesheet, for a port alone, put on by the same check (WebKit's sheets for the rest, ext_styles).
+                let css: String = strings(&script["css"]).iter().filter_map(|path| self.ext(&ext_id, |e| e.read(path)).flatten()).collect::<Vec<_>>().join("\n");
+                if ported(&matches) && !css.is_empty() {
+                    content.add_script(&webkit::UserScript::for_world(&guarded(&sheet_script(&css), &matches), frames, webkit::UserScriptInjectionTime::Start, &world, &allow, &block));
+                }
                 let source: String = strings(&script["js"]).iter().filter_map(|path| self.ext(&ext_id, |e| e.read(path)).flatten().map(|code| format!("{code}\n;\n"))).collect();
                 if source.is_empty() {
                     continue;
                 }
-                let source = guarded(&source, &strings(&script["matches"]));
-                let allow = patterns(&strings(&script["matches"]));
-                let block = excluded(&script["exclude_matches"]);
-                let frames = if script["all_frames"] == true { webkit::UserContentInjectedFrames::AllFrames } else { webkit::UserContentInjectedFrames::TopFrame };
+                let source = guarded(&source, &matches);
                 let time = if script["run_at"] == "document_start" { webkit::UserScriptInjectionTime::Start } else { webkit::UserScriptInjectionTime::End };
-                let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
-                let block: Vec<&str> = block.iter().map(String::as_str).collect();
                 let user = if script["world"] == "MAIN" {
                     webkit::UserScript::new(&source, frames, time, &allow, &block)
                 } else {
@@ -1167,8 +1183,8 @@ impl Browser {
         }
     }
 
-    /// The stylesheets content scripts bring, added with the hidden elements' own.
-    /// shortcut: a pattern with a port gives its sheet to every port of that host, as a sheet can't check the page's address; when one minds.
+    /// The stylesheets content scripts bring, added with the hidden elements' own; one for a port
+    /// alone is put on by a script instead (ext_attach), as a sheet can't check the page's port.
     pub fn ext_styles(&self, content: &webkit::UserContentManager) {
         let sheets: Vec<(String, Vec<String>, Vec<String>, bool)> = self
             .exts
@@ -1178,6 +1194,7 @@ impl Browser {
             .flat_map(|e| {
                 e.content_scripts()
                     .into_iter()
+                    .filter(|script| !ported(&strings(&script["matches"])))
                     .filter_map(|script| {
                         let css: String = strings(&script["css"]).iter().filter_map(|path| e.read(path)).collect::<Vec<_>>().join("\n");
                         (!css.is_empty()).then(|| (css, patterns(&strings(&script["matches"])), excluded(&script["exclude_matches"]), script["all_frames"] == true))
@@ -3249,8 +3266,13 @@ impl Browser {
     // ---- The toolbar: pinned extensions beside the puzzle, the puzzle's list, popups
 
     pub fn ext_toolbar(self: &Rc<Self>) {
-        while let Some(child) = self.ext_box.first_child() {
-            self.ext_box.remove(&child);
+        // An open popup stays: it is the row's (ext_popup).
+        let mut child = self.ext_box.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if !c.is::<gtk::Popover>() {
+                self.ext_box.remove(&c);
+            }
         }
         let list: Vec<(String, String, Option<gdk::Texture>, String, bool, bool)> = self
             .exts
@@ -3296,7 +3318,9 @@ impl Browser {
             let (b, ext_id) = (self.clone(), id.clone());
             row.connect_activated(move |_| {
                 b.ext_puzzle.popdown();
-                b.ext_click(&ext_id, None);
+                // Once the list has gone: a popover opened while it closes was never shown.
+                let (b, ext_id) = (b.clone(), ext_id.clone());
+                glib::idle_add_local_once(move || b.ext_click(&ext_id, None));
             });
             rows.append(&row);
         }
@@ -3423,7 +3447,12 @@ impl Browser {
         let view = self.ext_view(id, "popup");
         view.set_size_request(25, 25);
         let popover = gtk::Popover::builder().child(&view).has_arrow(true).build();
-        popover.set_parent(&anchor);
+        // The toolbar row's, pointing at the button: the buttons are made again when a badge or a
+        // title changes, often from the popup itself, and a popover on one went with it.
+        popover.set_parent(&self.ext_box);
+        if let Some(at) = anchor.compute_bounds(&self.ext_box) {
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, at.width() as i32, at.height() as i32)));
+        }
         let w = view.downgrade();
         popover.connect_closed(move |p| {
             if let Some(view) = w.upgrade() {
@@ -3869,6 +3898,9 @@ mod tests {
         // No port named, or every page: as before.
         assert_eq!(guarded("go()", &["https://example.com/*".to_string()]), "go()");
         assert_eq!(guarded("go()", &["<all_urls>".to_string(), "http://h:1/*".to_string()]), "go()");
+        // A sheet for a port is the script's to put on; one for none, WebKit's.
+        assert!(ported(&list) && !ported(&["https://example.com/*".to_string()]));
+        assert!(sheet_script("h1{color:\"red\"}").contains(r#"replaceSync("h1{color:\"red\"}")"#));
     }
 
     #[test]
