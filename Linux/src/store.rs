@@ -236,6 +236,9 @@ pub struct Settings {
     pub custom_engine: String,
     pub tabs_on_top: bool,
     pub folded: bool,
+    /// View › Show Toolbar off (the Mac's 93f71d90, as Arc's): the address and the page's buttons
+    /// at the sidebar's top, the page the window's whole height. With the tabs down the side only.
+    pub hide_toolbar: bool,
     /// The sidebar as icons only, the titles as tooltips (the Mac's SideIcons).
     pub tabs_icons: bool,
     /// A tab's memory in place of its title while the pointer rests on it (the Mac's Show Tab
@@ -402,6 +405,7 @@ impl Default for Settings {
             custom_engine: String::new(),
             tabs_on_top: false,
             folded: false,
+            hide_toolbar: false,
             tabs_icons: false,
             tab_memory: false,
             shield_paused: vec![],

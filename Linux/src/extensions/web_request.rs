@@ -332,6 +332,8 @@ impl Browser {
             redirect["statusLine"] = json!(format!("HTTP/1.1 {status}"));
             redirect["fromCache"] = json!(false);
             self.wr_fire("onBeforeRedirect", &redirect, |_| {});
+            redirect["requestHeaders"] = header_list(&headers);
+            self.devtools_redirected(tab, &redirect);
         } else {
             // With the headers it is sent with, for DevTools' HAR; the response's events leave them out.
             let mut said = details.clone();
@@ -352,6 +354,8 @@ impl Browser {
                 redirect["statusLine"] = json!("HTTP/1.1 307 Internal Redirect");
                 redirect["fromCache"] = json!(false);
                 b.wr_fire("onBeforeRedirect", &redirect, |_| {});
+                redirect["requestHeaders"] = header_list(&headers);
+                b.devtools_redirected(tab, &redirect);
                 IDS.with_borrow_mut(|ids| ids.insert((tab, to.to_string()), id));
                 return reply(false, to, None);
             }
@@ -416,6 +420,12 @@ impl Browser {
                 d["statusCode"] = json!(response.status_code());
                 d["statusLine"] = json!(format!("HTTP/1.1 {}", response.status_code()));
                 d["responseHeaders"] = response_headers(&response);
+            } else if error.is_none() && events.contains(&"onCompleted") {
+                // WebKit gives no response for a request an extension sent elsewhere when the page
+                // loads again, its answer coming from the cache: loaded, as Chrome says a cached one.
+                d["statusCode"] = json!(200);
+                d["statusLine"] = json!("HTTP/1.1 200 OK");
+                d["fromCache"] = json!(true);
             }
             if let Some(error) = error {
                 let blocked = BLOCKED.with_borrow_mut(|all| all.remove(d["requestId"].as_str().unwrap_or("")));

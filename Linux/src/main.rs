@@ -101,6 +101,20 @@ struct Tab {
     device: Option<devices::Emu>,
 }
 
+/// What View › Show Toolbar off moves to the sidebar's top (`show_toolbar`), as Arc's: the page's
+/// buttons and the window's in the sidebar's header bar, the address under it, the space at its foot.
+struct SideTop {
+    header: adw::HeaderBar,
+    buttons: gtk::Box,
+    window_buttons: gtk::Box,
+    field_row: gtk::Box,
+    /// The field and what goes before it, and the clamp it sits in above the page.
+    field_line: gtk::Box,
+    clamp: adw::Clamp,
+    foot: gtk::Box,
+    edge: gtk::Box,
+}
+
 /// A line in a panel: what it says, and what it stands for.
 struct Item {
     title: String,
@@ -191,6 +205,7 @@ struct Browser {
     /// row above the page it tints with the page's own colour, and whether the field is typed in.
     copy_link: gtk::Button,
     header: adw::HeaderBar,
+    side_top: SideTop,
     field_focus: gtk::EventControllerFocus,
     suggest_gen: Cell<u32>,
     /// "Wi-Fi sign-in required" (extras.rs).
@@ -278,7 +293,7 @@ impl Browser {
         for (id, name, _) in address::ENGINES {
             engines.append(Some(name), Some(&format!("win.engine::{id}")));
         }
-        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold")]);
+        let view_menu = menu_of(&[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Show Toolbar", "win.toolbar")]);
         view_menu.append_submenu(Some("Search Engine"), &engines);
         menu.append_section(None, &view_menu);
         menu.append_section(None, &menu_of(&[("Split View", "win.split"), ("Split Above and Below", "win.split-stack"), ("Extensions…", "win.extensions"), ("Capture…", "win.capture"), ("Print…", "win.print"), ("Web Inspector", "win.inspector"), ("Device Toolbar", "win.device-toolbar"), ("Recorder", "win.recorder"), ("Lighthouse", "win.lighthouse"), ("Extension DevTools", "win.extension-devtools")]));
@@ -325,11 +340,20 @@ impl Browser {
         field_line.append(&field);
         let field_focus = gtk::EventControllerFocus::new();
         field.add_controller(field_focus.clone());
-        header.set_title_widget(Some(&adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field_line).build()));
+        let clamp = adw::Clamp::builder().maximum_size(720).hexpand(true).child(&field_line).build();
+        header.set_title_widget(Some(&clamp));
+        // With Show Toolbar off, the sidebar's top has the page's buttons and the window's (`show_toolbar`).
+        let side_buttons = gtk::Box::builder().visible(false).build();
+        for (icon, tip, action) in [("sidebar-show-symbolic", "Hide Sidebar", "win.fold"), ("go-previous-symbolic", "Back", "win.back"), ("go-next-symbolic", "Forward", "win.forward"), ("view-refresh-symbolic", "Reload Page", "win.reload")] {
+            side_buttons.append(&icon_button(icon, tip, action));
+        }
+        let window_buttons = gtk::Box::builder().visible(false).build();
         // Where the desktop has a menu bar of its own, the menus are there and not in the window.
         if !global_menu_bar() {
             header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Main Menu").primary(true).menu_model(&menu).build());
+            window_buttons.append(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Main Menu").menu_model(&menu).build());
         }
+        window_buttons.append(&gtk::WindowControls::new(gtk::PackType::End));
         // Extensions pinned to the toolbar, then the puzzle with all of them.
         let ext_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let ext_puzzle = gtk::MenuButton::builder().icon_name("application-x-addon-symbolic").tooltip_text("Extensions").build();
@@ -390,7 +414,9 @@ impl Browser {
         // Tabs down the left.
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["navigation-sidebar"]).build();
         let side_header = adw::HeaderBar::builder().show_title(false).build();
+        side_header.pack_end(&window_buttons);
         side_header.pack_end(&icon_button("tab-new-symbolic", "New Tab", "win.new-tab"));
+        side_header.pack_start(&side_buttons);
         // Which space this is, and the others; shown once there is more than one.
         let space_button = gtk::MenuButton::builder().menu_model(&spaces_all).tooltip_text("Spaces").css_classes(["flat"]).visible(false).build();
         side_header.pack_start(&space_button);
@@ -398,6 +424,14 @@ impl Browser {
         let side = adw::ToolbarView::builder().css_classes(["space-side"]).build();
         bars.add_css_class("space-bars");
         side.add_top_bar(&side_header);
+        let field_row = gtk::Box::builder().spacing(6).visible(false).css_classes(["toolbar"]).build();
+        side.add_top_bar(&field_row);
+        let side_foot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        side.add_bottom_bar(&side_foot);
+        // The page's left edge with the sidebar folded and Show Toolbar off: the pointer there brings it out.
+        let edge = gtk::Box::builder().width_request(6).halign(gtk::Align::Start).visible(false).build();
+        page_area.add_overlay(&edge);
+        let side_top = SideTop { header: side_header, buttons: side_buttons, window_buttons, field_row, field_line, clamp, foot: side_foot, edge };
         side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build()));
 
         let split = adw::OverlaySplitView::builder().sidebar(&side).content(&bars).min_sidebar_width(220.0).max_sidebar_width(280.0).build();
@@ -507,6 +541,7 @@ impl Browser {
             site_chip,
             copy_link,
             header,
+            side_top,
             field_focus,
             suggest_gen: Cell::new(0),
             portal_banner,
@@ -1842,16 +1877,56 @@ impl Browser {
 
     /// Tabs down the left or across the top, or folded away.
     fn layout(&self) {
-        let (top, folded) = {
+        let (top, folded, bare) = {
             let settings = self.settings.borrow();
-            (settings.tabs_on_top, settings.folded)
+            // A column of icons has no room for the address.
+            (settings.tabs_on_top, settings.folded, settings.hide_toolbar && !settings.tabs_icons)
         };
         // A floating sidebar goes back in whatever changes (the Mac's floatingSidebarHeld).
         self.split.set_collapsed(false);
         self.split.set_show_sidebar(!top && !folded);
         self.tab_bar.set_visible(top && !folded);
         self.enable("floating-sidebar", !top && folded);
+        // Show Toolbar is the sidebar's, as on the Mac: with the tabs across the top the bar stays.
+        self.enable("toolbar", !top && !self.settings.borrow().tabs_icons);
+        self.show_toolbar(top || !bare);
+        self.side_top.edge.set_visible(!top && folded && bare);
         self.icons_only();
+    }
+
+    /// The address and the page's buttons above the page, or at the sidebar's top with the
+    /// window's buttons, the page then the window's whole height (View › Show Toolbar).
+    fn show_toolbar(&self, on: bool) {
+        let s = &self.side_top;
+        if s.field_row.get_visible() != on {
+            return;
+        }
+        self.header.set_visible(on);
+        s.buttons.set_visible(!on);
+        s.window_buttons.set_visible(!on);
+        // Its own, so the sidebar laid over the page shows them once.
+        s.header.set_show_end_title_buttons(on);
+        s.field_row.set_visible(!on);
+        // The space's button at the sidebar's foot, as Arc's, leaving the header room.
+        let air = if on { 0 } else { 6 };
+        self.space_button.set_margin_start(air);
+        self.space_button.set_margin_top(air);
+        self.space_button.set_margin_bottom(air);
+        if on {
+            s.field_row.remove(&s.field_line);
+            s.field_row.remove(&self.ext_box);
+            s.clamp.set_child(Some(&s.field_line));
+            self.header.pack_end(&self.ext_box);
+            s.foot.remove(&self.space_button);
+            s.header.pack_start(&self.space_button);
+        } else {
+            s.clamp.set_child(None::<&gtk::Widget>);
+            self.header.remove(&self.ext_box);
+            s.field_row.append(&s.field_line);
+            s.field_row.append(&self.ext_box);
+            s.header.remove(&self.space_button);
+            s.foot.append(&self.space_button);
+        }
     }
 
     /// View › Toggle Floating Sidebar (the Mac's, no keys until given some in Settings): the folded
@@ -1890,6 +1965,15 @@ impl Browser {
             _ => glib::Propagation::Proceed,
         });
         self.window.add_controller(keys);
+        // The pointer at the page's left edge brings it out, as the Mac's folded column comes.
+        let motion = gtk::EventControllerMotion::new();
+        let b = Rc::downgrade(self);
+        motion.connect_enter(move |_, _, _| {
+            if let Some(b) = b.upgrade().filter(|b| !b.floating_sidebar()) {
+                b.toggle_floating_sidebar();
+            }
+        });
+        self.side_top.edge.add_controller(motion);
     }
 
     fn state_of(&self, name: &str, on: bool) {
@@ -2377,7 +2461,13 @@ impl Browser {
         action!("switch-tab", ["<Ctrl>k"], |b| b.show_tabs());
         action!("next-tab", ["<Ctrl><Shift>bracketright", "<Ctrl>braceright", "<Ctrl>Page_Down"], |b| { b.tabs.select_next_page(); });
         action!("previous-tab", ["<Ctrl><Shift>bracketleft", "<Ctrl>braceleft", "<Ctrl>Page_Up"], |b| { b.tabs.select_previous_page(); });
-        action!("address", ["<Ctrl>l", "<Alt>d", "F6"], |b| { b.field.grab_focus(); });
+        action!("address", ["<Ctrl>l", "<Alt>d", "F6"], |b| {
+            // The field in the folded sidebar, with Show Toolbar off: out over the page with it.
+            if b.side_top.field_row.get_visible() && b.settings.borrow().folded && !b.floating_sidebar() {
+                b.toggle_floating_sidebar();
+            }
+            b.field.grab_focus();
+        });
         action!("back", ["<Ctrl>bracketleft", "<Alt>Left"], |b| {
             if let Some(page) = b.current().filter(markdown::showing) {
                 return b.leave_markdown(&page, || {});
@@ -2440,7 +2530,7 @@ impl Browser {
                 settings.tabs_icons
             };
             b.state_of("tabs-icons", icons);
-            b.icons_only();
+            b.layout();
             b.save_settings();
         });
         action!("tab-memory", none, self.settings.borrow().tab_memory, |b| {
@@ -2461,6 +2551,17 @@ impl Browser {
             b.save_settings();
         });
         action!("floating-sidebar", none, |b| b.toggle_floating_sidebar());
+        // As the Mac's and Arc's View › Show Toolbar, no keys at first.
+        action!("toolbar", none, !self.settings.borrow().hide_toolbar, |b| {
+            let hidden = {
+                let mut settings = b.settings.borrow_mut();
+                settings.hide_toolbar = !settings.hide_toolbar;
+                settings.hide_toolbar
+            };
+            b.state_of("toolbar", !hidden);
+            b.layout();
+            b.save_settings();
+        });
 
         action!("bookmark", ["<Ctrl><Shift>b"], |b| {
             let Some(page) = b.current().filter(|page| !b.url(page).is_empty()) else { return };
@@ -2953,7 +3054,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         ]),
     );
     let view = menu(&[
-        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Toggle Floating Sidebar", "win.floating-sidebar"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
+        &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Show Toolbar", "win.toolbar"), ("Toggle Floating Sidebar", "win.floating-sidebar"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
         &[("Fold All Groups", "win.fold-groups"), ("Unfold All Groups", "win.unfold-groups")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Clear Site Data and Reload…", "win.clear-site-reload"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],

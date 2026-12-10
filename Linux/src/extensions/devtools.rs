@@ -119,7 +119,7 @@ pub struct DevTools {
     shown: RefCell<Option<String>>,
     made: Cell<u32>,
     /// The inspected tab's requests since the window opened: a number for getContent, the HAR entry, the resource.
-    har: RefCell<Vec<(u32, Value, webkit::WebResource)>>,
+    har: RefCell<Vec<(u32, Value, Option<webkit::WebResource>)>>,
 }
 
 impl Browser {
@@ -216,23 +216,43 @@ impl Browser {
     /// A request of tab `tab` ended (web_request.rs): while that tab is inspected, it is kept for getHAR
     /// and told to onRequestFinished, with its number for getContent.
     pub(super) fn devtools_finished(&self, tab: u32, details: &Value, times: [f64; 3], resource: &webkit::WebResource) {
-        let Some(d) = self.devtools.borrow().clone() else { return };
-        let inspected = d.tab.borrow().as_ref().and_then(|p| self.tab(p, |t| t.id));
-        if inspected != Some(tab) || d.hosts.borrow().is_empty() {
-            return;
-        }
         let response = resource.response();
         let mime = response.as_ref().and_then(|r| r.mime_type()).unwrap_or_default();
         let mut entry = har_entry(details, times, &mime, response.as_ref().map_or(0, |r| r.content_length()));
         let status = entry["response"]["status"].as_u64().unwrap_or(0) as u32;
         entry["response"]["statusText"] = json!(soup::Status::phrase(status).unwrap_or_default().as_str());
+        self.devtools_keep(tab, entry, Some(resource.clone()));
+    }
+
+    /// A request of tab `tab` sent elsewhere (web_request.rs), the server's redirect or an
+    /// extension's: its own entry, as Chrome's HAR has it, the request going on at `redirectUrl`.
+    pub(super) fn devtools_redirected(&self, tab: u32, details: &Value) {
+        let to = details["redirectUrl"].clone();
+        let mut d = details.clone();
+        d["responseHeaders"] = json!([{"name": "Location", "value": to}]);
+        let at = d["timeStamp"].as_f64().unwrap_or(0.0);
+        let mut entry = har_entry(&d, [at, at, at], "", 0);
+        let status = entry["response"]["status"].as_u64().unwrap_or(0) as u32;
+        let text = if status == 307 && details["statusLine"].as_str().is_some_and(|l| l.ends_with("Internal Redirect")) { "Internal Redirect".into() } else { soup::Status::phrase(status).unwrap_or_default() };
+        entry["response"]["statusText"] = json!(text.as_str());
+        self.devtools_keep(tab, entry, None);
+    }
+
+    /// While tab `tab` is inspected, an entry kept for getHAR and told to onRequestFinished, with
+    /// its number for getContent.
+    fn devtools_keep(&self, tab: u32, entry: Value, resource: Option<webkit::WebResource>) {
+        let Some(d) = self.devtools.borrow().clone() else { return };
+        let inspected = d.tab.borrow().as_ref().and_then(|p| self.tab(p, |t| t.id));
+        if inspected != Some(tab) || d.hosts.borrow().is_empty() {
+            return;
+        }
         d.made.set(d.made.get() + 1);
         let n = d.made.get();
         let mut har = d.har.borrow_mut();
         if har.len() >= HAR_LIMIT {
             har.remove(0);
         }
-        har.push((n, entry.clone(), resource.clone()));
+        har.push((n, entry.clone(), resource));
         drop(har);
         let places = d.hosts.borrow().iter().map(|h| (h.view.clone(), None)).collect();
         self.ext_ask(places, json!({"event": "devtools.network.finished", "args": [entry, n]}), |_| {});
@@ -373,6 +393,8 @@ impl Browser {
             "devtools.network.getContent" => {
                 let found = d.har.borrow().iter().find(|e| arg(0).as_u64() == Some(e.0.into())).map(|e| (e.2.clone(), e.1["response"]["content"]["mimeType"].as_str().unwrap_or("").to_string()));
                 let Some((resource, mime)) = found else { return reply(Err("The request is no longer kept.".into())) };
+                // A redirect has no body.
+                let Some(resource) = resource else { return reply(Ok(json!([null, ""]))) };
                 resource.data(NO_CANCEL, move |data| reply(Ok(data.map_or_else(|_| json!([null, ""]), |bytes| content(bytes, &mime)))));
             }
             _ => reply(Err(format!("{call} isn't supported."))),

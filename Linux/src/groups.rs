@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
 };
+use webkit::prelude::*;
 
 thread_local! {
     /// Search is putting the row in order itself: what moves isn't a tab dragged.
@@ -337,13 +338,67 @@ impl Browser {
     /// Move Group to Space (the Mac's move(group:toSpace:)): every tab of the group, in its order,
     /// into space `to`'s row, where it is the same group after that space's own, loading there in
     /// that space's session when it is opened. The tab in front going with it, the one after the
-    /// group comes to the front, or else the one before.
-    /// shortcut: the Mac asks first when a page has unsaved form entries; here the move is at once.
+    /// group comes to the front, or else the one before. Every tab goes, one not loaded yet and a
+    /// new one with no page too. A page with form entries typed and not sent asks first, once for
+    /// the group, as the Mac's does: its page is opened again there.
     pub fn move_group_to_space(self: &Rc<Self>, id: &str, to: usize) {
         let (now, count) = (self.spaces.borrow().current, self.spaces.borrow().list.len());
-        let Some(group) = self.group(id).filter(|_| self.first && to != now && to < count) else { return };
+        if self.group(id).is_none() || !self.first || to == now || to >= count {
+            return;
+        }
+        let views: Vec<webkit::WebView> = self.pages().iter().filter(|p| self.group_of(p).as_deref() == Some(id)).filter_map(|p| self.view(p)).collect();
+        let (b, id, name) = (self.clone(), id.to_string(), self.spaces.borrow().list[to].name.clone());
+        self.drafts(views, move |unsaved| {
+            if !unsaved {
+                return b.finish_group_move(&id, to);
+            }
+            let dialog = adw::AlertDialog::builder()
+                .heading("Move Group?")
+                .body(format!("A page in this group has unsaved form entries. The group will reopen in “{name}” with that Space’s sign-ins, so the entries may be lost."))
+                .close_response("cancel")
+                .default_response("move")
+                .build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("move", "Move")]);
+            let (b2, id) = (b.clone(), id.clone());
+            dialog.connect_response(Some("move"), move |_, _| b2.finish_group_move(&id, to));
+            dialog.present(Some(&b.window));
+        });
+    }
+
+    /// Whether any of `views` holds form entries typed and not sent (drafts.js, the Mac's
+    /// PageDrafts), told to `done` once all have answered.
+    /// shortcut: the top frame's fields only, as WebKitGTK runs a script in no other frame of a page.
+    fn drafts(&self, views: Vec<webkit::WebView>, done: impl FnOnce(bool) + 'static) {
+        // What to do, how many are still to answer, and whether one said yes.
+        type Asking = (RefCell<Option<Box<dyn FnOnce(bool)>>>, Cell<usize>, Cell<bool>);
+        fn answered(a: &Asking) {
+            if a.1.get() == 0 {
+                if let Some(done) = a.0.take() {
+                    done(a.2.get());
+                }
+            }
+        }
+        let asking: Rc<Asking> = Rc::new((RefCell::new(Some(Box::new(done))), Cell::new(views.len()), Cell::new(false)));
+        answered(&asking);
+        for view in views {
+            let a = asking.clone();
+            view.evaluate_javascript("!!globalThis.__searchDrafts?.()", Some(crate::WORLD), None, crate::NO_CANCEL, move |answer| {
+                a.2.set(a.2.get() || answer.is_ok_and(|v| v.to_boolean()));
+                a.1.set(a.1.get() - 1);
+                answered(&a);
+            });
+        }
+    }
+
+    /// Move Group to Space, once nothing is asked or the move is agreed to.
+    fn finish_group_move(self: &Rc<Self>, id: &str, to: usize) {
+        let Some(group) = self.group(id).filter(|_| to != self.spaces.borrow().current && to < self.spaces.borrow().list.len()) else { return };
         let members: Vec<_> = self.pages().into_iter().filter(|p| self.group_of(p).as_deref() == Some(id)).collect();
-        let entries: Vec<store::Entry> = self.session().tabs.into_iter().filter(|e| e.group == id).collect();
+        // Each as session.json keeps a tab, the one with no page yet as well, to open there as a new tab.
+        let entries: Vec<store::Entry> = members
+            .iter()
+            .map(|p| store::Entry { url: self.url(p), title: p.title().into(), touched: self.tab(p, |t| t.seen).unwrap_or_default(), group: id.to_string(), ..Default::default() })
+            .collect();
         if let Some(front) = self.current().filter(|f| members.contains(f)) {
             let at = self.tabs.page_position(&front);
             let stay: Vec<_> = self.pages().into_iter().filter(|p| !members.contains(p)).collect();

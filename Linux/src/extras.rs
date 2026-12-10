@@ -150,6 +150,8 @@ thread_local! {
     /// the Sec-GPC header is added by the web process extension (extensions/web_request.rs).
     static GPC: webkit::UserScript = webkit::UserScript::new("Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true});", webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, &[], &[]);
     static SELECTION: webkit::UserScript =webkit::UserScript::for_world(include_str!("selection.js"), webkit::UserContentInjectedFrames::AllFrames, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
+    /// Form entries typed and not sent, asked before a page is opened again elsewhere (groups.rs).
+    static DRAFTS: webkit::UserScript = webkit::UserScript::for_world(include_str!("drafts.js"), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]);
     /// What selection.js said on the last right-click; the menu takes it.
     static SELECTED: std::cell::RefCell<String> = std::cell::RefCell::default();
     /// Every Dusk script made, by the sites it was for, the one for now last: each page's is
@@ -258,6 +260,7 @@ impl Browser {
     /// Once per page's content: the test that keeps Dusk off pages already dark.
     pub fn dusk_test(&self, content: &webkit::UserContentManager) {
         SELECTION.with(|s| content.add_script(s));
+        DRAFTS.with(|s| content.add_script(s));
         // A picture opened in a tab of its own sits on dark grey, not white (the Mac's ImageBackdrop).
         content.add_script(&webkit::UserScript::for_world(IMAGE_BACKDROP, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &[], &[]));
         let s = self.settings.borrow();
