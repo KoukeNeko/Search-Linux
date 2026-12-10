@@ -310,6 +310,15 @@ impl Browser {
         }
     }
 
+    /// A recording's viewport (recorder.rs): a size of your own, when the toolbar is up.
+    pub fn device_size(self: &Rc<Self>, w: i32, h: i32) {
+        self.device_change(|e| {
+            e.device.clear();
+            e.landscape = false;
+            (e.width, e.height) = (w.clamp(50, 4096), h.clamp(50, 4096));
+        });
+    }
+
     fn device_apply(&self, page: &adw::TabPage) {
         let (Some(view), Some(Some(mut e))) = (self.view(page), self.tab(page, |t| t.device.take())) else { return };
         LAST.with_borrow_mut(|last| *last = (e.device.clone(), e.width, e.height));
