@@ -340,7 +340,8 @@ impl Browser {
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
         general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), floats.upcast_ref(), one_window.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
-        general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref()]));
+        let markdown = self.switch("Preview and edit Markdown files", "Open local .md and .markdown files in a document tab. Edits stay in the tab until you save", s.local_markdown, |b, on| b.settings.borrow_mut().local_markdown = on);
+        general.add(&group("Downloads", &[folder.upcast_ref(), mail.upcast_ref(), markdown.upcast_ref()]));
         // Sync (syncing.rs): a folder each computer chooses, carried between them by something else.
         const SYNC_OFF: &str = "Off. Choose the same folder, in Dropbox, Nextcloud, Syncthing or on a shared disk, on each computer: bookmarks and settings follow you";
         let sync = adw::ActionRow::builder().title("Sync through a folder").subtitle(if s.sync_folder.is_empty() { SYNC_OFF } else { &s.sync_folder }).subtitle_lines(3).build();
@@ -421,7 +422,7 @@ impl Browser {
             let p = crate::store::Proxy { mode: MODES[mode.selected() as usize % MODES.len()].0.into(), host: host.text().trim().into(), port: port.text().trim().into(), user: user.text().trim().into() };
             b.apply_proxy(p, pass.text().to_string(), &d);
         });
-        privacy.add(&group("Browsing Data", &[Self::button_row("Clear history…", "", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
+        privacy.add(&group("Browsing Data", &[Self::button_row("Export history…", "Every page, its title and when you last saw it, as Safari's history file (.json)", "win.export-history").upcast_ref(), Self::button_row("Clear history…", "As far back as you choose", "win.clear-history").upcast_ref(), Self::button_row("Clear browsing data…", "History, cookies, site data and the cache", "win.clear-data").upcast_ref()]));
 
         // Pages.
         let javascript = self.switch("JavaScript", "Most sites need it", s.javascript, |b, on| b.settings.borrow_mut().javascript = on);

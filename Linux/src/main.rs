@@ -16,20 +16,24 @@ mod float;
 mod windows;
 mod folders;
 mod fuzzy;
+mod history;
 mod home;
 mod lighthouse;
 mod live;
+mod markdown;
 mod omni;
 mod onewindow;
 mod owner;
 mod passwords;
 mod permissions;
+mod popunders;
 mod prefs;
 mod proxy;
 mod recorder;
 mod secrets;
 mod shield;
 mod shortcuts;
+mod site_data;
 mod snap;
 mod spaces;
 mod split;
@@ -643,6 +647,10 @@ impl Browser {
     }
 
     fn load(self: &Rc<Self>, page: &adw::TabPage, url: &str) {
+        if markdown::showing(page) {
+            let (b, page, url) = (self.clone(), page.clone(), url.to_string());
+            return self.leave_markdown(&page.clone(), move || b.load(&page, &url));
+        }
         self.tab(page, |t| t.url = url.to_string());
         match self.view(page) {
             Some(view) => self.load_view(page, &view, url),
@@ -739,7 +747,8 @@ impl Browser {
         });
         let (b, p) = (self.clone(), page.clone());
         view.connect_uri_notify(move |view| {
-            let Some(uri) = view.uri().filter(|uri| !uri.is_empty()) else { return };
+            // A document in the tab keeps its address; the view's is a file it was refused.
+            let Some(uri) = view.uri().filter(|uri| !uri.is_empty() && !markdown::showing(&p)) else { return };
             b.tab(&p, |t| t.url = uri.to_string());
             if view.title().is_none_or(|t| t.is_empty()) {
                 p.set_title(&address::pretty(&uri));
@@ -810,14 +819,44 @@ impl Browser {
                 glib::idle_add_local_once(move || b.open_routed(&url));
                 return None;
             }
-            let page = b.add_page("", None, private, Some(&p));
+            // A pop-under (popunders.rs): on a press of the mouse, another site's page, wherever Block
+            // Ads and Trackers is on. Its size is known only when it is ready to show; till then it waits unseen.
+            let target = action.request().and_then(|r| r.uri()).map(String::from).unwrap_or_default();
+            let here = opener.uri().unwrap_or_default().to_string();
+            let shielded = {
+                let s = b.settings.borrow();
+                s.shield && address::site(&here).is_none_or(|site| !shield::paused(&s.shield_paused, &site))
+            };
+            let suspect = !allowed && shielded && popunders::mouse_press(&p).is_some_and(|link| popunders::refuses(&target, &here, &link, false));            let page = b.add_page("", None, private, Some(&p));
             let view = b.make_view(&page, private, Some(opener));
             let holder = b.tab(&page, |t| {
                 t.view = Some(view.clone());
                 t.holder.clone()
             })?;
             holder.set_child(Some(&view));
-            b.tabs.set_selected_page(&page);
+            if !suspect {
+                b.tabs.set_selected_page(&page);
+                return Some(view.upcast());
+            }
+            let (b, opener) = (b.clone(), opener.clone());
+            view.connect_ready_to_show(move |view| {
+                // WebKitGTK gives a window that names no size the size of the one it came from.
+                let sized = view.window_properties().is_some_and(|w| {
+                    let g = w.geometry();                    (g.width(), g.height()) != (b.window.width(), b.window.height())
+                });
+                if sized {
+                    b.tabs.set_selected_page(&page);
+                    return;
+                }
+                // WebKit is told to show it before it starts loading; it never does.
+                view.connect_decide_policy(|_, decision, _| {
+                    decision.ignore();
+                    true
+                });
+                b.tab(&page, |t| t.url.clear());
+                b.tabs.close_page(&page);
+                b.popup_blocked(&opener, Some(target.clone()));
+            });
             Some(view.upcast())
         });
         let (b, p) = (self.clone(), page.clone());
@@ -838,7 +877,13 @@ impl Browser {
                 }
             } else if let Some(action) = decision.downcast_ref::<webkit::NavigationPolicyDecision>().and_then(|d| d.navigation_action()) {
                 if kind == webkit::PolicyDecisionType::NavigationAction {
-                    b.device_navigating(view, &action.request().and_then(|r| r.uri()).unwrap_or_default());
+                    let uri = action.request().and_then(|r| r.uri()).unwrap_or_default();
+                    // A local Markdown file opens as a document (markdown.rs).
+                    if b.markdown_wanted(&p, &uri) {
+                        decision.ignore();
+                        return true;
+                    }
+                    b.device_navigating(view, &uri);
                 }
                 // A link middle-clicked or Ctrl-clicked waits in a tab of its own.
                 let control = action.modifiers() & gdk::ModifierType::CONTROL_MASK.bits() != 0;
@@ -975,6 +1020,10 @@ impl Browser {
     fn sleep_tab(&self, page: &adw::TabPage) {
         if self.current().as_ref() == Some(page) || self.in_pair(page) || self.floating().as_ref() == Some(page) {
             return self.toast("The tab in front can't sleep");
+        }
+        // A document isn't a page, and may hold edits.
+        if markdown::showing(page) {
+            return;
         }
         let Some((holder, Some(view))) = self.tab(page, |t| (t.holder.clone(), t.view.take())) else { return };
         if let Some(content) = view.user_content_manager() {
@@ -1275,7 +1324,12 @@ impl Browser {
         }
         // selection.js.
         if let Some(text) = said["selected"].as_str() {
+            // What a menu item opens next is yours, as a key's is.
+            popunders::pressed(page, false, "");
             return self.keep_selection(text);
+        }
+        if let Some(press) = said["press"].as_str() {
+            return popunders::pressed(page, press == "mouse", said["link"].as_str().unwrap_or_default());
         }
         // snap.js.
         if said["snap"].is_object() {
@@ -1423,7 +1477,7 @@ impl Browser {
     // ---- Panels: tabs, bookmarks, history, downloads, hidden
 
     /// A searchable list in a dialog. Return or a click picks a line; the
-    /// button at its end, when there is one, takes it out of the list.
+    /// button at its end, when there is one, takes it out of the list. Its header bar, for buttons of its own.
     fn panel(
         self: &Rc<Self>,
         title: &str,
@@ -1431,7 +1485,7 @@ impl Browser {
         items: impl Fn(&Browser) -> Vec<Item> + 'static,
         pick: impl Fn(&Rc<Browser>, &str) + 'static,
         remove: Option<Rc<dyn Fn(&Rc<Browser>, &str)>>,
-    ) {
+    ) -> adw::HeaderBar {
         // No delay: Return right after typing must pick from what was typed.
         let search = gtk::SearchEntry::builder().placeholder_text("Search").search_delay(0).margin_start(12).margin_end(12).margin_bottom(8).build();
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).margin_top(4).margin_bottom(12).margin_start(12).margin_end(12).valign(gtk::Align::Start).build();
@@ -1439,7 +1493,8 @@ impl Browser {
         stack.add_named(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build(), Some("list"));
         stack.add_named(&adw::StatusPage::builder().title(empty).build(), Some("empty"));
         let bars = adw::ToolbarView::new();
-        bars.add_top_bar(&adw::HeaderBar::new());
+        let header = adw::HeaderBar::new();
+        bars.add_top_bar(&header);
         bars.add_top_bar(&search);
         bars.set_content(Some(&stack));
         let dialog = adw::Dialog::builder().title(title).content_width(560).content_height(560).child(&bars).focus_widget(&search).build();
@@ -1507,6 +1562,7 @@ impl Browser {
         });
         search.add_controller(keyboard);
         dialog.present(Some(&self.window));
+        header
     }
 
     fn show_tabs(self: &Rc<Self>) {
@@ -1524,7 +1580,7 @@ impl Browser {
     }
 
     fn show_bookmarks(self: &Rc<Self>) {
-        self.panel(
+        let header = self.panel(
             "Bookmarks",
             "No bookmarks yet",
             |b| {
@@ -1540,10 +1596,20 @@ impl Browser {
                 b.bookmarks_changed();
             })),
         );
+        // The panel goes, and comes back with the bookmark in it.
+        let new = gtk::Button::builder().label("New Bookmark…").build();
+        let b = self.clone();
+        new.connect_clicked(move |button| {
+            if let Some(panel) = button.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
+                panel.close();
+            }
+            b.new_bookmark("", "", false);
+        });
+        header.pack_start(&new);
     }
 
     fn show_history(self: &Rc<Self>) {
-        self.panel(
+        let header = self.panel(
             "History",
             "No history yet",
             |b| b.history.borrow().iter().map(|v| Item { title: if v.title.is_empty() { address::pretty(&v.url) } else { v.title.clone() }, subtitle: address::editable(&v.url), key: v.url.clone() }).collect(),
@@ -1553,6 +1619,17 @@ impl Browser {
                 store::write("history.json", &*b.history.borrow());
             })),
         );
+        // As the Mac's History has them at its foot. Clear… takes the list away, as what it shows goes.
+        header.pack_start(&gtk::Button::builder().label("Export…").action_name("win.export-history").build());
+        let clear = gtk::Button::builder().label("Clear…").build();
+        let b = self.clone();
+        clear.connect_clicked(move |button| {
+            if let Some(panel) = button.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
+                panel.close();
+            }
+            b.clear_history();
+        });
+        header.pack_start(&clear);
     }
 
     fn show_downloads(self: &Rc<Self>) {
@@ -1609,7 +1686,9 @@ impl Browser {
     /// What the buttons and the menu say about the tab in front.
     fn sync(&self) {
         let view = self.current_view();
-        self.enable("back", view.as_ref().is_some_and(|v| v.can_go_back()));
+        // Back from a document is the page it was opened from.
+        let document = self.current().is_some_and(|p| markdown::showing(&p));
+        self.enable("back", view.as_ref().is_some_and(|v| v.can_go_back() || (document && markdown::shows(v).is_some())));
         self.enable("forward", view.as_ref().is_some_and(|v| v.can_go_forward()));
         let site = address::site(&self.current_url());
         self.enable("shield", site.is_some());
@@ -1620,6 +1699,8 @@ impl Browser {
         self.enable("float-here", site.is_some());
         self.state_of("float-here", site.as_ref().is_none_or(|s| !self.settings.borrow().grounded.contains(s)));
         self.enable("popups-here", site.is_some());
+        self.enable("reopen-tab", !self.closed.borrow().is_empty());
+        self.enable("clear-site-reload", self.current_url().starts_with("http"));
         self.state_of("popups-here", site.as_ref().is_some_and(|s| self.settings.borrow().popups_allowed.contains(s)));
         if let Some(page) = self.current() {
             self.show_progress(&page);
@@ -1734,16 +1815,27 @@ impl Browser {
         self.tabs.connect_close_page(move |tabs, page| {
             // Pinned tabs stay until they are unpinned, as in the tab bar.
             let closes = !page.is_pinned();
+            // A document with edits asks first, then closes again.
+            if closes && markdown::dirty(page) {
+                let (b2, p2) = (b.clone(), page.clone());
+                b.leave_markdown(page, move || b2.tabs.close_page(&p2));
+                tabs.close_page_finish(page, false);
+                return glib::Propagation::Stop;
+            }
             if closes && b.in_pair(page) {
                 b.leave_split(page);
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: 0, folder: String::new(), home: String::new() });
+                // When it closed, for Clear History's range.
+                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: store::now(), folder: String::new(), home: String::new() });
+                b.enable("reopen-tab", true);
             }
             if closes {
                 b.forget_picture(page);
                 permissions::forget(page);
+                popunders::forget(page);
+                markdown::forget(page);
                 b.float_follows(page, true);
             }
             tabs.close_page_finish(page, closes);
@@ -1790,6 +1882,7 @@ impl Browser {
         self.split_on_drop(&self.tabs);
         self.folders_setup();
         self.column_menu();
+        self.strip_menu();
         self.live_setup();
         // Once for the profile, by its first window.
         if self.first {
@@ -1963,6 +2056,15 @@ impl Browser {
 
         let b = self.clone();
         self.window.connect_close_request(move |window| {
+            // Each document with edits asks in turn, the other windows' too when the first takes
+            // them with it; Cancel keeps the window.
+            let windows = if b.first { windows::all() } else { vec![b.clone()] };
+            if let Some((owner, page)) = windows.into_iter().find_map(|w| w.pages().into_iter().find(markdown::dirty).map(|p| (w, p))) {
+                let window = window.clone();
+                owner.window.present();
+                owner.leave_markdown(&page, move || window.close());
+                return glib::Propagation::Stop;
+            }
             b.closing.set(true);
             // The first window's size is the one a new start takes.
             if b.first {
@@ -2023,6 +2125,9 @@ impl Browser {
         action!("previous-tab", ["<Ctrl><Shift>bracketleft", "<Ctrl>braceleft", "<Ctrl>Page_Up"], |b| { b.tabs.select_previous_page(); });
         action!("address", ["<Ctrl>l", "<Alt>d", "F6"], |b| { b.field.grab_focus(); });
         action!("back", ["<Ctrl>bracketleft", "<Alt>Left"], |b| {
+            if let Some(page) = b.current().filter(markdown::showing) {
+                return b.leave_markdown(&page, || {});
+            }
             if let Some(view) = b.current_view() {
                 view.go_back();
             }
@@ -2033,6 +2138,9 @@ impl Browser {
             }
         });
         action!("reload", ["<Ctrl>r", "F5"], |b| {
+            if b.current().is_some_and(|page| b.reload_markdown(&page)) {
+                return;
+            }
             if let Some(view) = b.current_view() {
                 view.reload();
             }
@@ -2042,6 +2150,7 @@ impl Browser {
                 view.reload_bypass_cache();
             }
         });
+        action!("clear-site-reload", none, |b| b.clear_site_and_reload());
         action!("copy-address", ["<Ctrl><Shift>c"], |b| {
             let url = b.current_url();
             if !url.is_empty() {
@@ -2115,6 +2224,8 @@ impl Browser {
             b.toast(if had { "Bookmark removed" } else { "Bookmarked" });
         });
         action!("edit-bookmark", ["<Ctrl><Alt>b"], |b| b.edit_bookmark());
+        action!("bookmark-all", none, |b| b.bookmark_all_tabs());
+        action!("new-bookmark", none, |b| b.new_bookmark("", "", false));
         action!("import-bookmarks", none, |b| b.import_bookmarks());
         action!("export-bookmarks", none, |b| b.export_bookmarks());
         action!("import-browsers", none, |b| b.import_from_browsers());
@@ -2306,6 +2417,7 @@ impl Browser {
                 store::write("history.json", &*b2.history.borrow());
                 omni::forget_learned();
                 b2.closed.borrow_mut().clear();
+                b2.sync();
                 if let Some(manager) = b2.network.website_data_manager() {
                     use glib::translate::{IntoGlib, ToGlibPtr};
                     // Not in webkit6's bindings; a time span of 0 is everything.
@@ -2322,19 +2434,8 @@ impl Browser {
                 view.set_is_muted(!view.is_muted());
             }
         });
-        action!("clear-history", none, |b| {
-            let dialog = adw::AlertDialog::builder().heading("Clear History?").body("Every page you have been to is forgotten. Bookmarks and open tabs stay.").build();
-            dialog.add_responses(&[("cancel", "Cancel"), ("clear", "Clear History")]);
-            dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
-            dialog.set_close_response("cancel");
-            let b2 = b.clone();
-            dialog.connect_response(Some("clear"), move |_, _| {
-                b2.history.borrow_mut().clear();
-                store::write("history.json", &*b2.history.borrow());
-                omni::forget_learned();
-            });
-            dialog.present(Some(&b.window));
-        });
+        action!("clear-history", none, |b| b.clear_history());
+        action!("export-history", none, |b| b.export_history());
 
         // Edit: on the field when it has the cursor, on the page otherwise.
         for (name, text_action, page_command) in [
@@ -2564,7 +2665,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
         &[("New Tab", "win.new-tab"), ("New Window", "win.new-window"), ("New Private Tab", "win.new-private-tab"), ("Reopen Closed Tab", "win.reopen-tab")],
         &[("Open Address…", "win.address"), ("Open File…", "win.open-file")],
         &[("Close Tab", "win.close-tab"), ("Close Window", "win.close-window")],
-        &[("Save Page As…", "win.save-page"), ("Print…", "win.print")],
+        &[("Save Page As…", "win.save-page"), ("Export History…", "win.export-history"), ("Print…", "win.print")],
     ]);
     // Each profile opens as a window of its own; this one is ticked by the action's state.
     let profiles = gio::Menu::new();
@@ -2590,7 +2691,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     );
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
-        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
+        &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Clear Site Data and Reload…", "win.clear-site-reload"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],
         &[("Zoom In", "win.zoom-in"), ("Zoom Out", "win.zoom-out"), ("Actual Size", "win.zoom-reset")],
@@ -2616,7 +2717,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     );
     bar.append_submenu(Some("Spaces"), spaces);
     let bookmarks = menu(&[
-        &[("Add This Page", "win.bookmark"), ("Edit Bookmark…", "win.edit-bookmark"), ("Show Bookmarks…", "win.bookmarks")],
+        &[("Add This Page", "win.bookmark"), ("Edit Bookmark…", "win.edit-bookmark"), ("Bookmark All Tabs…", "win.bookmark-all"), ("Show Bookmarks…", "win.bookmarks")],
         &[("Import From Another Browser…", "win.import-browsers"), ("Import Bookmarks…", "win.import-bookmarks"), ("Export Bookmarks…", "win.export-bookmarks")],
     ]);
     bookmarks.append_section(None, marks);

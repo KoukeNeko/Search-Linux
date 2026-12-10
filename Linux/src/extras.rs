@@ -47,6 +47,15 @@ fn dusk_frames() -> String {
 /// Whether the page is darkened now, told to every frame in it however deep.
 const DUSK_TELL: &str = "window.__officeDusk && (function t(w,on){for(var i=0;i<w.length;i++){try{w[i].postMessage({searchDusk:on},'*');t(w[i],on);}catch(e){}}})(window,window.__officeDusk.state().shown);";
 
+/// Sites Dark pages leaves as made unless darkened by hand (the Mac's Dusk.leftAlone): Google's
+/// editors, whose sheet and page are a canvas the darkening can't reach, and Sheets darkened took no
+/// edits. With every page darkened, one is darkened only once listed in `dusk` by the View menu.
+const LEFT_ALONE: [&str; 1] = ["docs.google.com"];
+
+fn left_alone(site: &str) -> bool {
+    LEFT_ALONE.contains(&site)
+}
+
 fn dusk_patterns(sites: &[String]) -> Vec<String> {
     sites.iter().flat_map(|s| [format!("*://{s}/*"), format!("*://*.{s}/*")]).collect()
 }
@@ -223,9 +232,10 @@ impl Browser {
                 return;
             }
             let seen = SEEN.with_borrow(|s| s.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
-            let key = if all { format!("all {} | {seen}", off.join(" ")) } else { format!("{} | {seen}", on.join(" ")) };
+            let key = if all { format!("all {} {} | {seen}", off.join(" "), on.join(" ")) } else { format!("{} | {seen}", on.join(" ")) };
             if made.last().is_none_or(|(k, _)| *k != key) {
-                let (allow, block) = if all { (vec![], dusk_patterns(&off)) } else { (dusk_patterns(&on), vec![]) };
+                let alone: Vec<String> = LEFT_ALONE.into_iter().filter(|s| !on.iter().any(|o| o == s)).map(String::from).collect();
+                let (allow, block) = if all { (vec![], dusk_patterns(&[off.clone(), alone].concat())) } else { (dusk_patterns(&on), vec![]) };
                 let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
                 let block: Vec<&str> = block.iter().map(String::as_str).collect();
                 let top = webkit::UserScript::for_world(&dusk_source(true), webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, WORLD, &allow, &block);
@@ -341,8 +351,8 @@ impl Browser {
         let Some(site) = address::site(&self.current_url()) else { return };
         let on = {
             let mut s = self.settings.borrow_mut();
-            // Every light page: the sites switched off are kept. Only some: the sites switched on.
-            let all = s.dusk_all;
+            // Every light page: the sites switched off are kept. Only some, or one left alone: the sites switched on.
+            let all = s.dusk_all && !left_alone(&site);
             let list = if all { &mut s.dusk_off } else { &mut s.dusk };
             let listed = match list.iter().position(|d| d == &site) {
                 Some(i) => {
@@ -369,7 +379,7 @@ impl Browser {
     /// Whether the site's pages are darkened, when they measure light.
     pub fn dusk_on(&self, site: &str) -> bool {
         let s = self.settings.borrow();
-        if s.dusk_all { !s.dusk_off.iter().any(|d| d == site) } else { s.dusk.iter().any(|d| d == site) }
+        if s.dusk_all && !left_alone(site) { !s.dusk_off.iter().any(|d| d == site) } else { s.dusk.iter().any(|d| d == site) }
     }
 
     /// CSS of your own for the site in front.

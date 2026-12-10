@@ -215,6 +215,8 @@ pub struct Settings {
     /// Last time's tabs come back when Search opens.
     pub restore: bool,
     pub new_tab_next: bool,
+    /// A local .md or .markdown file opens as a document to preview and edit (markdown.rs).
+    pub local_markdown: bool,
     /// The ad blocker, everywhere it isn't paused.
     pub shield: bool,
     pub third_party_cookies: bool,
@@ -363,6 +365,7 @@ impl Default for Settings {
             height: 800,
             restore: true,
             new_tab_next: false,
+            local_markdown: false,
             shield: true,
             third_party_cookies: false,
             javascript: true,

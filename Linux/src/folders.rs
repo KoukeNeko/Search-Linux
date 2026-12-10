@@ -323,6 +323,8 @@ impl Browser {
         column.add_controller(enter);
         let menu = gio::Menu::new();
         menu.append(Some("New Tab"), Some("win.new-tab"));
+        // Where there is no tab to right-click, this is where a closed one is looked for (the Mac's #2293).
+        menu.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
         menu.append(Some("Paste and Go"), Some("win.paste-go"));
         menu.append(Some("New Live Folder…"), Some("win.live-new"));
         let own = gio::Menu::new();
@@ -344,6 +346,33 @@ impl Browser {
             popover.popup();
         });
         column.add_controller(click);
+    }
+
+    /// With the tabs across the top, the empty run after them answers a right-click with the
+    /// column's menu, less what only the column has.
+    pub fn strip_menu(&self) {
+        let menu = gio::Menu::new();
+        menu.append(Some("New Tab"), Some("win.new-tab"));
+        menu.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
+        menu.append(Some("Paste and Go"), Some("win.paste-go"));
+        let own = gio::Menu::new();
+        own.append(Some("Tabs in the Sidebar"), Some("win.tabs-in-sidebar"));
+        menu.append_section(None, &own);
+        let popover = gtk::PopoverMenu::builder().menu_model(&menu).has_arrow(false).halign(gtk::Align::Start).build();
+        popover.set_parent(&self.tab_bar);
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let bar = self.tab_bar.clone();
+        click.connect_pressed(move |click, _, x, y| {
+            // A tab keeps its own menu: only the bar around the tabs (libadwaita's AdwTab is "tab").
+            let on_tab = std::iter::successors(bar.pick(x, y, gtk::PickFlags::DEFAULT), |w| w.parent()).take_while(|w| w != bar.upcast_ref::<gtk::Widget>()).any(|w| w.css_name() == "tab");
+            if on_tab {
+                return;
+            }
+            click.set_state(gtk::EventSequenceState::Claimed);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.popup();
+        });
+        self.tab_bar.add_controller(click);
     }
 
     pub fn folders_changed(&self) {

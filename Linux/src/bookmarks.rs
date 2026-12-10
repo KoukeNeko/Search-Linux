@@ -3,7 +3,7 @@
 
 use crate::{address, store, store::Bookmark, Browser, NO_CANCEL};
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 use std::rc::Rc;
 
 impl Browser {
@@ -100,6 +100,82 @@ impl Browser {
                 }
             }
             b.bookmarks_changed();
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Bookmarks › Bookmark All Tabs…: the window's tabs as they are now, in a new folder of the name
+    /// you give, at the top or inside a folder there is. An agent's tabs are left out.
+    pub fn bookmark_all_tabs(self: &Rc<Self>) {
+        let pages: Vec<Bookmark> = self.pages().iter().filter(|p| !crate::agent::is_agents(p)).map(|p| Bookmark { title: p.title().into(), url: self.url(p), folder: String::new() }).filter(|k| !k.url.is_empty()).collect();
+        if pages.is_empty() {
+            return self.toast("No tabs to bookmark");
+        }
+        // Every folder there is, a folder inside another under its own path.
+        let mut places: Vec<String> = self.bookmarks.borrow().iter().filter(|k| !k.folder.is_empty()).flat_map(|k| {
+            let parts: Vec<&str> = k.folder.split(" / ").collect();
+            (1..=parts.len()).map(move |n| parts[..n].join(" / ")).collect::<Vec<_>>()
+        }).collect();
+        places.sort();
+        places.dedup();
+        places.insert(0, "Top Level".into());
+        let name = adw::EntryRow::builder().title("Folder name").text("Open Tabs").activates_default(true).build();
+        let place = adw::ComboRow::builder().title("Save in").model(&gtk::StringList::new(&places.iter().map(String::as_str).collect::<Vec<_>>())).build();
+        let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        rows.append(&name);
+        rows.append(&place);
+        let count = if pages.len() == 1 { "Save 1 tab in a new folder.".to_string() } else { format!("Save {} tabs in a new folder.", pages.len()) };
+        let dialog = adw::AlertDialog::builder().heading("Bookmark All Tabs").body(count).extra_child(&rows).focus_widget(&name).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("save"), move |_, _| {
+            let named = name.text().trim().to_string();
+            if named.is_empty() {
+                return;
+            }
+            let folder = match place.selected() {
+                0 => named,
+                at => format!("{} / {named}", places[at as usize]),
+            };
+            b.bookmarks.borrow_mut().extend(pages.iter().cloned().map(|k| Bookmark { folder: folder.clone(), ..k }));
+            b.bookmarks_changed();
+            b.toast(&format!("Bookmarked in {folder}"));
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// The Bookmarks panel's New Bookmark…: an address typed, with a name, kept before visiting it;
+    /// one kept already stays as it is. What isn't an address is asked again, saying so.
+    pub fn new_bookmark(self: &Rc<Self>, title: &str, typed: &str, invalid: bool) {
+        let name = adw::EntryRow::builder().title("Name (optional)").text(title).activates_default(true).build();
+        let place = adw::EntryRow::builder().title("Address").text(typed).activates_default(true).build();
+        let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        rows.append(&name);
+        rows.append(&place);
+        let dialog = adw::AlertDialog::builder().heading("New Bookmark").extra_child(&rows).focus_widget(if invalid { &place } else { &name }).build();
+        if invalid {
+            dialog.set_body("Enter an address Search can open, such as https://example.com.");
+        }
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("save"), move |_, _| {
+            let (title, typed) = (name.text().trim().to_string(), place.text().trim().to_string());
+            let Some(url) = address::url(&typed).filter(|u| !u.starts_with("http") || address::site(u).is_some()) else {
+                let b = b.clone();
+                glib::idle_add_local_once(move || b.new_bookmark(&title, &typed, true));
+                return;
+            };
+            if !b.bookmarks.borrow().iter().any(|k| k.url == url) {
+                b.bookmarks.borrow_mut().insert(0, Bookmark { title: if title.is_empty() { address::pretty(&url) } else { title }, url, folder: String::new() });
+                b.bookmarks_changed();
+            }
+            b.show_bookmarks();
         });
         dialog.present(Some(&self.window));
     }

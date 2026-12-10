@@ -21,6 +21,8 @@ sha1 = "0.10"
 aes = "0.8"
 des = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# A local Markdown file's preview (markdown.rs).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [profile.release]
 opt-level = "s"

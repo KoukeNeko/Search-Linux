@@ -21,6 +21,13 @@ thread_local! {
     static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// The first window, which `Ctrl+Q` closes from any.
     static FIRST: RefCell<gtk::glib::WeakRef<adw::ApplicationWindow>> = RefCell::default();
+    /// And its browser, for what every window of the profile does at once.
+    static FIRST_BROWSER: RefCell<std::rc::Weak<Browser>> = RefCell::default();
+}
+
+/// Every window of the profile, the first first.
+pub fn all() -> Vec<Rc<Browser>> {
+    FIRST_BROWSER.with_borrow(std::rc::Weak::upgrade).into_iter().chain(OTHERS.with_borrow(Clone::clone)).collect()
 }
 
 /// Writes every other window's tabs to windows.json.
@@ -56,6 +63,7 @@ impl Browser {
     /// At start, the other windows open last time, if Search restores its tabs.
     pub fn restore_windows(self: &Rc<Self>) {
         FIRST.set(self.window.downgrade());
+        FIRST_BROWSER.set(Rc::downgrade(self));
         if !self.settings.borrow().restore {
             return;
         }
