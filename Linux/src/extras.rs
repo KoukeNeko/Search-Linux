@@ -186,7 +186,10 @@ pub fn local_text(uri: &str) -> Option<Vec<u8>> {
     let path = uri.starts_with("file:").then(|| gio::File::for_uri(uri).path())??;
     let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 5 << 20)?;
     let data = std::fs::read(&path).ok().filter(|d| d.len() as u64 == meta.len())?;
-    (!data.contains(&0) && std::str::from_utf8(&data).is_ok()).then_some(data)
+    (!data.contains(&0) && std::str::from_utf8(&data).is_ok()).then(|| {
+        // WebKitGTK reads a plain-text file: page as Latin-1 whatever encoding load_bytes names; a BOM it obeys.
+        if data.starts_with(b"\xEF\xBB\xBF") { data } else { [b"\xEF\xBB\xBF".as_slice(), &data].concat() }
+    })
 }
 
 impl Browser {
@@ -650,11 +653,14 @@ impl Browser {
     /// A page whose site's name didn't resolve is tried again twice, as the network may just be waking.
     pub fn retry_dns(&self, view: &webkit::WebView) {
         let tries = Rc::new(Cell::new(0u32));
-        let t = tries.clone();
-        view.connect_load_changed(move |_, event| {
-            if event == webkit::LoadEvent::Finished {
-                t.set(0);
-            }
+        // Bumped by every load that starts, so a retry due after you went elsewhere is dropped.
+        let loads = Rc::new(Cell::new(0u64));
+        let (t, l) = (tries.clone(), loads.clone());
+        view.connect_load_changed(move |_, event| match event {
+            // Finished also follows a failed load, so only a page that committed resets the tries.
+            webkit::LoadEvent::Committed => t.set(0),
+            webkit::LoadEvent::Started => l.set(l.get() + 1),
+            _ => {}
         });
         view.connect_load_failed(move |view, _, uri, error| {
             // WebKitGTK 2.5x's network process hands a lookup that failed on as GIO's "cancelled" (a stop
@@ -662,9 +668,9 @@ impl Browser {
             let unresolved = error.kind::<gio::ResolverError>().is_some() || error.message().contains("resolving") || error.matches(gio::IOErrorEnum::Cancelled);
             if unresolved && tries.get() < 2 && !error.matches(webkit::NetworkError::Cancelled) {
                 tries.set(tries.get() + 1);
-                let (view, uri) = (view.downgrade(), uri.to_string());
+                let (view, uri, loads, at) = (view.downgrade(), uri.to_string(), loads.clone(), loads.get());
                 glib::timeout_add_seconds_local_once(2 * tries.get(), move || {
-                    if let Some(view) = view.upgrade() {
+                    if let Some(view) = view.upgrade().filter(|_| loads.get() == at) {
                         view.load_uri(&uri);
                     }
                 });
@@ -703,7 +709,7 @@ mod tests {
         std::fs::write(&text, "key = value\n").unwrap();
         std::fs::write(&binary, [0x7f, b'E', 0, 1]).unwrap();
         let uri = |p: &std::path::Path| gtk::gio::File::for_path(p).uri().to_string();
-        assert_eq!(super::local_text(&uri(&text)).as_deref(), Some(&b"key = value\n"[..]));
+        assert_eq!(super::local_text(&uri(&text)).as_deref(), Some(&b"\xEF\xBB\xBFkey = value\n"[..]));
         assert_eq!(super::local_text(&uri(&binary)), None);
         assert_eq!(super::local_text(&uri(&dir)), None);
         assert_eq!(super::local_text("https://example.com/notes.conf"), None);

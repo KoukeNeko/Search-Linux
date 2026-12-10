@@ -272,7 +272,7 @@ impl Browser {
         let b = self.clone();
         toolbar.connect_activate(move |_, _| b.device_toggle());
         self.window.add_action(&toolbar);
-        app.set_accels_for_action("win.device-toolbar", &["<Ctrl><Shift>m"]);
+        app.set_accels_for_action("win.device-toolbar", &["<Ctrl><Alt><Shift>m"]);
         let rotate = gio::SimpleAction::new("device-rotate", None);
         let b = self.clone();
         rotate.connect_activate(move |_, _| b.device_change(|e| e.landscape = !e.landscape));

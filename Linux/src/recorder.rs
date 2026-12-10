@@ -458,7 +458,9 @@ impl Browser {
 
 /// Where recordings are saved and opened from first: never the folder Search was started in.
 pub fn downloads() -> gio::File {
-    gio::File::for_path(glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir))
+    // As the browser's downloads (prefs.rs), ~/Downloads without user-dirs, home only if that isn't there.
+    let folder = glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(|| glib::home_dir().join("Downloads"));
+    gio::File::for_path(if folder.is_dir() { folder } else { glib::home_dir() })
 }
 
 /// Until the page has loaded, at most 20 s.

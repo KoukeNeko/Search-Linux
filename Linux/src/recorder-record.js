@@ -1,7 +1,8 @@
 // The Recorder's listening (recorder.rs), in its own world, after recorder-selectors.js: it listens
 // before the page can stop an event, and posts each step the person makes (isTrusted only).
 // From the Mac's Recorder.swift.
-if (window.__searchRecorder) return true;
+// One left from an earlier recording (a page kept for Back missed its Stop) gives way to this one.
+if (window.__searchRecorder) window.__searchRecorder.stop();
 const channel = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers["search-recorder"];
 if (!channel) return false;
 const post = (message) => { try { channel.postMessage(JSON.stringify(message)); } catch (e) {} };

@@ -836,8 +836,17 @@ impl Browser {
                 b.status.set_label(&link);
             }
         });
-        let b = self.clone();
+        // A window opened from the page's own menu (Open Image in New Window) is your click, though
+        // WebKit doesn't call it a gesture; the menu counts as up a moment after it closes, as its item runs then.
+        let menu_up = Rc::new(Cell::new(false));
+        let m = menu_up.clone();
+        view.connect_context_menu_dismissed(move |_| {
+            let m = m.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || m.set(false));
+        });
+        let (b, m) = (self.clone(), menu_up.clone());
         view.connect_context_menu(move |view, menu, hit| {
+            m.set(true);
             b.selection_menu(menu, hit);
             b.ext_context_menu(view, menu, hit);
             false
@@ -927,7 +936,7 @@ impl Browser {
             // said, as Safari does (the Mac's BlockedPopups).
             // shortcut: allowed by the tab's site, so a frame of another site on its page gets through too; WebKitGTK names no asking frame's origin.
             let allowed = address::site(&opener.uri().unwrap_or_default()).is_some_and(|s| b.settings.borrow().popups_allowed.contains(&s));
-            if !action.is_user_gesture() && !allowed {
+            if !action.is_user_gesture() && !menu_up.get() && !allowed {
                 b.popup_blocked(opener, action.request().and_then(|r| r.uri()).map(String::from));
                 return None;
             }
@@ -947,7 +956,8 @@ impl Browser {
                 let s = b.settings.borrow();
                 s.shield && address::site(&here).is_none_or(|site| !shield::paused(&s.shield_paused, &site))
             };
-            let suspect = !allowed && shielded && popunders::mouse_press(&p).is_some_and(|link| popunders::refuses(&target, &here, &link, false));            let page = b.add_page("", None, private, Some(&p));
+            let suspect = !allowed && shielded && popunders::mouse_press(&p).is_some_and(|link| popunders::refuses(&target, &here, &link, false));
+            let page = b.add_page("", None, private, Some(&p));
             let view = b.make_view(&page, private, Some(opener));
             let holder = b.tab(&page, |t| {
                 t.view = Some(view.clone());
@@ -2245,6 +2255,12 @@ impl Browser {
             let marks = gtk::Box::builder().spacing(2).build();
             b.capture_marks(&page, &marks);
             line.append(&marks);
+            // The tab bar's indicator (a coding agent's tab) in the row too.
+            let indicator = gtk::Image::new();
+            page.bind_property("indicator-icon", &indicator, "gicon").sync_create().build();
+            page.bind_property("indicator-icon", &indicator, "visible").transform_to(|_, icon: Option<gio::Icon>| Some(icon.is_some())).sync_create().build();
+            page.bind_property("indicator-tooltip", &indicator, "tooltip-text").sync_create().build();
+            line.append(&indicator);
             line.append(&pin);
             line.append(&close);
             // Its pin and close shown as it is pinned or not, and the title as icons-only says.
@@ -2512,6 +2528,10 @@ impl Browser {
         });
 
         action!("tabs-in-sidebar", ["<Ctrl><Shift>s"], !self.settings.borrow().tabs_on_top, |b| {
+            // In a Markdown document the keys are its Save As, as its menu says.
+            if let Some(page) = b.current().filter(markdown::showing) {
+                return b.save_markdown(&page, true, |_| {});
+            }
             let top = {
                 let mut settings = b.settings.borrow_mut();
                 settings.tabs_on_top = !settings.tabs_on_top;
@@ -2543,6 +2563,9 @@ impl Browser {
             b.save_settings();
         });
         action!("fold", ["<Ctrl>s"], |b| {
+            if let Some(page) = b.current().filter(markdown::showing) {
+                return b.save_markdown(&page, false, |_| {});
+            }
             {
                 let mut settings = b.settings.borrow_mut();
                 settings.folded = !settings.folded;

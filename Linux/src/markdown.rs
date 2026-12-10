@@ -444,7 +444,7 @@ impl Browser {
     }
 
     /// Save, or Save As; `then` is told whether it was saved.
-    fn save_markdown(self: &Rc<Self>, page: &adw::TabPage, copy: bool, then: impl FnOnce(bool) + 'static) {
+    pub(crate) fn save_markdown(self: &Rc<Self>, page: &adw::TabPage, copy: bool, then: impl FnOnce(bool) + 'static) {
         let Some(shown) = shown(page) else { return then(false) };
         if !copy {
             let saved = self.write_markdown(page, &shown, None);
