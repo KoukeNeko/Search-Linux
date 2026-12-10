@@ -66,9 +66,12 @@ impl Browser {
         }
     }
 
+    /// The login goes in as the function's arguments, never written into its text (the Mac's).
     fn fill_login(view: &webkit::WebView, user: &str, password: &str) {
-        let script = format!("window.__searchFill && window.__searchFill({}, {})", serde_json::json!(user), serde_json::json!(password));
-        view.evaluate_javascript(&script, Some(WORLD), None, NO_CANCEL, |_| {});
+        let args = glib::VariantDict::new(None);
+        args.insert("user", user);
+        args.insert("password", password);
+        view.call_async_javascript_function("if (window.__searchFill) window.__searchFill(user, password);", Some(&args.end()), Some(WORLD), None, NO_CANCEL, |_| {});
     }
 
     /// What logins.js says: a page with a password field, a sign-in sent, or the caret in a sign-in box.
@@ -322,7 +325,7 @@ impl Browser {
                     }
                     secrets::password(&item, move |password| match password {
                         Some(password) => {
-                            b.window.clipboard().set_text(&password);
+                            copy_secret(&b.window.clipboard(), &password);
                             b.toast("Password copied");
                         }
                         None => b.toast("The keyring stayed locked"),
@@ -393,6 +396,23 @@ fn csv(text: &str) -> Vec<Vec<String>> {
         rows.push(row);
     }
     rows
+}
+
+/// A password on the clipboard (the Mac's): marked as one for clipboard managers, KDE's mark that
+/// Klipper and others keep out of their history, and gone after 90 seconds if still there.
+fn copy_secret(clipboard: &gdk::Clipboard, password: &str) {
+    let provider = gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_value(&password.to_value()),
+        // shortcut: GTK's X11 backend lists this slash-less type but won't serve its bytes (Wayland does); revisit if GTK fixes that.
+        gdk::ContentProvider::for_bytes("x-kde-passwordManagerHint", &glib::Bytes::from_static(b"secret")),
+    ]);
+    clipboard.set_content(Some(&provider)).ok();
+    let clipboard = clipboard.downgrade();
+    glib::timeout_add_seconds_local_once(90, move || {
+        if let Some(clipboard) = clipboard.upgrade().filter(|c| c.content().as_ref() == Some(&provider)) {
+            clipboard.set_content(None::<&gdk::ContentProvider>).ok();
+        }
+    });
 }
 
 #[cfg(test)]

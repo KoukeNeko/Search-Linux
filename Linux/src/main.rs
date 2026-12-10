@@ -809,6 +809,8 @@ impl Browser {
             // The space's sign-ins: its own session, or the profile's (spaces.rs).
             None => builder.web_context(&self.context).network_session(&self.space_network()).build(),
         };
+        // A click or key on an extension's page in the tab is its user gesture.
+        extensions::watch_touch(&view);
         content.register_script_message_handler(WORLD, Some(WORLD));
         self.ext_attach(&content, page, private);
         self.add_logins(&content, private);
@@ -2266,7 +2268,7 @@ impl Browser {
             // Taken out of its holder, the page and its process are really gone.
             let tab = b.state.borrow_mut().remove(page);
             if let Some(tab) = tab {
-                b.ext_tab_removed(tab.id, tab.view.as_ref());
+                b.ext_tab_removed(tab.id, tab.view.as_ref(), tab.private);
                 tab.holder.set_child(gtk::Widget::NONE);
                 // Checked in development builds: nothing may still hold it a moment later.
                 if let Some(view) = tab.view.as_ref().filter(|_| cfg!(debug_assertions)).map(|view| view.downgrade()) {

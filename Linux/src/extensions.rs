@@ -131,6 +131,9 @@ pub struct Installed {
     pub seen: String,
     /// Optional permissions it was granted.
     pub granted: Vec<String>,
+    /// The access you agreed to (`asks`), at install or at Reload's question: a manifest that
+    /// asks for more is held to it until you agree again (ext_reload). None before this was kept.
+    pub agreed: Option<Vec<String>>,
 }
 
 /// Kept per extension in extensions/<id>.json.
@@ -312,6 +315,200 @@ pub fn host_patterns(manifest: &Value) -> Vec<String> {
 
 fn permissions(manifest: &Value) -> Vec<String> {
     strings(&manifest["permissions"]).into_iter().filter(|p| !p.contains("://") && p != "<all_urls>").collect()
+}
+
+/// Everything a manifest asks for that you are asked about: its permissions, the sites it
+/// reaches and those its content scripts run on.
+fn asks(manifest: &Value) -> Vec<String> {
+    let mut all = permissions(manifest);
+    all.extend(host_patterns(manifest));
+    all.extend(manifest["content_scripts"].as_array().into_iter().flatten().flat_map(|s| strings(&s["matches"])));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// A manifest held to what was agreed (`asks`): what it asks for beyond is left out.
+fn held_to(manifest: &mut Value, agreed: &[String]) {
+    let ok = |p: &Value| p.as_str().is_some_and(|p| agreed.iter().any(|a| a == p));
+    for key in ["permissions", "host_permissions"] {
+        if let Some(list) = manifest[key].as_array_mut() {
+            list.retain(ok);
+        }
+    }
+    if let Some(scripts) = manifest["content_scripts"].as_array_mut() {
+        for script in scripts.iter_mut() {
+            if let Some(list) = script["matches"].as_array_mut() {
+                list.retain(ok);
+            }
+        }
+        scripts.retain(|s| s["matches"].as_array().is_some_and(|m| !m.is_empty()));
+    }
+}
+
+/// Chrome's namespaces held to a permission (the Mac's ExtensionShims.gates): the name under
+/// chrome.*, the prefix of its calls here ("" for one ext_api.js answers alone), and the
+/// permissions any one of which opens it.
+const GATES: &[(&str, &str, &[&str])] = &[
+    ("bookmarks", "bookmarks.", &["bookmarks"]),
+    ("history", "history.", &["history"]),
+    ("downloads", "downloads.", &["downloads"]),
+    ("sessions", "sessions.", &["sessions"]),
+    ("topSites", "topSites.", &["topSites"]),
+    ("browsingData", "browsingData.", &["browsingData"]),
+    ("userScripts", "userScripts.", &["userScripts"]),
+    ("scripting", "scripting.", &["scripting"]),
+    ("identity", "identity.", &["identity"]),
+    ("notifications", "notifications.", &["notifications"]),
+    ("tts", "tts.", &["tts"]),
+    ("tabGroups", "tabGroups.", &["tabGroups"]),
+    ("fontSettings", "fontSettings.", &["fontSettings"]),
+    ("proxy", "proxy.", &["proxy"]),
+    ("privacy", "privacy.", &["privacy"]),
+    ("cookies", "cookies.", &["cookies"]),
+    ("alarms", "alarms.", &["alarms"]),
+    ("storage", "storage.", &["storage"]),
+    ("contextMenus", "menus.", &["contextMenus", "menus"]),
+    ("menus", "menus.", &["contextMenus", "menus"]),
+    ("declarativeNetRequest", "dnr.", &["declarativeNetRequest", "declarativeNetRequestWithHostAccess"]),
+    ("webNavigation", "webNavigation.", &["webNavigation"]),
+    ("webRequest", "webRequest.", &["webRequest"]),
+    ("offscreen", "offscreen.", &["offscreen"]),
+    ("sidePanel", "sidePanel.", &["sidePanel"]),
+    ("idle", "", &["idle"]),
+    ("power", "", &["power"]),
+    ("system.cpu", "", &["system.cpu"]),
+    ("system.memory", "", &["system.memory"]),
+    ("system.storage", "", &["system.storage"]),
+    ("system.display", "", &["system.display"]),
+    ("contentSettings", "", &["contentSettings"]),
+    ("debugger", "", &["debugger"]),
+    ("desktopCapture", "", &["desktopCapture"]),
+    ("tabCapture", "", &["tabCapture"]),
+    ("declarativeContent", "", &["declarativeContent"]),
+];
+
+/// The permissions any one of which a call needs; None for one every extension has.
+fn gate(call: &str) -> Option<&'static [&'static str]> {
+    match call {
+        "tabs.group" | "tabs.ungroup" => Some(&["tabGroups"]),
+        "management.get" | "management.getAll" => Some(&["management"]),
+        _ => GATES.iter().find(|g| !g.1.is_empty() && call.starts_with(g.1)).map(|g| g.2),
+    }
+}
+
+/// The chrome.* namespaces left out of an extension's places: those it names no permission for,
+/// required or optional, as Chrome leaves them out (ext_api.js).
+fn absent(manifest: &Value) -> Vec<&'static str> {
+    let named: Vec<String> = strings(&manifest["permissions"]).into_iter().chain(strings(&manifest["optional_permissions"])).collect();
+    GATES.iter().filter(|g| !g.2.iter().any(|p| named.iter().any(|n| n == p))).map(|g| g.0).collect()
+}
+
+/// Where an extension may send a tab (the Mac's mayOpen): never javascript:, which would run its
+/// code in whatever page the tab shows, nor a file on this computer. Chrome refuses both. The
+/// address is read as WebKit will: tabs and newlines dropped, leading spaces and controls too.
+fn may_open(url: &str) -> Result<(), String> {
+    let url: String = url.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let scheme = url.trim_start_matches(|c: char| c <= ' ').split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+    match scheme.as_str() {
+        "javascript" | "file" => Err(format!("Cannot navigate to a {scheme}: URL.")),
+        _ => Ok(()),
+    }
+}
+
+/// A tab as an extension that may not see its page gets it: without its address, title and icon.
+fn blank_tab(tab: &mut Value) {
+    if let Some(t) = tab.as_object_mut() {
+        for key in ["url", "pendingUrl", "title", "favIconUrl"] {
+            t.remove(key);
+        }
+    }
+}
+
+/// Whether the pattern `wanted` lies within `had`, as permissions.contains reads it.
+fn within(had: &str, wanted: &str) -> bool {
+    had == "<all_urls>" || had == wanted || (wanted != "<all_urls>" && matches(had, &wanted.replace('*', "x")))
+}
+
+/// Whether permissions.request may ask for `wanted`: only permissions the manifest names, required
+/// or optional, and sites within those it lists, as in Chrome and the Mac.
+fn requestable(manifest: &Value, wanted: &Value) -> Result<(), String> {
+    let optional = strings(&manifest["optional_permissions"]);
+    let named: Vec<String> = permissions(manifest).into_iter().chain(optional.iter().cloned()).collect();
+    let mut sites = host_patterns(manifest);
+    sites.extend(strings(&manifest["optional_host_permissions"]));
+    sites.extend(optional.into_iter().filter(|p| p.contains("://") || p == "<all_urls>"));
+    let listed = strings(&wanted["permissions"]).iter().all(|p| named.contains(p)) && strings(&wanted["origins"]).iter().all(|o| sites.iter().any(|s| within(s, o)));
+    if listed {
+        Ok(())
+    } else {
+        Err("Only permissions specified in the manifest may be requested.".into())
+    }
+}
+
+/// Chrome's least for a Manifest V3 extension's own pages (the Mac's minimumPagesPolicy).
+const MINIMUM_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'";
+
+/// The Content-Security-Policy an extension's page at `path` is served with, as Chrome holds it:
+/// a sandboxed page its sandbox's; Manifest V3 the manifest's, with the minimum beside it as a
+/// second policy (the Mac's holdingPagesPolicy); Manifest V2 the manifest's or Chrome's default.
+fn page_policy(manifest: &Value, path: &str) -> String {
+    let given = &manifest["content_security_policy"];
+    if strings(&manifest["sandbox"]["pages"]).iter().any(|p| glob(p.trim_start_matches('/'), path)) {
+        let default = "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src 'self'";
+        return given["sandbox"].as_str().unwrap_or(default).to_string();
+    }
+    if manifest["manifest_version"] == 3 {
+        return match given["extension_pages"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(policy) => format!("{policy}, {MINIMUM_POLICY}"),
+            None => MINIMUM_POLICY.to_string(),
+        };
+    }
+    given.as_str().unwrap_or("script-src 'self' blob: filesystem:; object-src 'self'").to_string()
+}
+
+thread_local! {
+    /// When you last clicked or typed in each extension's pages, or used its button, menu item or
+    /// shortcut: Chrome's user gesture (the Mac's Extensions.clicked and touched).
+    static TOUCHED: RefCell<HashMap<String, i64>> = RefCell::default();
+    /// activeTab: the tab and site each extension was last invoked on.
+    static ACTIVE: RefCell<HashMap<String, (u32, String)>> = RefCell::default();
+    /// The files each extension downloaded itself: the only ones downloads.open opens for it.
+    static OWN_DOWNLOADS: RefCell<HashSet<(String, String)>> = RefCell::default();
+}
+
+fn touched(id: &str) {
+    TOUCHED.with_borrow_mut(|t| t.insert(id.to_string(), glib::monotonic_time()));
+}
+
+/// Whether you did something in this extension in the last `seconds` (the Mac's justUsed).
+fn just_used(id: &str, seconds: i64) -> bool {
+    TOUCHED.with_borrow(|t| t.get(id).is_some_and(|when| glib::monotonic_time() - when < seconds * 1_000_000))
+}
+
+/// scheme://host:port of an address, "" for one with no host.
+fn site_of(url: &str) -> String {
+    glib::Uri::parse(url, glib::UriFlags::NONE).ok().and_then(|u| Some(format!("{}://{}:{}", u.scheme(), u.host()?, u.port()))).unwrap_or_default()
+}
+
+/// Whether activeTab gives extension `id` the page `url` in tab `tab`.
+fn active_on(id: &str, tab: u32, url: &str) -> bool {
+    ACTIVE.with_borrow(|a| a.get(id).is_some_and(|(t, site)| *t == tab && !site.is_empty() && *site == site_of(url)))
+}
+
+/// Clicks and keys in a web view, told as touches of the extension whose page it shows.
+pub fn watch_touch(view: &webkit::WebView) {
+    let watch = gtk::EventControllerLegacy::new();
+    watch.set_propagation_phase(gtk::PropagationPhase::Capture);
+    watch.connect_event(|watch, event| {
+        let pressed = matches!(event.event_type(), gdk::EventType::ButtonPress | gdk::EventType::KeyPress | gdk::EventType::TouchBegin);
+        let page = watch.widget().and_downcast::<webkit::WebView>().and_then(|v| v.uri());
+        if let Some(id) = page.as_deref().filter(|_| pressed).and_then(|u| u.strip_prefix(&format!("{SCHEME}://"))).and_then(|r| r.split('/').next()) {
+            touched(id);
+        }
+        glib::Propagation::Proceed
+    });
+    view.add_controller(watch);
 }
 
 /// A host as a match pattern or an address writes it, and the port it names, if any.
@@ -685,6 +882,10 @@ impl Ext {
             std::fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
         };
         let mut localized = manifest.clone();
+        // What you agreed to, at most: a folder that asks for more waits for Reload's question.
+        if let Some(agreed) = &info.agreed {
+            held_to(&mut localized, agreed);
+        }
         for key in ["name", "short_name", "description"] {
             if let Some(text) = manifest[key].as_str() {
                 localized[key] = json!(localize(text, &messages));
@@ -761,6 +962,21 @@ impl Ext {
         permissions(&self.manifest).iter().any(|p| p == permission) || self.info.granted.iter().any(|p| p == permission)
     }
 
+    /// The sites it may reach: its host permissions and those granted since.
+    fn sites(&self) -> Vec<String> {
+        host_patterns(&self.manifest).into_iter().chain(self.info.granted.iter().filter(|g| g.contains("://") || *g == "<all_urls>").cloned()).collect()
+    }
+
+    /// Whether the sites it may reach take in `url`.
+    fn reaches(&self, url: &str) -> bool {
+        self.sites().iter().any(|h| matches(h, url))
+    }
+
+    /// Whether it may run code on `url`: a site it reaches or one its manifest's content scripts run on.
+    fn may_script(&self, url: &str) -> bool {
+        self.reaches(url) || self.manifest["content_scripts"].as_array().into_iter().flatten().flat_map(|s| strings(&s["matches"])).any(|m| matches(&m, url))
+    }
+
     fn config(&self, kind: &str, handler: &str, token: &str) -> String {
         let config = json!({
             "id": self.info.id,
@@ -770,6 +986,7 @@ impl Ext {
             "manifest": self.manifest,
             "messages": self.messages,
             "language": ui_language(),
+            "absent": absent(&self.manifest),
         });
         format!("const SEARCH_EXT = {config};\n")
     }
@@ -854,7 +1071,11 @@ impl Browser {
         let installed: Vec<Installed> = store::read("extensions.json");
         for info in installed {
             match Ext::open(info.clone()) {
-                Ok(ext) => self.exts.borrow_mut().push(ext),
+                Ok(mut ext) => {
+                    // Kept from before agreed was: what it asks for now is what you have.
+                    ext.info.agreed.get_or_insert_with(|| asks(&ext.manifest));
+                    self.exts.borrow_mut().push(ext);
+                }
                 Err(trouble) => eprintln!("search: extension {} does not open: {trouble}", info.id),
             }
         }
@@ -991,11 +1212,12 @@ impl Browser {
         });
         if !background {
             self.ext(id, |e| e.pages.push(view.downgrade()));
+            watch_touch(&view);
         }
         // A page's window.open, as in Chrome: a tab.
         let b = self.clone();
         view.connect_create(move |_, action| {
-            if let Some(url) = action.request().and_then(|r| r.uri()) {
+            if let Some(url) = action.request().and_then(|r| r.uri()).filter(|u| may_open(u).is_ok()) {
                 b.open(&url);
             }
             None
@@ -1028,13 +1250,18 @@ impl Browser {
                 }
                 // A devtools page and its panels' frames get chrome.devtools for the tab they inspect.
                 if let Some(inspecting) = asker.as_ref().and_then(devtools::inspecting) {
-                    return Ok((format!("(function(){{{}SEARCH_EXT.devtools = {inspecting};\n{API}\n}})();\n", e.config("devtools", PAGE_HANDLER, &e.token)).into_bytes(), "text/javascript"));
+                    return Ok((format!("(function(){{{}SEARCH_EXT.devtools = {inspecting};\n{API}\n}})();\n", e.config("devtools", PAGE_HANDLER, &e.token)).into_bytes(), "text/javascript", None));
                 }
                 let kind = if asker.is_some() && asker == e.background { "background" } else { "page" };
-                return Ok((e.api(kind, PAGE_HANDLER, &e.token).into_bytes(), "text/javascript"));
+                return Ok((e.api(kind, PAGE_HANDLER, &e.token).into_bytes(), "text/javascript", None));
             }
             if path == "_search/background.html" {
-                return Ok((e.generated_background().into_bytes(), "text/html"));
+                let worker = &e.manifest["background"];
+                // shortcut: a classic worker that calls importScripts gets eval too, which ext_api.js's
+                // importScripts runs its files with, a page having none; until that loads them otherwise.
+                let imports = worker["type"] != "module" && worker["service_worker"].as_str().and_then(|w| e.read(w)).is_some_and(|t| t.contains("importScripts"));
+                let policy = if imports { MINIMUM_POLICY.replacen("'self'", "'self' 'unsafe-eval'", 1) } else { page_policy(&e.manifest, &path) };
+                return Ok((e.generated_background().into_bytes(), "text/html", Some(policy)));
             }
             if !own && !e.web_accessible(&path, &page) {
                 return Err("Not a web accessible resource".into());
@@ -1047,12 +1274,13 @@ impl Browser {
             let mime = mime_of(&real);
             let data = std::fs::read(&real).map_err(|e| e.to_string())?;
             if mime == "text/html" {
-                return Ok((with_api(&String::from_utf8_lossy(&data)).into_bytes(), mime));
+                let policy = page_policy(&e.manifest, if path.is_empty() { "index.html" } else { &path });
+                return Ok((with_api(&String::from_utf8_lossy(&data)).into_bytes(), mime, Some(policy)));
             }
-            Ok((data, mime))
+            Ok((data, mime, None))
         });
         match found {
-            Some(Ok((data, mime))) => {
+            Some(Ok((data, mime, policy))) => {
                 let len = data.len() as i64;
                 let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
                 let response = webkit::URISchemeResponse::new(&stream, len);
@@ -1061,6 +1289,9 @@ impl Browser {
                 let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
                 headers.append("Access-Control-Allow-Origin", "*");
                 headers.append("Cache-Control", "no-cache");
+                if let Some(policy) = policy {
+                    headers.append("Content-Security-Policy", &policy);
+                }
                 response.set_http_headers(headers);
                 request.finish_with_response(&response);
             }
@@ -1296,8 +1527,33 @@ impl Browser {
         if name == "_execute_action" || name == "_execute_browser_action" || name == "_execute_page_action" {
             return self.ext_click(id, None);
         }
-        let tab = self.current().map(|p| self.tab_info(&p));
+        self.ext_invoked(id);
+        let tab = self.current().and_then(|p| self.ext_tab(id, &p));
         self.ext_emit(Some(id), "commands.onCommand", json!([name, tab]), false);
+    }
+
+    /// You used extension `id`, its button, a menu item of its or its shortcut: a user gesture,
+    /// and with activeTab, the tab in front while it stays on its site, as in Chrome.
+    fn ext_invoked(&self, id: &str) {
+        touched(id);
+        let front = self.current().and_then(|p| self.tab(&p, |t| (!t.private).then(|| (t.id, t.url.clone())))).flatten();
+        if let Some((tab, url)) = front.filter(|_| self.ext(id, |e| e.has("activeTab")) == Some(true)) {
+            ACTIVE.with_borrow_mut(|a| a.insert(id.to_string(), (tab, site_of(&url))));
+        }
+    }
+
+    /// A tab as extension `id` may have it: none of a private tab, and its address, title and
+    /// icon only with "tabs", a host permission for its site, or activeTab on it, as in Chrome.
+    fn ext_tab(&self, id: &str, page: &adw::TabPage) -> Option<Value> {
+        if self.tab(page, |t| t.private) != Some(false) {
+            return None;
+        }
+        let mut tab = self.tab_info(page);
+        let (number, url) = (tab["id"].as_u64().unwrap_or(0) as u32, tab["url"].as_str().unwrap_or("").to_string());
+        if !(self.ext(id, |e| e.has("tabs") || e.reaches(&url)).unwrap_or(false) || active_on(id, number, &url)) {
+            blank_tab(&mut tab);
+        }
+        Some(tab)
     }
 
     // ---- Messages
@@ -1601,8 +1857,9 @@ impl Browser {
         })
     }
 
+    /// A tab by its id, as extensions number them: never a private one, which they don't see.
     fn page_by_id(&self, id: u32) -> Option<adw::TabPage> {
-        self.state.borrow().iter().find(|(_, t)| t.id == id).map(|(p, _)| p.clone())
+        self.state.borrow().iter().find(|(_, t)| t.id == id && !t.private).map(|(p, _)| p.clone())
     }
 
     /// chrome.tabGroups, tabs.group and tabs.ungroup, as the Mac's ExtensionShims answer them
@@ -1697,10 +1954,15 @@ impl Browser {
     pub fn ext_auth(self: &Rc<Self>, view: &webkit::WebView, request: &webkit::AuthenticationRequest) -> bool {
         thread_local!(static RETRIES: Cell<u32> = const { Cell::new(0) });
         let proxy = request.is_for_proxy();
-        let ids: Vec<String> = if proxy {
+        // A private tab's: no extension is told of it, as in Chrome for one not let into private tabs.
+        let private = self.page_of_view(view).and_then(|p| self.tab(&p, |t| t.private)) == Some(true);
+        let url = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        let ids: Vec<String> = if private {
+            Vec::new()
+        } else if proxy {
             crate::proxy::extension_owner().filter(|id| self.ext(id, |e| e.info.enabled && e.has("webRequest")).unwrap_or(false)).into_iter().collect()
         } else {
-            self.exts.borrow().iter().filter(|e| e.info.enabled && e.has("webRequest")).map(|e| e.info.id.clone()).collect()
+            self.exts.borrow().iter().filter(|e| e.info.enabled && e.has("webRequest") && e.reaches(&url)).map(|e| e.info.id.clone()).collect()
         };
         // A proxy of the desktop's own: WebKit asks.
         if proxy && ids.is_empty() {
@@ -1716,7 +1978,7 @@ impl Browser {
             }
             return true;
         }
-        let tab = self.page_of_view(view).and_then(|p| self.tab(&p, |t| t.id)).map_or(json!(-1), |t| json!(t));
+        let tab =self.page_of_view(view).and_then(|p| self.tab(&p, |t| t.id)).map_or(json!(-1), |t| json!(t));
         let scheme = match request.scheme() {
             webkit::AuthenticationScheme::HttpDigest => "digest",
             webkit::AuthenticationScheme::Ntlm => "ntlm",
@@ -1752,7 +2014,7 @@ impl Browser {
     fn target_page(&self, tab: &Value) -> Result<adw::TabPage, String> {
         match tab.as_u64() {
             Some(id) => self.page_by_id(id as u32).ok_or_else(|| format!("No tab with id: {id}.")),
-            None => self.current().ok_or_else(|| "No tab".to_string()),
+            None => self.current().filter(|p| self.tab(p, |t| !t.private) == Some(true)).ok_or_else(|| "No tab".to_string()),
         }
     }
 
@@ -1804,6 +2066,11 @@ impl Browser {
         let allowed_in_content = ["runtime.sendMessage", "runtime.connect", "port.post", "port.disconnect", "runtime.userScriptMessage", "runtime.openOptionsPage"];
         if content && !call.starts_with("storage.") && !allowed_in_content.contains(&call) {
             return reply(Err(format!("{call} is not available to content scripts")));
+        }
+        // Held here to what its manifest asked for, or was granted since: ext_api.js runs beside the
+        // extension's own code, so leaving the namespace out there stops only the honest.
+        if let Some(needed) = gate(call).filter(|needed| !self.ext(id, |e| needed.iter().any(|p| e.has(p))).unwrap_or(false)) {
+            return reply(Err(format!("The extension never asked for “{}”", needed[0])));
         }
         match call {
             // -- runtime and messaging
@@ -1907,7 +2174,8 @@ impl Browser {
                     .iter()
                     .filter(|p| info["active"].as_bool().is_none_or(|a| a == (current.as_ref() == Some(*p))))
                     .filter(|p| info["pinned"].as_bool().is_none_or(|a| a == p.is_pinned()))
-                    .map(|p| self.tab_info(p))
+                    // Matched on what it may see: an address it may not read matches no url filter.
+                    .filter_map(|p| self.ext_tab(id, p))
                     .filter(|t| {
                         let urls: Vec<String> = match &info["url"] {
                             Value::String(s) => vec![s.clone()],
@@ -1922,12 +2190,11 @@ impl Browser {
                     .collect();
                 reply(Ok(Value::Array(tabs)));
             }
-            c if c.starts_with("tabGroups.") && !self.ext(id, |e| e.has("tabGroups")).unwrap_or(false) => reply(Err(format!("{c} needs the \"tabGroups\" permission"))),
             "tabs.group" | "tabs.ungroup" | "tabGroups.get" | "tabGroups.query" | "tabGroups.update" | "tabGroups.move" => reply(self.ext_groups(call, &args)),
-            "tabs.get" => reply(self.target_page(&arg(0)).map(|p| self.tab_info(&p))),
+            "tabs.get" => reply(self.target_page(&arg(0)).map(|p| self.ext_tab(id, &p).unwrap_or(Value::Null))),
             "tabs.getCurrent" => reply(Ok(match &ctx {
-                Ctx::Page(_, Some(page)) => self.tab_info(page),
-                Ctx::Page(view, None) => self.page_of_view(view).map_or(Value::Null, |p| self.tab_info(&p)),
+                Ctx::Page(_, Some(page)) => self.ext_tab(id, page).unwrap_or(Value::Null),
+                Ctx::Page(view, None) => self.page_of_view(view).and_then(|p| self.ext_tab(id, &p)).unwrap_or(Value::Null),
                 _ => Value::Null,
             })),
             "tabs.create" | "windows.create" => {
@@ -1938,6 +2205,9 @@ impl Browser {
                 }
                 .map(|u| self.ext_resolve(id, &u))
                 .unwrap_or_default();
+                if let Err(e) = may_open(&url) {
+                    return reply(Err(e));
+                }
                 let page = if props["active"] == false || props["focused"] == false {
                     let page = self.add_page(&url, None, false, None);
                     self.save_soon();
@@ -1948,15 +2218,18 @@ impl Browser {
                 if props["pinned"] == true {
                     self.tabs.set_page_pinned(&page, true);
                 }
-                let tab = self.tab_info(&page);
+                let tab = self.ext_tab(id, &page).unwrap_or(Value::Null);
                 reply(Ok(if call == "windows.create" { json!({"id": 1, "focused": true, "tabs": [tab], "type": "normal", "state": "normal", "incognito": false, "alwaysOnTop": false}) } else { tab }));
             }
             "tabs.update" => {
                 let props = arg(1);
                 match self.target_page(&arg(0)) {
                     Ok(page) => {
-                        if let Some(url) = props["url"].as_str() {
-                            self.load(&page, &self.ext_resolve(id, url));
+                        if let Some(url) = props["url"].as_str().map(|u| self.ext_resolve(id, u)) {
+                            if let Err(e) = may_open(&url) {
+                                return reply(Err(e));
+                            }
+                            self.load(&page, &url);
                         }
                         if props["active"] == true || props["highlighted"] == true {
                             self.tabs.set_selected_page(&page);
@@ -1967,7 +2240,7 @@ impl Browser {
                         if let (Some(muted), Some(view)) = (props["muted"].as_bool(), self.view(&page)) {
                             view.set_is_muted(muted);
                         }
-                        reply(Ok(self.tab_info(&page)));
+                        reply(Ok(self.ext_tab(id, &page).unwrap_or(Value::Null)));
                     }
                     Err(e) => reply(Err(e)),
                 }
@@ -1997,7 +2270,7 @@ impl Browser {
             "tabs.duplicate" => match self.target_page(&arg(0)) {
                 Ok(page) => {
                     self.duplicate(&page);
-                    reply(Ok(self.current().map_or(Value::Null, |p| self.tab_info(&p))));
+                    reply(Ok(self.current().and_then(|p| self.ext_tab(id, &p)).unwrap_or(Value::Null)));
                 }
                 Err(e) => reply(Err(e)),
             },
@@ -2015,7 +2288,8 @@ impl Browser {
             },
             "tabs.highlight" => {
                 let first = arg(0)["tabs"].as_array().and_then(|t| t.first().cloned()).or_else(|| arg(0)["tabs"].as_u64().map(|t| json!(t)));
-                if let Some(page) = first.and_then(|i| i.as_u64()).and_then(|i| (i < self.tabs.n_pages() as u64).then(|| self.tabs.nth_page(i as i32))) {
+                let shown = |p: &adw::TabPage| self.tab(p, |t| !t.private) == Some(true);
+                if let Some(page) = first.and_then(|i| i.as_u64()).and_then(|i| (i < self.tabs.n_pages() as u64).then(|| self.tabs.nth_page(i as i32))).filter(shown) {
                     self.tabs.set_selected_page(&page);
                 }
                 reply(Ok(json!({"id": 1, "focused": true})));
@@ -2030,7 +2304,7 @@ impl Browser {
                 }
                 reply(Ok(Value::Null));
             }
-            "tabs.discard" => reply(self.target_page(&arg(0)).map(|p| self.tab_info(&p))),
+            "tabs.discard" => reply(self.target_page(&arg(0)).map(|p| self.ext_tab(id, &p).unwrap_or(Value::Null))),
             "tabs.sendMessage" => {
                 let Ok(page) = self.target_page(&arg(0)) else { return reply(Err("Could not establish connection. Receiving end does not exist.".into())) };
                 let Some(view) = self.view(&page) else { return reply(Err("Could not establish connection. Receiving end does not exist.".into())) };
@@ -2039,7 +2313,13 @@ impl Browser {
                 self.ext_ask(vec![(view, Some(format!("ext-{id}")))], message, move |answer| reply(Ok(answer.unwrap_or(Value::Null))));
             }
             "tabs.captureVisibleTab" => {
-                let Some(view) = self.current_view() else { return reply(Err("No tab".into())) };
+                // The tab in front, not a private one, and only with its site or activeTab on it, as in Chrome.
+                let Ok(page) = self.target_page(&Value::Null) else { return reply(Err("No tab".into())) };
+                let (number, url) = self.tab(&page, |t| (t.id, t.url.clone())).unwrap_or_default();
+                if !(self.ext(id, |e| e.reaches(&url)).unwrap_or(false) || active_on(id, number, &url)) {
+                    return reply(Err("Either the '<all_urls>' or 'activeTab' permission is required.".into()));
+                }
+                let Some(view) = self.view(&page) else { return reply(Err("No tab".into())) };
                 view.snapshot(webkit::SnapshotRegion::Visible, webkit::SnapshotOptions::NONE, NO_CANCEL, move |picture| match picture {
                     Ok(texture) => {
                         let png = texture.save_to_png_bytes();
@@ -2072,7 +2352,7 @@ impl Browser {
             },
             "windows.get" | "windows.getAll" => {
                 let populate = if call == "windows.get" { arg(1)["populate"] == true } else { arg(0)["populate"] == true };
-                let tabs: Value = if populate { Value::Array(self.pages().iter().map(|p| self.tab_info(p)).collect()) } else { Value::Null };
+                let tabs: Value = if populate { Value::Array(self.pages().iter().filter_map(|p| self.ext_tab(id, p)).collect()) } else { Value::Null };
                 let (width, height) = self.window.default_size();
                 let window = json!({"id": 1, "focused": self.window.is_active(), "top": 0, "left": 0, "width": width, "height": height, "incognito": false, "type": "normal", "state": if self.window.is_maximized() { "maximized" } else { "normal" }, "alwaysOnTop": false, "tabs": tabs});
                 reply(Ok(if call == "windows.get" { window } else { json!([window]) }));
@@ -2109,6 +2389,11 @@ impl Browser {
             "scripting.register" | "scripting.update" | "userScripts.register" | "userScripts.update" => {
                 let user = call.starts_with("userScripts");
                 let scripts: Vec<Value> = arg(0).as_array().cloned().unwrap_or_default();
+                // Only on sites it may reach: a script registered can't give it more, as in Chrome.
+                let hosts = self.ext(id, |e| e.sites()).unwrap_or_default();
+                if let Some(beyond) = scripts.iter().flat_map(|s| strings(&s["matches"])).find(|m| !hosts.iter().any(|h| within(h, m))) {
+                    return reply(Err(format!("Permission denied to register a content script for {beyond}: the extension's manifest doesn't ask for that site.")));
+                }
                 self.ext(id, |e| {
                     let list = if user { &mut e.kept.user_scripts } else { &mut e.kept.scripts };
                     for script in scripts {
@@ -2371,7 +2656,16 @@ impl Browser {
             "downloads.download" => {
                 let url = arg(0)["url"].as_str().unwrap_or("").to_string();
                 match self.space_network().download_uri(&url) {
-                    Some(_) => reply(Ok(json!(self.downloads.borrow().len() + 1))),
+                    Some(download) => {
+                        // Its own, for downloads.open.
+                        let ext_id = id.to_string();
+                        download.connect_finished(move |d| {
+                            if let Some(path) = d.destination() {
+                                OWN_DOWNLOADS.with_borrow_mut(|own| own.insert((ext_id.clone(), path.to_string())));
+                            }
+                        });
+                        reply(Ok(json!(self.downloads.borrow().len() + 1)))
+                    }
                     None => reply(Err("Download could not start".into())),
                 }
             }
@@ -2380,11 +2674,25 @@ impl Browser {
                 let list: Vec<Value> = self.downloads.borrow().iter().enumerate().map(|(i, k)| json!({"id": i + 1, "url": k.url, "finalUrl": k.url, "filename": k.path, "state": "complete", "exists": Path::new(&k.path).exists(), "startTime": k.date, "danger": "safe", "mime": "", "paused": false, "canResume": false, "error": null, "bytesReceived": 0, "totalBytes": 0, "fileSize": 0, "incognito": false})).filter(|d| query["query"].as_array().is_none_or(|q| q.iter().filter_map(|w| w.as_str()).all(|w| d["filename"].as_str().unwrap_or("").contains(w)))).take(query["limit"].as_u64().unwrap_or(1000) as usize).collect();
                 reply(Ok(Value::Array(list)));
             }
-            "downloads.open" => {
+            "downloads.open" | "downloads.show" => {
                 let path = arg(0).as_u64().and_then(|i| self.downloads.borrow().get((i as usize).saturating_sub(1)).map(|k| k.path.clone()));
-                if let Some(path) = path {
-                    self.open_file(&path);
+                let Some(path) = path else { return reply(Ok(Value::Null)) };
+                if call == "downloads.show" {
+                    self.open_file(&Path::new(&path).parent().map_or(path.clone(), |p| p.to_string_lossy().to_string()));
+                    return reply(Ok(Value::Null));
                 }
+                // As in Chrome and the Mac: its own permission, only just after you used the
+                // extension, and only a file it downloaded itself, not any of yours.
+                if !self.ext(id, |e| e.has("downloads.open")).unwrap_or(false) {
+                    return reply(Err("The extension never asked for “downloads.open”".into()));
+                }
+                if !just_used(id, 5) {
+                    return reply(Err("downloads.open() may only be called in response to a user gesture.".into()));
+                }
+                if !OWN_DOWNLOADS.with_borrow(|own| own.contains(&(id.to_string(), path.clone()))) {
+                    return reply(Err("Only a download this extension started can be opened by it".into()));
+                }
+                self.open_file(&path);
                 reply(Ok(Value::Null));
             }
             "downloads.showDefaultFolder" => {
@@ -2440,7 +2748,7 @@ impl Browser {
                 match entry {
                     Some(entry) => {
                         let page = self.new_tab(&entry.url, false);
-                        reply(Ok(json!({"tab": self.tab_info(&page)})))
+                        reply(Ok(json!({"tab": self.ext_tab(id, &page)})))
                     }
                     None => reply(Err("No recently closed tab".into())),
                 }
@@ -2454,6 +2762,10 @@ impl Browser {
                     return reply(Err("Only a single offscreen document may be created.".into()));
                 }
                 let url = self.ext_resolve(id, arg(0)["url"].as_str().unwrap_or(""));
+                // One of its own pages, as in Chrome.
+                if !url.starts_with(&format!("{SCHEME}://{id}/")) {
+                    return reply(Err("The offscreen document's URL must be the extension's own.".into()));
+                }
                 let view = self.ext_view(id, "offscreen");
                 view.load_uri(&url);
                 self.ext(id, |e| e.offscreen = Some(view));
@@ -2626,6 +2938,11 @@ impl Browser {
         if PROTECTED.iter().any(|p| matches(p, &self.url(page))) {
             return done(Err("The extensions gallery cannot be scripted.".into()));
         }
+        // Only on a site it may reach, or the tab activeTab gave it, as in Chrome.
+        let (number, url) = self.tab(page, |t| (t.id, t.url.clone())).unwrap_or_default();
+        if !(self.ext(id, |e| e.may_script(&url)).unwrap_or(false) || active_on(id, number, &url)) {
+            return done(Err(format!("Cannot access contents of url \"{url}\". Extension manifest must request permission to access this host.")));
+        }
         let api = world.as_ref().filter(|w| w.starts_with("ext-")).and_then(|_| self.ext(id, |e| e.api("content", &format!("ext{id}"), ""))).unwrap_or_default();
         let wrapped = format!("{api}\n;(async () => {{ const __r = await (async () => eval({}))(); return JSON.stringify(__r === undefined ? null : __r); }})()", json!(code));
         view.call_async_javascript_function(&format!("return {wrapped};"), None, world.as_deref(), None, NO_CANCEL, move |result| match result {
@@ -2723,9 +3040,16 @@ impl Browser {
         }
     }
 
-    fn ext_cookies(self: &Rc<Self>, _id: &str, op: &str, details: Value, reply: Reply) {
+    fn ext_cookies(self: &Rc<Self>, id: &str, op: &str, details: Value, reply: Reply) {
         // The front space's cookies, a space's own where it has them.
         let Some(manager) = self.space_network().cookie_manager() else { return reply(Err("No cookies".into())) };
+        // Only of sites it may reach, as in Chrome: an address it names, or each cookie's domain.
+        let sites = self.ext(id, |e| e.sites()).unwrap_or_default();
+        let reaches = move |url: &str| sites.iter().any(|h| matches(h, url));
+        let url = details["url"].as_str().unwrap_or("").to_string();
+        if (op != "getAll" || !url.is_empty()) && !reaches(&url) {
+            return reply(Err(format!("No host permissions for cookies at url: \"{url}\".")));
+        }
         let describe = |c: &mut soup::Cookie| {
             json!({
                 "name": c.name().map(|s| s.to_string()).unwrap_or_default(),
@@ -2741,7 +3065,6 @@ impl Browser {
                 "storeId": "0",
             })
         };
-        let url = details["url"].as_str().unwrap_or("").to_string();
         let name = details["name"].as_str().map(String::from);
         match op {
             "get" | "getAll" => {
@@ -2754,6 +3077,10 @@ impl Browser {
                         .filter(|c| name.as_ref().is_none_or(|n| c["name"] == *n.as_str()))
                         .filter(|c| domain.as_ref().is_none_or(|d| c["domain"].as_str().unwrap_or("").trim_start_matches('.').ends_with(d.as_str())))
                         .filter(|c| path.as_ref().is_none_or(|p| c["path"] == *p.as_str()))
+                        .filter(|c| {
+                            let host = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+                            reaches(&format!("https://{host}/")) || reaches(&format!("http://{host}/"))
+                        })
                         .collect()
                 };
                 let single = op == "get";
@@ -2773,6 +3100,10 @@ impl Browser {
             "set" => {
                 let host = glib::Uri::parse(&url, glib::UriFlags::NONE).ok().and_then(|u| u.host()).map(String::from).unwrap_or_default();
                 let domain = details["domain"].as_str().map(String::from).unwrap_or(host);
+                let bare = domain.trim_start_matches('.');
+                if !reaches(&format!("https://{bare}/")) && !reaches(&format!("http://{bare}/")) {
+                    return reply(Err(format!("No host permissions for cookies at domain: \"{domain}\".")));
+                }
                 let max_age = details["expirationDate"].as_f64().map_or(-1, |e| ((e - glib::real_time() as f64 / 1e6).max(0.0)) as i32);
                 let mut cookie = soup::Cookie::new(&name.unwrap_or_default(), details["value"].as_str().unwrap_or(""), &domain, details["path"].as_str().unwrap_or("/"), max_age);
                 cookie.set_secure(details["secure"] == true || url.starts_with("https"));
@@ -2858,12 +3189,21 @@ impl Browser {
     }
 
     fn ext_ask_permissions(self: &Rc<Self>, id: &str, wanted: Value, reply: Reply) {
+        // Only what its manifest names, as a permission or an optional one, as in Chrome and the Mac.
+        if let Some(Err(e)) = self.ext(id, |e| requestable(&e.manifest, &wanted)) {
+            return reply(Err(e));
+        }
         let mut asked: Vec<String> = strings(&wanted["permissions"]);
         asked.extend(strings(&wanted["origins"]));
         let new: Vec<String> = self.ext(id, |e| asked.iter().filter(|p| !e.has(p) && !host_patterns(&e.manifest).contains(p) && !e.info.granted.contains(p)).cloned().collect()).unwrap_or_default();
         if new.is_empty() {
             return reply(Ok(json!(true)));
         }
+        // And only just after you clicked or typed in it, once (the Mac's afterClick).
+        if !just_used(id, 10) {
+            return reply(Err("Invalid call to permissions.request(). Must be called during a user gesture.".into()));
+        }
+        TOUCHED.with_borrow_mut(|t| t.remove(id));
         let name = self.ext(id, |e| e.name.clone()).unwrap_or_default();
         let dialog = adw::AlertDialog::builder().heading(format!("Allow “{name}” more?")).body(format!("It asks to:\n\n{}", new.iter().map(|p| format!("• {}", describe_permission(p))).collect::<Vec<_>>().join("\n"))).build();
         dialog.add_responses(&[("deny", "Deny"), ("allow", "Allow")]);
@@ -2888,6 +3228,9 @@ impl Browser {
 
     fn ext_auth_flow(self: &Rc<Self>, id: &str, details: Value, reply: Reply) {
         let Some(url) = details["url"].as_str().map(String::from) else { return reply(Err("No url".into())) };
+        if let Err(e) = may_open(&url) {
+            return reply(Err(e));
+        }
         if details["interactive"] == false {
             return reply(Err("User interaction required.".into()));
         }
@@ -3118,7 +3461,7 @@ impl Browser {
         dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("add"));
         dialog.set_close_response("cancel");
-        let (b, ext_id) = (self.clone(), id.to_string());
+        let (b, ext_id, agreed) = (self.clone(), id.to_string(), self::asks(&manifest));
         dialog.connect_response(None, move |_, response| {
             if response != "add" {
                 if unpacked.is_none() {
@@ -3137,7 +3480,7 @@ impl Browser {
                     None
                 }
             };
-            let info = Installed { id: ext_id.clone(), path, enabled: true, pinned: false, seen: String::new(), granted: Vec::new() };
+            let info = Installed { id: ext_id.clone(), path, enabled: true, pinned: false, seen: String::new(), granted: Vec::new(), agreed: Some(agreed.clone()) };
             match Ext::open(info) {
                 Ok(ext) => {
                     let name = ext.name.clone();
@@ -3170,14 +3513,44 @@ impl Browser {
         });
     }
 
+    /// Its files read again. One that now asks for more than you agreed to asks first, as an update
+    /// does (the Mac's); said no, the version you had stays.
     pub fn ext_reload(self: &Rc<Self>, id: &str) {
-        let Some(info) = self.ext(id, |e| e.info.clone()) else { return };
+        let Some((info, dir, name)) = self.ext(id, |e| (e.info.clone(), e.dir.clone(), e.name.clone())) else { return };
+        let agreed = info.agreed.clone().unwrap_or_default();
+        let more: Vec<String> = read_manifest(&dir).map(|m| asks(&m)).unwrap_or_default().into_iter().filter(|p| !agreed.contains(p)).collect();
+        let lines: Vec<String> = more.iter().map(|p| describe_permission(p)).filter(|d| !d.is_empty()).collect();
+        // Nothing the install question would have named (storage, alarms…): no question.
+        if lines.is_empty() {
+            let mut info = info;
+            info.agreed = Some(agreed.into_iter().chain(more).collect());
+            return self.ext_reopen(id, info);
+        }
+        let dialog = adw::AlertDialog::builder().heading(format!("Allow “{name}” more?")).body(format!("Reloaded, it now asks to:\n\n{}", lines.iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n"))).build();
+        dialog.add_responses(&[("keep", "Keep the Version You Had"), ("allow", "Allow")]);
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("keep"));
+        dialog.set_close_response("keep");
+        let (b, ext_id) = (self.clone(), id.to_string());
+        dialog.connect_response(None, move |_, response| {
+            if response != "allow" {
+                return b.toast("Kept the version you had");
+            }
+            let mut info = info.clone();
+            info.agreed = Some(agreed.iter().chain(&more).cloned().collect());
+            b.ext_reopen(&ext_id, info);
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn ext_reopen(self: &Rc<Self>, id: &str, info: Installed) {
         self.ext_stop(id);
         match Ext::open(info) {
             Ok(ext) => {
                 if let Some(slot) = self.exts.borrow_mut().iter_mut().find(|e| e.info.id == id) {
                     *slot = ext;
                 }
+                self.ext_save_list();
                 if self.ext_enabled(id) {
                     self.ext_run(id);
                 }
@@ -3250,10 +3623,7 @@ impl Browser {
                 return;
             }
             let Ok(manifest) = read_manifest(&staging) else { return };
-            let more = b.ext(&ext_id, |e| {
-                let had: HashSet<String> = permissions(&e.manifest).into_iter().chain(host_patterns(&e.manifest)).collect();
-                permissions(&manifest).into_iter().chain(host_patterns(&manifest)).any(|p| !had.contains(&p))
-            });
+            let more = b.ext(&ext_id, |e| asks(&manifest).iter().any(|p| !e.info.agreed.as_ref().is_some_and(|a| a.contains(p))));
             if more != Some(false) {
                 let _ = std::fs::remove_dir_all(&staging);
                 eprintln!("search: {ext_id} {version} asks for more access; it waits for Load Unpacked or a new install");
@@ -3515,6 +3885,7 @@ impl Browser {
 
     /// The toolbar button: its popup, or its onClicked, or its side panel.
     pub fn ext_click(self: &Rc<Self>, id: &str, anchor: Option<&gtk::Widget>) {
+        self.ext_invoked(id);
         let tab = self.current().and_then(|p| self.tab(&p, |t| t.id));
         let Some((popup, side)) = self.ext(id, |e| {
             let over = tab.and_then(|t| e.action.tab.get(&t)).and_then(|o| o.get("popup")).map(|p| p.as_str().map(String::from));
@@ -3528,7 +3899,7 @@ impl Browser {
         match popup {
             Some(popup) => self.ext_popup(id, &popup, anchor.cloned().unwrap_or_else(|| self.ext_puzzle.clone().upcast())),
             None => {
-                let tab = self.current().map(|p| self.tab_info(&p));
+                let tab = self.current().and_then(|p| self.ext_tab(id, &p));
                 self.ext_emit(Some(id), "action.onClicked", json!([tab]), false);
             }
         }
@@ -3608,6 +3979,10 @@ impl Browser {
     // ---- The context menu's extension items
 
     pub fn ext_context_menu(self: &Rc<Self>, view: &webkit::WebView, menu: &webkit::ContextMenu, hit: &webkit::HitTestResult) {
+        // Not in a private tab: no extension is there.
+        if self.page_of_view(view).and_then(|p| self.tab(&p, |t| t.private)) == Some(true) {
+            return;
+        }
         let mut contexts = vec!["all"];
         if hit.context_is_link() {
             contexts.push("link");
@@ -3703,7 +4078,8 @@ impl Browser {
                 }
             });
         }
-        let tab = self.current().map(|p| self.tab_info(&p));
+        self.ext_invoked(&id);
+        let tab = self.current().and_then(|p| self.ext_tab(&id, &p));
         let Some(view) = self.current_view() else {
             return self.ext_emit(Some(&id), "contextMenus.onClicked", json!([info, tab]), false);
         };
@@ -3740,24 +4116,39 @@ impl Browser {
         if private {
             return;
         }
-        let tab = self.tab_info(page);
-        let args = match event {
-            "tabs.onUpdated" => json!([id, extra, tab]),
-            "tabs.onActivated" => json!([{"tabId": id, "windowId": 1}]),
-            "tabs.onRemoved" => json!([id, {"windowId": 1, "isWindowClosing": false}]),
-            "tabs.onCreated" => json!([tab]),
-            _ => {
-                // webNavigation: what happened to the tab's page, with the extension's details.
-                let mut details = json!({"tabId": id, "url": tab["url"], "frameId": 0, "parentFrameId": -1, "timeStamp": glib::real_time() as f64 / 1000.0, "processId": 0, "documentLifecycle": "active", "frameType": "outermost_frame"});
-                if let Some(extra) = extra.as_object() {
-                    if let Some(d) = details.as_object_mut() {
-                        d.extend(extra.clone());
+        let exts: Vec<(String, bool)> = self.exts.borrow().iter().filter(|e| e.info.enabled).map(|e| (e.info.id.clone(), e.has("webNavigation"))).collect();
+        for (ext, navigation) in exts {
+            // Each hears what it may see (ext_tab): webNavigation with its permission, a tab's
+            // address and title with "tabs" or the site, an update of nothing else not at all.
+            let Some(tab) = self.ext_tab(&ext, page) else { return };
+            let args = match event {
+                "tabs.onUpdated" => {
+                    let mut change = extra.clone();
+                    if tab.get("url").is_none() {
+                        blank_tab(&mut change);
                     }
+                    if change.as_object().is_some_and(|c| c.is_empty()) {
+                        continue;
+                    }
+                    json!([id, change, tab])
                 }
-                json!([details])
-            }
-        };
-        self.ext_emit(None, event, args, false);
+                "tabs.onActivated" => json!([{"tabId": id, "windowId": 1}]),
+                "tabs.onRemoved" => json!([id, {"windowId": 1, "isWindowClosing": false}]),
+                "tabs.onCreated" => json!([tab]),
+                _ if !navigation => continue,
+                _ => {
+                    // webNavigation: what happened to the tab's page, with the extension's details.
+                    let mut details = json!({"tabId": id, "url": self.url(page), "frameId": 0, "parentFrameId": -1, "timeStamp": glib::real_time() as f64 / 1000.0, "processId": 0, "documentLifecycle": "active", "frameType": "outermost_frame"});
+                    if let Some(extra) = extra.as_object() {
+                        if let Some(d) = details.as_object_mut() {
+                            d.extend(extra.clone());
+                        }
+                    }
+                    json!([details])
+                }
+            };
+            self.ext_emit(Some(&ext), event, args, false);
+        }
     }
 
     /// A tab's page loading, as tabs.onUpdated and webNavigation tell it.
@@ -3795,7 +4186,7 @@ impl Browser {
     }
 
     /// A tab closed: its state is already gone, so only its id is told.
-    pub fn ext_tab_removed(&self, id: u32, view: Option<&webkit::WebView>) {
+    pub fn ext_tab_removed(&self, id: u32, view: Option<&webkit::WebView>, private: bool) {
         if let Some(view) = view {
             self.ext_ports_gone(view);
             if let Some(content) = view.user_content_manager() {
@@ -3804,6 +4195,10 @@ impl Browser {
         }
         for e in self.exts.borrow_mut().iter_mut() {
             e.action.tab.remove(&id);
+        }
+        // A private tab was never theirs to hear of.
+        if private {
+            return;
         }
         self.ext_emit(None, "tabs.onRemoved", json!([id, {"windowId": 1, "isWindowClosing": false}]), false);
     }
@@ -3952,6 +4347,75 @@ pub fn describe_permission(permission: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_gates() {
+        assert_eq!(gate("history.search"), Some(&["history"][..]));
+        assert_eq!(gate("bookmarks.getTree"), Some(&["bookmarks"][..]));
+        assert_eq!(gate("downloads.open"), Some(&["downloads"][..]));
+        assert_eq!(gate("sessions.getRecentlyClosed"), Some(&["sessions"][..]));
+        assert_eq!(gate("topSites.get"), Some(&["topSites"][..]));
+        assert_eq!(gate("browsingData.removeCookies"), Some(&["browsingData"][..]));
+        assert_eq!(gate("userScripts.register"), Some(&["userScripts"][..]));
+        assert_eq!(gate("scripting.executeScript"), Some(&["scripting"][..]));
+        assert_eq!(gate("cookies.getAll"), Some(&["cookies"][..]));
+        assert_eq!(gate("fontSettings.getFontList"), Some(&["fontSettings"][..]));
+        assert_eq!(gate("menus.create"), Some(&["contextMenus", "menus"][..]));
+        assert_eq!(gate("dnr.update"), Some(&["declarativeNetRequest", "declarativeNetRequestWithHostAccess"][..]));
+        assert_eq!(gate("tabs.group"), Some(&["tabGroups"][..]));
+        assert_eq!(gate("management.getAll"), Some(&["management"][..]));
+        for free in ["tabs.query", "tabs.create", "windows.getAll", "runtime.sendMessage", "permissions.request", "action.set", "management.getSelf", "commands.getAll"] {
+            assert_eq!(gate(free), None, "{free}");
+        }
+        // Left out of its places: what it names neither as a permission nor an optional one.
+        let manifest = json!({"permissions": ["storage", "tabs", "contextMenus"], "optional_permissions": ["history"]});
+        let gone = absent(&manifest);
+        for name in ["bookmarks", "downloads", "cookies", "scripting", "fontSettings", "system.cpu", "idle"] {
+            assert!(gone.contains(&name), "{name}");
+        }
+        for name in ["storage", "history", "contextMenus", "menus"] {
+            assert!(!gone.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn tabs_go_nowhere_scripted() {
+        for bad in ["javascript:alert(1)", "JavaScript:alert(1)", "  javascript:void 0", "java\tscript:x", "jav\nascript:x", "\u{1}javascript:x", "file:///etc/passwd", "FILE:///home"] {
+            assert!(may_open(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(may_open("javascript:x"), Err("Cannot navigate to a javascript: URL.".to_string()));
+        for good in ["https://example.com/", "chrome-extension://abc/page.html", "about:blank", "", "data:text/html,hi", "http://localhost:8900/"] {
+            assert!(may_open(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn permission_requests() {
+        let manifest = json!({"permissions": ["storage"], "optional_permissions": ["history"], "optional_host_permissions": ["https://*.example.com/*"]});
+        assert!(requestable(&manifest, &json!({"permissions": ["history"]})).is_ok());
+        assert!(requestable(&manifest, &json!({"origins": ["https://a.example.com/*"]})).is_ok());
+        assert_eq!(requestable(&manifest, &json!({"permissions": ["bookmarks"]})), Err("Only permissions specified in the manifest may be requested.".to_string()));
+        assert!(requestable(&manifest, &json!({"origins": ["https://other.org/*"]})).is_err());
+        assert!(requestable(&manifest, &json!({"origins": ["<all_urls>"]})).is_err());
+        // What Reload asks about, and a manifest held to what was agreed.
+        let mut grown = json!({"permissions": ["storage", "history", "https://a.org/*"], "host_permissions": ["<all_urls>"], "content_scripts": [{"matches": ["https://b.org/*"]}, {"matches": ["https://c.org/*"]}]});
+        assert_eq!(asks(&grown), ["<all_urls>", "history", "https://a.org/*", "https://b.org/*", "https://c.org/*", "storage"]);
+        held_to(&mut grown, &["storage".into(), "https://b.org/*".into()]);
+        assert_eq!(grown["permissions"], json!(["storage"]));
+        assert_eq!(grown["host_permissions"], json!([]));
+        assert_eq!(grown["content_scripts"], json!([{"matches": ["https://b.org/*"]}]));
+    }
+
+    #[test]
+    fn hidden_tab_fields_and_page_policy() {
+        let mut tab = json!({"id": 3, "url": "https://a.org/", "pendingUrl": null, "title": "A", "favIconUrl": null, "active": true});
+        blank_tab(&mut tab);
+        assert_eq!(tab, json!({"id": 3, "active": true}));
+        assert_eq!(page_policy(&json!({"manifest_version": 3}), "popup.html"), MINIMUM_POLICY);
+        assert_eq!(page_policy(&json!({"manifest_version": 3, "content_security_policy": {"extension_pages": "script-src 'self' 'unsafe-eval'"}}), "popup.html"), format!("script-src 'self' 'unsafe-eval', {MINIMUM_POLICY}"));
+        assert_eq!(page_policy(&json!({"manifest_version": 2, "content_security_policy": "script-src 'self'"}), "popup.html"), "script-src 'self'");
+        assert!(page_policy(&json!({"manifest_version": 3, "sandbox": {"pages": ["sandbox.html"]}}), "sandbox.html").starts_with("sandbox "));
+    }
 
     #[test]
     fn match_patterns() {

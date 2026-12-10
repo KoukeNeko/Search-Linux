@@ -45,7 +45,10 @@ pub fn query(file: &Path, sql: &str) -> Vec<Vec<String>> {
 /// The same on a copy, with its log, as the browser may have the file open and locked.
 // shortcut: the file and its log are copied one after the other, so a write between them can leave the copy's newest pages out; fine for an import.
 pub fn read(file: &Path, sql: &str) -> Vec<Vec<String>> {
-    let copy = gtk::glib::tmp_dir().join(format!("search-import-{}.sqlite", std::process::id()));
+    // In a folder of its own that only you may open (mkdtemp, 0700), not a name anyone can guess
+    // in the shared /tmp, and gone after with the log SQLite makes beside it.
+    let Some(dir) = gtk::glib::mkdtemp(gtk::glib::tmp_dir().join("search-import-XXXXXX")) else { return vec![] };
+    let copy = dir.join("copy.sqlite");
     let log = |p: &Path| p.with_file_name(format!("{}-wal", p.file_name().unwrap_or_default().to_string_lossy()));
     let rows = match std::fs::copy(file, &copy) {
         Ok(_) => {
@@ -54,9 +57,7 @@ pub fn read(file: &Path, sql: &str) -> Vec<Vec<String>> {
         }
         Err(_) => vec![],
     };
-    for f in [copy.clone(), log(&copy), copy.with_extension("sqlite-shm")] {
-        let _ = std::fs::remove_file(f);
-    }
+    let _ = std::fs::remove_dir_all(&dir);
     rows
 }
 

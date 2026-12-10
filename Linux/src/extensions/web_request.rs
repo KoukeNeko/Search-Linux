@@ -310,12 +310,12 @@ impl Browser {
             reply(false, "", None);
             return true;
         };
-        let Some((tab, top)) = self.tab(&page, |t| (t.id, t.url.clone())) else {
+        let Some((tab, top, private)) = self.tab(&page, |t| (t.id, t.url.clone(), t.private)) else {
             reply(false, "", None);
             return true;
         };
-        // An extension's page in a tab, the Web Store: no extension is told of their requests.
-        if top.starts_with(SCHEME) || PROTECTED.iter().any(|p| matches(p, &url) || matches(p, &top)) {
+        // A private tab, an extension's page in a tab, the Web Store: no extension is told of their requests.
+        if private || top.starts_with(SCHEME) || PROTECTED.iter().any(|p| matches(p, &url) || matches(p, &top)) {
             reply(false, "", None);
             return true;
         }
@@ -402,7 +402,8 @@ impl Browser {
         if !TOLD.get().0 {
             return;
         }
-        let (Some(tab), Some(url)) = (self.tab(page, |t| t.id), request.uri()) else { return };
+        // Not a private tab's (wr_request).
+        let (Some(tab), Some(url)) = (self.tab(page, |t| (!t.private).then_some(t.id)).flatten(), request.uri()) else { return };
         self.wr_started(tab, &url, Flying::Started(resource.clone()));
     }
 

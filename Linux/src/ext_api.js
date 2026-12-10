@@ -688,7 +688,7 @@
       resume: quiet(undefined),
       cancel: quiet(undefined),
       open: call("downloads.open"),
-      show: call("downloads.open"),
+      show: call("downloads.show"),
       showDefaultFolder: call("downloads.showDefaultFolder"),
       erase: call("downloads.erase", (q) => [q || {}]),
       removeFile: quiet(undefined),
@@ -1030,6 +1030,14 @@
   } else {
     // Content scripts may ask the extension's native host too, through the background, in Chrome; not here.
     chrome.runtime.getURL = url;
+  }
+
+  // What the manifest names no permission for, required or optional, isn't there, as in Chrome.
+  // Search refuses its calls too: this runs beside the extension's own code.
+  for (const name of C.absent || []) {
+    const [space, part] = name.split(".");
+    if (!part) delete chrome[space];
+    else if (chrome[space]) delete chrome[space][part];
   }
 
   Object.defineProperty(globalThis, "chrome", { value: chrome, writable: true, configurable: true });
