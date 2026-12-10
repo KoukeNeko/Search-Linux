@@ -491,6 +491,10 @@ pub struct Space {
     /// A faint, still grain over the gradient.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grain: bool,
+    /// Signed out of the other spaces, with cookies, site data and a history of its own (the
+    /// Mac's sharesSignIns false; spaces.rs); a space from before is signed in with the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_sign_ins: bool,
 }
 
 #[derive(Serialize, Deserialize)]

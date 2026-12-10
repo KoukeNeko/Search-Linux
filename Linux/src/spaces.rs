@@ -3,6 +3,9 @@
 use crate::{store, Browser};
 use adw::prelude::*;
 use gtk::{gio, glib};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The Mac's space colours, picked to read on a light ground and a dark one; the first is none.
@@ -14,6 +17,59 @@ thread_local! {
     static GRADIENT: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
     /// Where each washed part sits in the window, for the gradient to run across it as one.
     static PLACING: std::cell::OnceCell<(gtk::CssProvider, std::cell::RefCell<String>)> = const { std::cell::OnceCell::new() };
+    /// The sessions of spaces with sign-ins of their own, by the space's id, made as their tabs
+    /// first need one (the Mac's Spaces.stores); kept, emptied, when a space is signed back in.
+    static OWN: RefCell<HashMap<String, webkit::NetworkSession>> = RefCell::default();
+}
+
+/// Whether a space keeps sign-ins of its own: signed out of the others, with an id fit to name
+/// its folder (one from another computer's sync file is never a path).
+fn owns(space: &store::Space) -> bool {
+    space.own_sign_ins && !space.id.is_empty() && space.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Where a space with sign-ins of its own keeps its cookies and site data, and its cache: under
+/// spaces/ beside the profile's own.
+fn own_dirs(data: &Path, cache: &Path, id: &str) -> (PathBuf, PathBuf) {
+    (data.join("spaces").join(id), cache.join("spaces").join(id))
+}
+
+fn own_history(id: &str) -> String {
+    format!("history-space-{id}.json")
+}
+
+/// The file a space's visits are kept in: its own when it is signed out of the others, so what is
+/// visited there never comes up in another space (the Mac's #758); else the profile's.
+pub fn history_file(space: &store::Space) -> String {
+    if owns(space) { own_history(&space.id) } else { "history.json".into() }
+}
+
+/// Which of a folder's entries no space with sign-ins of its own keeps any more: `spaces/` folders
+/// named by id, or with `histories` the history-space-ID.json files.
+fn leftovers(names: &[String], own: &[&str], histories: bool) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            let id = if histories { name.strip_prefix("history-space-").and_then(|n| n.strip_suffix(".json")) } else { Some(name.as_str()) };
+            id.is_some_and(|id| !own.contains(&id))
+        })
+        .cloned()
+        .collect()
+}
+
+/// At launch, before any session holds them: what spaces signed back in with the others, or
+/// deleted, left behind, their folders and histories (the Mac's sweep of stores to erase).
+pub fn sweep(spaces: &[store::Space]) {
+    let own: Vec<&str> = spaces.iter().filter(|s| owns(s)).map(|s| s.id.as_str()).collect();
+    let names = |dir: &Path| -> Vec<String> { std::fs::read_dir(dir).map(|all| all.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default() };
+    for root in [store::dir().join("spaces"), store::cache_dir().join("spaces")] {
+        for gone in leftovers(&names(&root), &own, false) {
+            let _ = std::fs::remove_dir_all(root.join(gone));
+        }
+    }
+    for gone in leftovers(&names(&store::dir()), &own, true) {
+        let _ = std::fs::remove_file(store::dir().join(gone));
+    }
 }
 
 /// The gradient of each washed part, the column and the bars above the page, drawn the size of the
@@ -336,6 +392,156 @@ impl Browser {
         side.add_controller(buttons);
     }
 
+    /// The session this window's tabs are made in: the space in front's own, for one signed out
+    /// of the others, else the profile's. Only the first window's tabs are a space's.
+    pub fn space_network(self: &Rc<Self>) -> webkit::NetworkSession {
+        let own = self.first.then(|| self.spaces.borrow().list.get(self.spaces.borrow().current).filter(|s| owns(s)).map(|s| s.id.clone())).flatten();
+        own.map_or_else(|| self.network.clone(), |id| self.own_network(&id))
+    }
+
+    fn own_network(self: &Rc<Self>, id: &str) -> webkit::NetworkSession {
+        if let Some(made) = OWN.with_borrow(|own| own.get(id).cloned()) {
+            return made;
+        }
+        let (data, cache) = own_dirs(&store::dir(), &store::cache_dir(), id);
+        let made = crate::network_at(&data, &cache);
+        self.watch_downloads(&made, false);
+        OWN.with_borrow_mut(|own| own.insert(id.to_string(), made.clone()));
+        // Settings' cookie policy, as the profile's has it.
+        self.apply_settings();
+        made
+    }
+
+    /// The profile's session and each space's own made so far.
+    pub fn every_network(&self) -> Vec<webkit::NetworkSession> {
+        std::iter::once(self.network.clone()).chain(OWN.with_borrow(|own| own.values().cloned().collect::<Vec<_>>())).collect()
+    }
+
+    /// The file the history in use is kept in: the space in front's.
+    pub fn history_file(&self) -> String {
+        let spaces = self.spaces.borrow();
+        spaces.list.get(spaces.current).map_or_else(|| "history.json".into(), history_file)
+    }
+
+    /// The profile's spaces' other histories that are there.
+    pub fn other_history_files(&self) -> Vec<String> {
+        let here = self.history_file();
+        let mut files: Vec<String> = self.spaces.borrow().list.iter().map(history_file).filter(|f| *f != here && store::dir().join(f).exists()).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// The history in use follows the space in front: what it held written to `was`, the new one's read.
+    fn history_follows(&self, was: &str) {
+        let now = self.history_file();
+        if now != was {
+            store::write(was, &*self.history.borrow());
+            self.history.replace(store::read(&now));
+            self.history_changed.set(false);
+        }
+    }
+
+    /// Spaces › Sign-ins, after saying what follows (the Mac's askSpaceSignIns): its tabs reopen,
+    /// and what it kept alone goes when it joins the others. The first space stays signed in, with
+    /// the sign-ins Search had before spaces.
+    pub fn ask_space_sign_ins(self: &Rc<Self>, shared: bool) {
+        if !self.first {
+            return self.toast("Spaces are switched in the first window");
+        }
+        let (at, name, own) = {
+            let spaces = self.spaces.borrow();
+            let space = &spaces.list[spaces.current];
+            (spaces.current, space.name.clone(), owns(space))
+        };
+        if own != shared {
+            return;
+        }
+        if at == 0 && !shared {
+            let dialog = adw::AlertDialog::builder().heading(format!("“{name}” Stays Signed In")).body("It is the first space, where Search keeps the sign-ins it had before spaces. Make a space of its own to start signed out, with its own cookies.").build();
+            dialog.add_response("ok", "OK");
+            return dialog.present(Some(&self.window));
+        }
+        let (heading, body, go) = if shared {
+            (format!("Sign “{name}” In?"), "Its tabs reopen signed in where your other spaces are. The cookies, sign-ins and history it kept alone are erased from this computer, and pages with text typed and not sent may lose it.", "Sign In")
+        } else {
+            (format!("Sign “{name}” Out?"), "Its tabs reopen signed out, with no cookies or sign-ins of their own and a history of its own. Your other spaces keep their sign-ins, and pages with text typed and not sent may lose it.", "Sign Out")
+        };
+        let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("go", go)]);
+        dialog.set_response_appearance("go", if shared { adw::ResponseAppearance::Destructive } else { adw::ResponseAppearance::Suggested });
+        // Return cancels where something would be erased, as the Mac's.
+        dialog.set_default_response(Some(if shared { "cancel" } else { "go" }));
+        dialog.set_close_response("cancel");
+        let b = self.clone();
+        dialog.connect_response(Some("go"), move |_, _| b.set_space_sign_ins(at, shared));
+        dialog.present(Some(&self.window));
+    }
+
+    /// The space at `at` signed in with the others or signed out with its own sign-ins (the Mac's
+    /// setSpaceSignIns). Signed back in, what it kept alone is erased.
+    fn set_space_sign_ins(self: &Rc<Self>, at: usize, shared: bool) {
+        let was = self.history_file();
+        let id = {
+            let mut spaces = self.spaces.borrow_mut();
+            let Some(space) = spaces.list.get_mut(at).filter(|s| owns(s) == shared) else { return };
+            if !shared && space.id.is_empty() {
+                space.id = glib::uuid_string_random().to_string();
+            }
+            space.own_sign_ins = !shared;
+            space.id.clone()
+        };
+        self.spaces_changed();
+        if at == self.spaces.borrow().current {
+            self.history_follows(&was);
+            self.rehome_tabs();
+        }
+        if shared {
+            self.wipe_own(&id);
+        }
+    }
+
+    /// The tabs of the space in front made again in its other session, each opening the same page
+    /// there: WebKit binds a page's session as its view is made (the Mac's rehome). The one on
+    /// screen and an agent's come back at once, the others when looked at; a private tab keeps its own.
+    fn rehome_tabs(self: &Rc<Self>) {
+        self.unsplit();
+        if self.floating().is_some() {
+            self.land();
+        }
+        let pages: Vec<adw::TabPage> = self.pages().into_iter().filter(|p| self.tab(p, |t| !t.private && t.view.is_some()) == Some(true)).collect();
+        for page in &pages {
+            self.drop_view(page);
+        }
+        for page in pages.iter().filter(|p| crate::agent::is_agents(p)) {
+            self.ensure_view(page);
+        }
+        self.selected();
+    }
+
+    /// What a space kept alone erased: its cookies, site data and cache, and its history. A session
+    /// made this run is emptied and kept for a later sign-out, as the Mac's store is; the folders
+    /// of one never made go now, and what is left goes at the next launch (`sweep`).
+    fn wipe_own(&self, id: &str) {
+        let _ = std::fs::remove_file(store::dir().join(own_history(id)));
+        match OWN.with_borrow(|own| own.get(id).cloned()) {
+            Some(made) => crate::site_data::clear_all(&made),
+            None => {
+                let (data, cache) = own_dirs(&store::dir(), &store::cache_dir(), id);
+                let _ = std::fs::remove_dir_all(data);
+                let _ = std::fs::remove_dir_all(cache);
+            }
+        }
+    }
+
+    /// Clear Browsing Data: every space's own sign-ins and history too.
+    pub fn wipe_own_spaces(&self) {
+        let ids: Vec<String> = self.spaces.borrow().list.iter().filter(|s| owns(s)).map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.wipe_own(&id);
+        }
+    }
+
     /// Another space whose sites name this link, which it should open in; None to stay.
     pub fn routed(&self, url: &str) -> Option<usize> {
         let spaces = self.spaces.borrow();
@@ -578,6 +784,9 @@ impl Browser {
         if let Some(action) = self.window.lookup_action("space-colour").and_downcast::<gio::SimpleAction>() {
             action.set_state(&(spaces.list.get(spaces.current).map_or(0, |s| s.colour) as i32).to_variant());
         }
+        if let Some(action) = self.window.lookup_action("space-sign-ins").and_downcast::<gio::SimpleAction>() {
+            action.set_state(&(!spaces.list.get(spaces.current).is_some_and(owns)).to_variant());
+        }
         self.enable("delete-space", spaces.list.len() > 1);
         store::write("spaces.json", &*spaces);
         drop(spaces);
@@ -596,6 +805,7 @@ impl Browser {
         }
         self.unsplit();
         let now = self.session();
+        let was = self.history_file();
         {
             let mut spaces = self.spaces.borrow_mut();
             let current = spaces.current;
@@ -604,6 +814,7 @@ impl Browser {
             }
             spaces.current = to;
         }
+        self.history_follows(&was);
         let next = {
             let spaces = self.spaces.borrow();
             let space = &spaces.list[to];
@@ -626,10 +837,21 @@ impl Browser {
         self.save();
     }
 
-    fn name_space(self: &Rc<Self>, heading: &str, name: &str, done: impl Fn(&Rc<Browser>, String) + 'static) {
+    /// A name asked for; with `fresh`, a new space's, and whether it starts signed out (the Mac's Ask.newSpace).
+    fn name_space(self: &Rc<Self>, heading: &str, name: &str, fresh: bool, done: impl Fn(&Rc<Browser>, String, bool) + 'static) {
         let entry = gtk::Entry::builder().text(name).activates_default(true).build();
-        let dialog = adw::AlertDialog::builder().heading(heading).extra_child(&entry).focus_widget(&entry).build();
-        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "OK")]);
+        let check = gtk::CheckButton::with_label("Start signed out, with its own cookies");
+        let dialog = adw::AlertDialog::builder().heading(heading).focus_widget(&entry).build();
+        if fresh {
+            let both = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            both.append(&entry);
+            both.append(&check);
+            dialog.set_body("Its own tabs. Signed in where your other spaces are, unless it starts afresh.");
+            dialog.set_extra_child(Some(&both));
+        } else {
+            dialog.set_extra_child(Some(&entry));
+        }
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", if fresh { "Create" } else { "OK" })]);
         dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("ok"));
         dialog.set_close_response("cancel");
@@ -637,7 +859,7 @@ impl Browser {
         dialog.connect_response(Some("ok"), move |_, _| {
             let name = entry.text().trim().to_string();
             if !name.is_empty() {
-                done(&b, name);
+                done(&b, name, check.is_active());
             }
         });
         dialog.present(Some(&self.window));
@@ -645,10 +867,11 @@ impl Browser {
 
     pub fn new_space(self: &Rc<Self>) {
         let name = format!("Space {}", self.spaces.borrow().list.len() + 1);
-        self.name_space("New Space", &name, |b, name| {
+        self.name_space("New Space", &name, true, |b, name, fresh| {
             let at = {
                 let mut spaces = b.spaces.borrow_mut();
-                spaces.list.push(store::Space { name, ..store::Space::default() });
+                let id = if fresh { glib::uuid_string_random().to_string() } else { String::new() };
+                spaces.list.push(store::Space { name, id, own_sign_ins: fresh, ..store::Space::default() });
                 spaces.list.len() - 1
             };
             b.switch_space(at);
@@ -676,11 +899,10 @@ impl Browser {
         for row in rows.borrow_mut().drain(..) {
             group.remove(&row);
         }
-        let names: Vec<String> = self.spaces.borrow().list.iter().map(|s| s.name.clone()).collect();
+        let names: Vec<(String, bool)> = self.spaces.borrow().list.iter().map(|s| (s.name.clone(), owns(s))).collect();
         group.set_visible(names.len() > 1);
-        for (at, name) in names.iter().enumerate() {
-            // Every space shares the profile's sign-ins here (PARITY says why).
-            let row = adw::ActionRow::builder().title(name.as_str()).subtitle("Signed in with your other spaces").build();
+        for (at, (name, own)) in names.iter().enumerate() {
+            let row = adw::ActionRow::builder().title(name.as_str()).subtitle(if *own { "Signed out, with its own cookies" } else { "Signed in with your other spaces" }).build();
             for (icon, way, by) in [("go-up-symbolic", "up", -1i32), ("go-down-symbolic", "down", 1)] {
                 let to = at as i32 + by;
                 let button = gtk::Button::builder().icon_name(icon).tooltip_text(format!("Move {name} {way}")).valign(gtk::Align::Center).css_classes(["flat"]).sensitive((0..names.len() as i32).contains(&to)).build();
@@ -703,7 +925,7 @@ impl Browser {
             let spaces = self.spaces.borrow();
             spaces.list[spaces.current].name.clone()
         };
-        self.name_space("Rename Space", &name, |b, name| {
+        self.name_space("Rename Space", &name, false, |b, name, _| {
             {
                 let mut spaces = b.spaces.borrow_mut();
                 let current = spaces.current;
@@ -732,7 +954,7 @@ impl Browser {
     }
 
     pub fn new_profile(self: &Rc<Self>) {
-        self.name_space("New Profile", "", |b, name| {
+        self.name_space("New Profile", "", false, |b, name, _| {
             let name = store::profile_name(&name);
             if name.is_empty() || store::profiles().contains(&name) {
                 return b.toast("There is a profile of that name");
@@ -745,14 +967,17 @@ impl Browser {
 
     /// Its tabs close with it; the space before it comes up.
     pub fn delete_space(self: &Rc<Self>) {
-        let (name, count) = {
+        let (name, count, own) = {
             let spaces = self.spaces.borrow();
-            (spaces.list[spaces.current].name.clone(), spaces.list.len())
+            let space = &spaces.list[spaces.current];
+            (space.name.clone(), spaces.list.len(), owns(space).then(|| space.id.clone()))
         };
         if count < 2 {
             return;
         }
-        let dialog = adw::AlertDialog::builder().heading(format!("Delete “{name}”?")).body("Its tabs are closed.").build();
+        // Signed in with the others, it has no cookies of its own to erase (the Mac's words).
+        let body = if own.is_some() { "Its tabs close, and its cookies and sign-ins are erased from this computer. History and bookmarks stay." } else { "Its tabs and pins close. Your sign-ins, history and bookmarks stay." };
+        let dialog = adw::AlertDialog::builder().heading(format!("Delete “{name}”?")).body(body).build();
         dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
@@ -769,6 +994,9 @@ impl Browser {
                 }
             }
             b.spaces_changed();
+            if let Some(id) = &own {
+                b.wipe_own(id);
+            }
         });
         dialog.present(Some(&self.window));
     }
@@ -859,6 +1087,29 @@ mod tests {
         assert_eq!(front_after_move(2, 3, 1), 3, "one from after it to before: it moves down");
         assert_eq!(front_after_move(2, 0, 1), 2, "both before it");
         assert_eq!(front_after_move(1, 0, 1), 0, "swapped with the one before it");
+    }
+
+    #[test]
+    fn sign_ins_of_its_own() {
+        // A file from before has none of its own; one signed out says so, and reads back.
+        let old: store::Space = serde_json::from_str(r#"{"id":"a1","name":"Work"}"#).unwrap();
+        assert!(!old.own_sign_ins && !serde_json::to_string(&old).unwrap().contains("own_sign_ins"));
+        let own = store::Space { id: "0f8e-42".into(), own_sign_ins: true, ..old.clone() };
+        let read: store::Space = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
+        assert!(read.own_sign_ins && owns(&read));
+        assert_eq!(history_file(&old), "history.json");
+        assert_eq!(history_file(&own), "history-space-0f8e-42.json");
+        // No id, or one that would be a path, is never a folder of its own.
+        for id in ["", "../x", "a/b", "."] {
+            let space = store::Space { id: id.into(), ..own.clone() };
+            assert!(!owns(&space) && history_file(&space) == "history.json", "{id}");
+        }
+        let (data, cache) = own_dirs(Path::new("/d/search"), Path::new("/c/search"), "0f8e-42");
+        assert_eq!((data.to_str(), cache.to_str()), (Some("/d/search/spaces/0f8e-42"), Some("/c/search/spaces/0f8e-42")));
+        // What is swept at launch: only what no space signed out keeps.
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(leftovers(&names(&["a", "b"]), &["a"], false), ["b"]);
+        assert_eq!(leftovers(&names(&["history.json", "history-space-a.json", "history-space-b.json", "history-space-b.json.part", "spaces.json"]), &["a"], true), ["history-space-b.json"]);
     }
 
     #[test]

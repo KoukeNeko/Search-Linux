@@ -176,7 +176,13 @@ impl Browser {
     fn forget_history(&self, cutoff: Option<i64>) {
         let gone = |at: u64| cutoff.is_none_or(|c| i64::try_from(at).unwrap_or(i64::MAX) >= c);
         self.history.borrow_mut().retain(|v| !gone(v.last));
-        store::write("history.json", &*self.history.borrow());
+        store::write(&self.history_file(), &*self.history.borrow());
+        // Everywhere you have been: the other spaces' histories too, as the Mac's clears every one.
+        for file in self.other_history_files() {
+            let mut visits: Vec<store::Visit> = store::read(&file);
+            visits.retain(|v| !gone(v.last));
+            store::write(&file, &visits);
+        }
         for window in crate::windows::all() {
             window.closed.borrow_mut().retain(|e| !gone(e.touched));
             window.sync();

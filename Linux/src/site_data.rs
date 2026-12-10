@@ -40,6 +40,14 @@ fn includes(record: &str, site: &str) -> bool {
     domain(&record.to_lowercase()) == site
 }
 
+/// Everything a session keeps, cookies, storage and caches, removed.
+pub fn clear_all(network: &webkit::NetworkSession) {
+    if let Some(manager) = network.website_data_manager() {
+        // Not in webkit6's bindings; a time span of 0 is everything.
+        unsafe { webkit::ffi::webkit_website_data_manager_clear(manager.to_glib_none().0, webkit::WebsiteDataTypes::ALL.into_glib(), 0, std::ptr::null_mut(), None, std::ptr::null_mut()) };
+    }
+}
+
 impl Browser {
     pub fn clear_site_and_reload(self: &Rc<Self>) {
         let Some(view) = self.current_view() else { return };

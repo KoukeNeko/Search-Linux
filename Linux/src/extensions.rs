@@ -1345,7 +1345,8 @@ impl Browser {
         };
         let (url, name) = (ask["url"].as_str().unwrap_or(""), ask["n"].as_str().unwrap_or(""));
         let Some((view, world)) = self.view_of_ctx(id, ctx).filter(|_| reaches(url) && name.starts_with("fetch:")) else { return reply(Ok(pass())) };
-        let (Ok(message), Some(cookies)) = (soup::Message::new(ask["method"].as_str().unwrap_or("GET"), url), self.network.cookie_manager()) else { return reply(Ok(pass())) };
+        // The cookies of the page asking, a space's own where it has them.
+        let (Ok(message), Some(cookies)) = (soup::Message::new(ask["method"].as_str().unwrap_or("GET"), url), view.network_session().and_then(|n| n.cookie_manager())) else { return reply(Ok(pass())) };
         let Some(headers) = message.request_headers() else { return reply(Ok(pass())) };
         for pair in ask["headers"].as_array().into_iter().flatten() {
             if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
@@ -2277,7 +2278,7 @@ impl Browser {
             // -- downloads, history, bookmarks, sessions, top sites
             "downloads.download" => {
                 let url = arg(0)["url"].as_str().unwrap_or("").to_string();
-                match self.network.download_uri(&url) {
+                match self.space_network().download_uri(&url) {
                     Some(_) => reply(Ok(json!(self.downloads.borrow().len() + 1))),
                     None => reply(Err("Download could not start".into())),
                 }
@@ -2452,7 +2453,8 @@ impl Browser {
             }
             "privacy.get" => reply(Ok(json!({"value": arg(0) == "on", "levelOfControl": "not_controllable"}))),
             c if c.starts_with("browsingData.") => {
-                if let Some(manager) = self.network.website_data_manager() {
+                // The profile's sites: its session and each space's of its own made so far (the Mac's stores(of:)).
+                for manager in self.every_network().iter().filter_map(|n| n.website_data_manager()) {
                     let since = arg(0)["since"].as_f64().unwrap_or(0.0);
                     let span = if since > 0.0 { glib::TimeSpan::from_seconds(((glib::real_time() as f64 / 1e6) - since / 1000.0).max(0.0) as i64) } else { glib::TimeSpan::from_seconds(0) };
                     let types = match c {
@@ -2627,8 +2629,9 @@ impl Browser {
         }
     }
 
-    fn ext_cookies(&self, _id: &str, op: &str, details: Value, reply: Reply) {
-        let Some(manager) = self.network.cookie_manager() else { return reply(Err("No cookies".into())) };
+    fn ext_cookies(self: &Rc<Self>, _id: &str, op: &str, details: Value, reply: Reply) {
+        // The front space's cookies, a space's own where it has them.
+        let Some(manager) = self.space_network().cookie_manager() else { return reply(Err("No cookies".into())) };
         let describe = |c: &mut soup::Cookie| {
             json!({
                 "name": c.name().map(|s| s.to_string()).unwrap_or_default(),
@@ -2795,7 +2798,8 @@ impl Browser {
             return reply(Err("User interaction required.".into()));
         }
         let redirect = format!("https://{id}.chromiumapp.org/");
-        let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.network).settings(&self.web_settings).build();
+        // The front space's sign-ins, as the tab an interactive flow opens would have (the Mac's).
+        let view = webkit::WebView::builder().web_context(&self.context).network_session(&self.space_network()).settings(&self.web_settings).build();
         let header = adw::HeaderBar::new();
         let bars = adw::ToolbarView::new();
         bars.add_top_bar(&header);

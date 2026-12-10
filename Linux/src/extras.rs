@@ -465,7 +465,7 @@ impl Browser {
         if let Some(old) = PEEK.with_borrow_mut(Option::take) {
             old.dialog.close();
         }
-        let network = if private { webkit::NetworkSession::new_ephemeral() } else { self.network.clone() };
+        let network = if private { webkit::NetworkSession::new_ephemeral() } else { self.space_network() };
         if private {
             crate::proxy::attach(&network);
         }

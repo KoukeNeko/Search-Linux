@@ -291,6 +291,14 @@ impl Browser {
         colours.append_section(None, &menu_of(&[("Gradient…", "win.space-gradient")]));
         let space_items = menu_of(&[("New Space…", "win.new-space"), ("Rename Space…", "win.rename-space")]);
         space_items.append_submenu(Some("Colour"), &colours);
+        // Whether its tabs share the other spaces' cookies or keep their own (spaces.rs).
+        let sign_ins = gio::Menu::new();
+        for (label, shared) in [("Signed In with Your Other Spaces", true), ("Signed Out, with Its Own Cookies", false)] {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("win.space-sign-ins"), Some(&shared.to_variant()));
+            sign_ins.append_item(&item);
+        }
+        space_items.append_submenu(Some("Sign-ins"), &sign_ins);
         space_items.append_item(&gio::MenuItem::new(Some("Sites for This Space…"), Some("win.space-sites")));
         space_items.append_item(&gio::MenuItem::new(Some("Delete Space…"), Some("win.delete-space")));
         spaces_all.append_section(None, &space_items);
@@ -403,23 +411,26 @@ impl Browser {
         let shared = |b: &Rc<Browser>| (b.filter.clone(), b.history.clone(), b.bookmarks.clone(), b.hidden.clone(), b.downloads.clone(), b.exts.clone(), b.spaces.clone(), b.site_styles.clone());
         let (filter, history, bookmarks, hidden, downloads, exts, spaces, site_styles) = match &twin {
             Some((b, _)) => shared(b),
-            None => (
-                Rc::default(),
-                Rc::new(RefCell::new(store::read("history.json"))),
-                Rc::new(RefCell::new(store::read("bookmarks.json"))),
-                Rc::new(RefCell::new(store::read("hidden.json"))),
-                Rc::new(RefCell::new(store::read("downloads.json"))),
-                Rc::default(),
-                Rc::new(RefCell::new({
-                    let mut spaces: store::Spaces = store::read("spaces.json");
-                    if spaces.list.is_empty() {
-                        spaces = store::Spaces::default();
-                    }
-                    spaces.current = spaces.current.min(spaces.list.len() - 1);
-                    spaces
-                })),
-                Rc::new(RefCell::new(store::read("styles.json"))),
-            ),
+            None => {
+                let mut spaces: store::Spaces = store::read("spaces.json");
+                if spaces.list.is_empty() {
+                    spaces = store::Spaces::default();
+                }
+                spaces.current = spaces.current.min(spaces.list.len() - 1);
+                // What a space signed back in with the others or deleted left behind (spaces.rs).
+                spaces::sweep(&spaces.list);
+                (
+                    Rc::default(),
+                    // The space in front's: its own, signed out of the others.
+                    Rc::new(RefCell::new(store::read(&spaces::history_file(&spaces.list[spaces.current])))),
+                    Rc::new(RefCell::new(store::read("bookmarks.json"))),
+                    Rc::new(RefCell::new(store::read("hidden.json"))),
+                    Rc::new(RefCell::new(store::read("downloads.json"))),
+                    Rc::default(),
+                    Rc::new(RefCell::new(spaces)),
+                    Rc::new(RefCell::new(store::read("styles.json"))),
+                )
+            }
         };
         let browser = Rc::new(Browser {
             window,
@@ -543,18 +554,8 @@ impl Browser {
 /// JSON files and the cache in ~/.cache, the context pages are made in, and their settings.
 fn pages_engine(proxy: &store::Proxy, gpc: bool) -> (webkit::NetworkSession, webkit::WebContext, webkit::Settings) {
     // Pages: cookies and site data beside the JSON files, the cache in ~/.cache.
-    let data = store::dir().join("webkit");
-    let cache = store::cache_dir();
-    let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
     proxy::start(proxy);
-    proxy::attach(&network);
-    network.set_itp_enabled(true);
-    if let Some(cookies) = network.cookie_manager() {
-        cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
-    }
-    if let Some(manager) = network.website_data_manager() {
-        manager.set_favicons_enabled(true);
-    }
+    let network = network_at(&store::dir().join("webkit"), &store::cache_dir());
     // WebKit's lighter cache model keeps no spare processes for closed tabs,
     // so a tab you close is really gone. The model is global and a context
     // sizes its process cache when it is made, so it is set first, on the
@@ -573,6 +574,21 @@ fn pages_engine(proxy: &store::Proxy, gpc: bool) -> (webkit::NetworkSession, web
         .build();
 
     (network, context, web_settings)
+}
+
+/// A network session keeping cookies and site data in `data`, its cache in `cache`: the profile's,
+/// or a space's with sign-ins of its own (spaces.rs), through the proxy, tracking prevention on.
+fn network_at(data: &Path, cache: &Path) -> webkit::NetworkSession {
+    let network = webkit::NetworkSession::new(data.to_str(), cache.to_str());
+    proxy::attach(&network);
+    network.set_itp_enabled(true);
+    if let Some(cookies) = network.cookie_manager() {
+        cookies.set_persistent_storage(&data.join("cookies.sqlite").to_string_lossy(), webkit::CookiePersistentStorage::Sqlite);
+    }
+    if let Some(manager) = network.website_data_manager() {
+        manager.set_favicons_enabled(true);
+    }
+    network
 }
 
 impl Browser {
@@ -734,7 +750,8 @@ impl Browser {
                 self.watch_downloads(&network, true);
                 builder.web_context(&self.context).network_session(&network).build()
             }
-            None => builder.web_context(&self.context).network_session(&self.network).build(),
+            // The space's sign-ins: its own session, or the profile's (spaces.rs).
+            None => builder.web_context(&self.context).network_session(&self.space_network()).build(),
         };
         content.register_script_message_handler(WORLD, Some(WORLD));
         self.ext_attach(&content, page, private);
@@ -1079,7 +1096,11 @@ impl Browser {
         if self.current().as_ref() == Some(page) || self.in_pair(page) || self.floating().as_ref() == Some(page) {
             return self.toast("The tab in front can't sleep");
         }
-        // A document isn't a page, and may hold edits.
+        self.drop_view(page);
+    }
+
+    /// The tab's page let go, to be made again when it is looked at; a document isn't a page, and may hold edits.
+    fn drop_view(&self, page: &adw::TabPage) {
         if markdown::showing(page) {
             return;
         }
@@ -1765,7 +1786,7 @@ impl Browser {
             |b, url| b.open(url),
             Some(Rc::new(|b: &Rc<Browser>, url: &str| {
                 b.history.borrow_mut().retain(|v| v.url != url);
-                store::write("history.json", &*b.history.borrow());
+                store::write(&b.history_file(), &*b.history.borrow());
             })),
         );
         // As the Mac's History has them at its foot. Clear… takes the list away, as what it shows goes.
@@ -1907,7 +1928,7 @@ impl Browser {
         self.save_tabs();
         syncing::changed();
         if self.history_changed.replace(false) {
-            store::write("history.json", &*self.history.borrow());
+            store::write(&self.history_file(), &*self.history.borrow());
         }
     }
 
@@ -2645,15 +2666,13 @@ impl Browser {
             let b2 = b.clone();
             dialog.connect_response(Some("clear"), move |_, _| {
                 b2.history.borrow_mut().clear();
-                store::write("history.json", &*b2.history.borrow());
+                store::write(&b2.history_file(), &*b2.history.borrow());
                 omni::forget_learned();
                 b2.closed.borrow_mut().clear();
                 b2.sync();
-                if let Some(manager) = b2.network.website_data_manager() {
-                    use glib::translate::{IntoGlib, ToGlibPtr};
-                    // Not in webkit6's bindings; a time span of 0 is everything.
-                    unsafe { webkit::ffi::webkit_website_data_manager_clear(manager.to_glib_none().0, webkit::WebsiteDataTypes::ALL.into_glib(), 0, std::ptr::null_mut(), None, std::ptr::null_mut()) };
-                }
+                site_data::clear_all(&b2.network);
+                // Every space's: those signed out of the others, their cookies and the history each kept alone.
+                b2.wipe_own_spaces();
                 b2.toast("Browsing data cleared");
             });
             dialog.present(Some(&b.window));
@@ -2817,6 +2836,15 @@ impl Browser {
             }
         });
         self.window.add_action(&space_colour);
+        // Spaces › Sign-ins: true signed in with the other spaces, false with cookies of its own; its state the space in front's.
+        let sign_ins = gio::SimpleAction::new_stateful("space-sign-ins", Some(glib::VariantTy::BOOLEAN), &true.to_variant());
+        let b = self.clone();
+        sign_ins.connect_activate(move |_, shared| {
+            if let Some(shared) = shared.and_then(|v| v.get::<bool>()) {
+                b.ask_space_sign_ins(shared);
+            }
+        });
+        self.window.add_action(&sign_ins);
         let b = self.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| b.wash());
         for n in 0..9 {

@@ -10,8 +10,11 @@ impl Browser {
     /// What the settings say, put on what is already open.
     pub fn apply_settings(&self) {
         let s = self.settings.borrow();
-        if let Some(cookies) = self.network.cookie_manager() {
-            cookies.set_accept_policy(if s.third_party_cookies { webkit::CookieAcceptPolicy::Always } else { webkit::CookieAcceptPolicy::NoThirdParty });
+        // The profile's session and each space's of its own.
+        for network in self.every_network() {
+            if let Some(cookies) = network.cookie_manager() {
+                cookies.set_accept_policy(if s.third_party_cookies { webkit::CookieAcceptPolicy::Always } else { webkit::CookieAcceptPolicy::NoThirdParty });
+            }
         }
         self.web_settings.set_enable_javascript(s.javascript);
     }
@@ -362,7 +365,7 @@ impl Browser {
         // Spaces & Pins (the Mac's SpaceSettings and its extras).
         let wrap = self.switch("Wrap spaces at the ends", "Past the last space comes the first, and before the first the last: a swipe, the wheel over the tabs and the mouse's back and forward buttons go round. New Space… still makes one", s.wrap_spaces, |b, on| b.settings.borrow_mut().wrap_spaces = on);
         general.add(&group("Spaces", &[wrap.upcast_ref()]));
-        let order = adw::PreferencesGroup::builder().description("The order the space menu, Ctrl+Alt+1–9 and the swipe follow").build();
+        let order = adw::PreferencesGroup::builder().description("The order the space menu, Ctrl+Alt+1–9 and the swipe follow. Each space can be signed in where the others are or start afresh, changed later from its menu").build();
         self.space_list(&order, Rc::default());
         general.add(&order);
         let markdown = self.switch("Preview and edit Markdown files", "Open local .md and .markdown files in a document tab. Edits stay in the tab until you save", s.local_markdown, |b, on| b.settings.borrow_mut().local_markdown = on);
