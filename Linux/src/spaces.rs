@@ -600,14 +600,14 @@ impl Browser {
             let mut spaces = self.spaces.borrow_mut();
             let current = spaces.current;
             if let Some(space) = spaces.list.get_mut(current) {
-                (space.tabs, space.active) = (now.tabs, now.active);
+                (space.tabs, space.active, space.groups) = (now.tabs, now.active, now.groups);
             }
             spaces.current = to;
         }
         let next = {
             let spaces = self.spaces.borrow();
             let space = &spaces.list[to];
-            store::Session { tabs: space.tabs.clone(), active: space.active }
+            store::Session { tabs: space.tabs.clone(), active: space.active, groups: space.groups.clone() }
         };
         // Taken away, not closed: they are not in Reopen Closed Tab.
         self.restoring.set(true);

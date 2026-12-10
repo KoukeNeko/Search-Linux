@@ -176,7 +176,7 @@ fn repin(space: &mut store::Space, want: &[(String, String)]) {
 fn new_pin(home: &str) -> store::Entry {
     let title = crate::address::pretty(home);
     let pin = Some(title.chars().next().unwrap_or('•').to_uppercase().to_string());
-    store::Entry { url: home.into(), title, pin, touched: 0, folder: String::new(), home: home.into() }
+    store::Entry { url: home.into(), title, pin, home: home.into(), ..store::Entry::default() }
 }
 
 /// The items as they are here now, over what was last agreed. Joining a folder others use

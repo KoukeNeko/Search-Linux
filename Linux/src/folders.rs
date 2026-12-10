@@ -139,13 +139,31 @@ fn lightness_of_icons() {
     assert_eq!(lightness(&[0u8; 16]), None);
 }
 
+/// A row showing `line` (a folder's or a group's, "folder-line") in place of its tab, the tab kept
+/// aside; with None, its tab again.
+pub fn show_in_row(row: &gtk::ListBoxRow, line: Option<gtk::Widget>) {
+    match line {
+        Some(line) => {
+            if let Some(tab) = row.child().filter(|c| !c.has_css_class("folder-line")) {
+                ASIDE.with_borrow_mut(|aside| aside.insert(row.clone(), tab));
+            }
+            row.set_child(Some(&line));
+        }
+        None => {
+            if let Some(tab) = ASIDE.with_borrow_mut(|aside| aside.remove(row)) {
+                row.set_child(Some(&tab));
+            }
+        }
+    }
+}
+
 impl Browser {
-    fn folder_at(&self, index: i32) -> String {
+    pub fn folder_at(&self, index: i32) -> String {
         let page = u32::try_from(index).ok().and_then(|i| self.tabs.pages().item(i)).and_downcast::<adw::TabPage>();
         page.filter(adw::TabPage::is_pinned).and_then(|p| self.tab(&p, |t| t.folder.clone())).unwrap_or_default()
     }
 
-    fn is_front(&self, index: i32) -> bool {
+    pub fn is_front(&self, index: i32) -> bool {
         self.tabs.selected_page().is_some_and(|p| self.tabs.page_position(&p) == index)
     }
 
@@ -163,6 +181,10 @@ impl Browser {
         let b = self.clone();
         self.list.set_header_func(move |row, _| {
             let at = row.index();
+            // A tab not pinned is among the groups (groups.rs).
+            if !b.tabs.nth_page(at).is_pinned() {
+                return b.group_header(row, at);
+            }
             let (folder, was) = (b.folder_at(at), b.folder_at(at - 1));
             let shut = b.shut(&folder);
             // The lines of the folders this row is the first of, down to the outermost folded one.
@@ -173,14 +195,7 @@ impl Browser {
             let head = !b.is_front(at) && shut.is_some_and(|s| lines.last() == Some(&s));
             row.set_activatable(!head);
             row.set_selectable(!head);
-            if head {
-                if let Some(tab) = row.child().filter(|c| !c.has_css_class("folder-line")) {
-                    ASIDE.with_borrow_mut(|aside| aside.insert(row.clone(), tab));
-                }
-                row.set_child(lines.pop().map(|f| b.folder_line(f)).as_ref());
-            } else if let Some(tab) = ASIDE.with_borrow_mut(|aside| aside.remove(row)) {
-                row.set_child(Some(&tab));
-            }
+            show_in_row(row, if head { lines.pop().map(|f| b.folder_line(f)) } else { None });
             // A folder's tabs sit in from its line; a line under the last of them.
             if let Some(line) = row.child().filter(|_| !head) {
                 line.set_margin_start(18 * prefixes(&folder).len() as i32);
@@ -200,6 +215,9 @@ impl Browser {
         let b = self.clone();
         self.list.set_filter_func(move |row| {
             let at = row.index();
+            if let Some(shown) = b.group_shown(at) {
+                return shown;
+            }
             let folder = b.folder_at(at);
             b.shut(&folder).is_none_or(|s| b.is_front(at) || !within(&b.folder_at(at - 1), s))
         });

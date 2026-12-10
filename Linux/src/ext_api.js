@@ -445,8 +445,8 @@
       setZoom: call("tabs.setZoom", (...a) => (a.length > 1 ? a : [null, a[0]])),
       getZoomSettings: quiet({ mode: "automatic", scope: "per-origin", defaultZoomFactor: 1 }),
       setZoomSettings: quiet(undefined),
-      group: quiet(-1),
-      ungroup: quiet(undefined),
+      group: call("tabs.group", (options) => [options || {}]),
+      ungroup: call("tabs.ungroup", (ids) => [Array.isArray(ids) ? ids : [ids]]),
       onCreated: event("tabs.onCreated"),
       onUpdated: event("tabs.onUpdated"),
       onActivated: event("tabs.onActivated"),
@@ -793,7 +793,18 @@
     const idle = { queryState: quiet("active"), setDetectionInterval: () => {}, getAutoLockDelay: quiet(0), onStateChanged: event("idle.onStateChanged"), IdleState: { ACTIVE: "active", IDLE: "idle", LOCKED: "locked" } };
     const fontSettings = { getFontList: call("fontSettings.getFontList"), getFont: quiet({ fontId: "", levelOfControl: "not_controllable" }), setFont: quiet(undefined), clearFont: quiet(undefined), getDefaultFontSize: quiet({ pixelSize: 16, levelOfControl: "not_controllable" }), setDefaultFontSize: quiet(undefined), onFontChanged: event("fontSettings.onFontChanged") };
     const topSites = { get: call("topSites.get") };
-    const tabGroups = { get: quiet(null), query: quiet([]), update: quiet(null), move: quiet(null), onCreated: event("tabGroups.onCreated"), onUpdated: event("tabGroups.onUpdated"), onRemoved: event("tabGroups.onRemoved"), onMoved: event("tabGroups.onMoved"), TAB_GROUP_ID_NONE: -1 };
+    const tabGroups = {
+      get: call("tabGroups.get"),
+      query: call("tabGroups.query", (info) => [info || {}]),
+      update: call("tabGroups.update", (id, props) => [id, props || {}]),
+      move: call("tabGroups.move", (id, props) => [id, props || {}]),
+      onCreated: event("tabGroups.onCreated"),
+      onUpdated: event("tabGroups.onUpdated"),
+      onRemoved: event("tabGroups.onRemoved"),
+      onMoved: event("tabGroups.onMoved"),
+      TAB_GROUP_ID_NONE: -1,
+      Color: { GREY: "grey", BLUE: "blue", RED: "red", YELLOW: "yellow", GREEN: "green", PINK: "pink", PURPLE: "purple", CYAN: "cyan", ORANGE: "orange" },
+    };
     const system = {
       cpu: { getInfo: quiet({ numOfProcessors: navigator.hardwareConcurrency || 1, archName: "x86_64", modelName: "", features: [], processors: [] }) },
       memory: { getInfo: quiet({ capacity: 0, availableCapacity: 0 }) },

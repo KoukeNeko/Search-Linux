@@ -1515,7 +1515,7 @@ impl Browser {
             "autoDiscardable": true,
             "audible": view.as_ref().is_some_and(|v| v.is_playing_audio()),
             "mutedInfo": { "muted": view.as_ref().is_some_and(|v| v.is_muted()) },
-            "groupId": -1,
+            "groupId": self.group_of(page).map_or(-1, |g| crate::groups::number(&g)),
             "width": self.tabs.width(),
             "height": self.tabs.height(),
         })
@@ -1523,6 +1523,90 @@ impl Browser {
 
     fn page_by_id(&self, id: u32) -> Option<adw::TabPage> {
         self.state.borrow().iter().find(|(_, t)| t.id == id).map(|(p, _)| p.clone())
+    }
+
+    /// chrome.tabGroups, tabs.group and tabs.ungroup, as the Mac's ExtensionShims answer them
+    /// (groups.rs): a group is the window's, every group has a tab, its colour is grey, and
+    /// tabGroups.move is refused.
+    fn ext_groups(self: &Rc<Self>, call: &str, args: &[Value]) -> Result<Value, String> {
+        use crate::groups::{answers, chrome, number};
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+        let find = |n: &Value| {
+            let found = n.as_i64().and_then(|n| self.groups.borrow().iter().find(|g| number(&g.id) == n).cloned());
+            found.ok_or_else(|| format!("No group with id: {}.", n.as_i64().map_or("none".to_string(), |n| n.to_string())))
+        };
+        let pages = |v: &Value| match v {
+            Value::Array(list) => list.iter().filter_map(|t| t.as_u64()).filter_map(|t| self.page_by_id(t as u32)).collect::<Vec<_>>(),
+            v => v.as_u64().and_then(|t| self.page_by_id(t as u32)).into_iter().collect(),
+        };
+        match call {
+            "tabGroups.query" => Ok(Value::Array(self.groups.borrow().iter().map(chrome).filter(|g| answers(g, &arg(0))).collect())),
+            "tabGroups.get" => find(&arg(0)).map(|g| chrome(&g)),
+            "tabGroups.update" => {
+                let group = find(&arg(0))?;
+                let props = arg(1);
+                if let Some(title) = props["title"].as_str() {
+                    self.rename_group(&group.id, title);
+                }
+                match props["collapsed"].as_bool() {
+                    Some(folded) if folded != group.collapsed => self.toggle_group(&group.id),
+                    _ => self.groups_changed(),
+                }
+                find(&arg(0)).map(|g| chrome(&g))
+            }
+            "tabGroups.move" => Err("Search can't move a tab group for an extension".into()),
+            "tabs.group" => {
+                let options = arg(0);
+                let tabs = pages(&options["tabIds"]);
+                if tabs.is_empty() {
+                    return Err("No tabs to group".into());
+                }
+                // Pins and private tabs are never in a group in Search.
+                if tabs.iter().any(|p| p.is_pinned() || self.tab(p, |t| t.private).unwrap_or(true)) {
+                    return Err("Pinned and private tabs can't be grouped".into());
+                }
+                let target = match options["groupId"].as_i64().filter(|n| *n != -1) {
+                    Some(n) => find(&json!(n))?.id,
+                    // A new group, as its menu makes one, without its name to type.
+                    None => self.new_group(&tabs[..1], false).ok_or("No tabs to group")?,
+                };
+                for page in &tabs {
+                    self.join(page, &target, None);
+                }
+                Ok(json!(number(&target)))
+            }
+            "tabs.ungroup" => {
+                for page in pages(&arg(0)) {
+                    self.join(&page, "", None);
+                }
+                Ok(Value::Null)
+            }
+            _ => Err(format!("{call} is not available")),
+        }
+    }
+
+    /// What changed in the groups since extensions were last told, told as Chrome tells it:
+    /// onCreated, onUpdated for a new title or fold, onRemoved (never onMoved, as on the Mac); to those that asked for
+    /// "tabGroups", by the first window, whose tabs they see.
+    pub fn ext_groups_told(&self) {
+        thread_local!(static TOLD: RefCell<Option<Vec<Value>>> = RefCell::default());
+        if !self.first {
+            return;
+        }
+        let now: Vec<Value> = self.groups.borrow().iter().map(crate::groups::chrome).collect();
+        let Some(known) = TOLD.replace(Some(now.clone())) else { return };
+        let ids: Vec<String> = self.exts.borrow().iter().filter(|e| e.info.enabled && e.has("tabGroups")).map(|e| e.info.id.clone()).collect();
+        let tell = |event: &str, group: &Value| ids.iter().for_each(|id| self.ext_emit(Some(id), event, json!([group]), false));
+        for group in &now {
+            match known.iter().find(|k| k["id"] == group["id"]) {
+                None => tell("tabGroups.onCreated", group),
+                Some(was) if was != group => tell("tabGroups.onUpdated", group),
+                _ => {}
+            }
+        }
+        for was in known.iter().filter(|k| !now.iter().any(|g| g["id"] == k["id"])) {
+            tell("tabGroups.onRemoved", was);
+        }
     }
 
     /// A proxy or a site that asks for a name and password. For a proxy an extension set, that
@@ -1741,9 +1825,12 @@ impl Browser {
                     .filter(|t| info["title"].as_str().is_none_or(|title| glob(title, t["title"].as_str().unwrap_or(""))))
                     .filter(|t| info["status"].as_str().is_none_or(|s| t["status"] == s))
                     .filter(|t| info["index"].as_u64().is_none_or(|i| t["index"] == i))
+                    .filter(|t| info["groupId"].as_i64().is_none_or(|g| t["groupId"] == g))
                     .collect();
                 reply(Ok(Value::Array(tabs)));
             }
+            c if c.starts_with("tabGroups.") && !self.ext(id, |e| e.has("tabGroups")).unwrap_or(false) => reply(Err(format!("{c} needs the \"tabGroups\" permission"))),
+            "tabs.group" | "tabs.ungroup" | "tabGroups.get" | "tabGroups.query" | "tabGroups.update" | "tabGroups.move" => reply(self.ext_groups(call, &args)),
             "tabs.get" => reply(self.target_page(&arg(0)).map(|p| self.tab_info(&p))),
             "tabs.getCurrent" => reply(Ok(match &ctx {
                 Ctx::Page(_, Some(page)) => self.tab_info(page),

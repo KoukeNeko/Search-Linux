@@ -16,6 +16,7 @@ mod float;
 mod windows;
 mod folders;
 mod fuzzy;
+mod groups;
 mod history;
 mod home;
 mod lighthouse;
@@ -92,6 +93,10 @@ struct Tab {
     folder: String,
     /// Where a pinned tab was when pinned; empty for one not pinned.
     home: String,
+    /// The tab group it is in (groups.rs), by its id; empty for none.
+    group: String,
+    /// The address its page was put away at by Ctrl+W, in its group (groups.rs).
+    put_away: String,
     /// The device toolbar's emulation, while it is up (devices.rs).
     device: Option<devices::Emu>,
 }
@@ -111,6 +116,10 @@ struct Browser {
     bars: adw::ToolbarView,
     list: gtk::ListBox,
     tab_menu: gio::Menu,
+    /// The tab menu's Move to Group, made for the tab it is opened on (groups.rs).
+    group_menu: gio::Menu,
+    /// The row's tab groups, in their order (groups.rs).
+    groups: RefCell<Vec<store::Group>>,
     field: gtk::Entry,
     suggestions: gtk::Popover,
     suggestion_list: gtk::ListBox,
@@ -311,7 +320,10 @@ impl Browser {
         header.pack_end(&ext_box);
 
         let tab_menu = gio::Menu::new();
-        tab_menu.append_section(None, &menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep"), ("Show Beside This Tab", "win.menu-split"), ("Move to Folder…", "win.menu-folder")]));
+        let tab_part = menu_of(&[("Pin Tab", "win.menu-pin"), ("Rename Tab…", "win.menu-rename"), ("Duplicate Tab", "win.menu-duplicate"), ("Put Tab to Sleep", "win.menu-sleep"), ("Show Beside This Tab", "win.menu-split"), ("Move to Folder…", "win.menu-folder")]);
+        let group_menu = gio::Menu::new();
+        tab_part.append_submenu(Some("Move to Group"), &group_menu);
+        tab_menu.append_section(None, &tab_part);
         tab_menu.append_section(None, &menu_of(&[("Close Tab", "win.menu-close")]));
         let tabs = adw::TabView::builder().menu_model(&tab_menu).build();
         let tab_bar = adw::TabBar::builder().view(&tabs).autohide(false).build();
@@ -417,6 +429,8 @@ impl Browser {
             bars,
             list,
             tab_menu,
+            group_menu,
+            groups: RefCell::default(),
             field,
             suggestions,
             suggestion_list,
@@ -634,7 +648,9 @@ impl Browser {
             page.set_icon(Some(&gio::ThemedIcon::new("user-not-tracked-symbolic")));
         }
         let id = self.next_tab.replace(self.next_tab.get() + 1);
-        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), device: None });
+        // A tab opened from a grouped one, a link's or a copy, is in its group (the Mac's opener).
+        let group = after.filter(|_| !private).and_then(|p| self.group_of(p)).unwrap_or_default();
+        self.state.borrow_mut().insert(page.clone(), Tab { id, holder, view: None, url: url.into(), private, shielded: false, named: false, seen: store::now(), folder: String::new(), home: String::new(), group, put_away: String::new(), device: None });
         if url.is_empty() && !private {
             self.show_home(&page);
         }
@@ -645,6 +661,8 @@ impl Browser {
     fn new_tab(self: &Rc<Self>, url: &str, private: bool) -> adw::TabPage {
         let beside = self.tabs.selected_page().filter(|_| self.settings.borrow().new_tab_next && !self.restoring.get());
         let page = self.add_page(url, None, private, beside.as_ref());
+        // Ctrl+T beside a grouped tab is in no group, as on the Mac.
+        self.tab(&page, |t| t.group.clear());
         self.tabs.set_selected_page(&page);
         // The first tab of a row is selected before its state exists.
         self.selected();
@@ -1895,7 +1913,7 @@ impl Browser {
 
     /// The tabs open now, as session.json keeps them.
     fn session(&self) -> store::Session {
-        let mut session = store::Session { tabs: Vec::new(), active: -1 };
+        let mut session = store::Session { tabs: Vec::new(), active: -1, groups: self.groups.borrow().clone() };
         let front = self.current();
         for page in self.pages() {
             // shortcut: a pin's home is taken at the first save after pinning, not the moment of it.
@@ -1920,8 +1938,11 @@ impl Browser {
             let title = page.title().to_string();
             let pin = page.is_pinned().then(|| title.chars().next().unwrap_or('•').to_uppercase().to_string());
             let folder = if pin.is_some() { folder } else { String::new() };
-            session.tabs.push(store::Entry { url, title, pin, touched, folder, home });
+            let group = self.group_of(&page).unwrap_or_default();
+            session.tabs.push(store::Entry { url, title, pin, touched, folder, home, group });
         }
+        // A group whose tabs are none of those written (private ones) isn't kept.
+        session.groups.retain(|g| session.tabs.iter().any(|t| t.group == g.id));
         session
     }
 
@@ -1940,7 +1961,7 @@ impl Browser {
 
     /// Last session's tabs come back, and only the one in front loads.
     fn restore(self: &Rc<Self>, opening: bool) {
-        let session: store::Session = if self.settings.borrow().restore { store::read("session.json") } else { store::Session { tabs: vec![], active: -1 } };
+        let session: store::Session = if self.settings.borrow().restore { store::read("session.json") } else { store::Session::default() };
         self.open_session(&session);
         // Started for a link: the link is the page in front, and last time's stays asleep.
         if opening {
@@ -1959,6 +1980,7 @@ impl Browser {
     /// A set of tabs in the row, none loaded yet.
     fn open_session(&self, session: &store::Session) {
         self.restoring.set(true);
+        self.groups.replace(session.groups.clone());
         let pages: Vec<_> = session
             .tabs
             .iter()
@@ -1970,6 +1992,8 @@ impl Browser {
                 }
                 if entry.pin.is_some() {
                     self.tab(&page, |t| (t.folder.clone_from(&entry.folder), t.home.clone_from(&entry.home)));
+                } else {
+                    self.tab(&page, |t| t.group.clone_from(&entry.group));
                 }
                 page
             })
@@ -1978,6 +2002,9 @@ impl Browser {
             self.tabs.set_selected_page(front);
         }
         self.restoring.set(false);
+        self.folders_changed();
+        // What extensions are told of the groups from now on is measured from these.
+        self.ext_groups_told();
     }
 
     fn connect(self: &Rc<Self>) {
@@ -1999,8 +2026,9 @@ impl Browser {
             }
             // Switching spaces takes tabs away without closing them.
             if let Some((url, false)) = b.tab(page, |t| (t.url.clone(), t.private)).filter(|t| closes && !t.0.is_empty() && !b.restoring.get()) {
-                // When it closed, for Clear History's range.
-                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: store::now(), folder: String::new(), home: String::new() });
+                // When it closed, for Clear History's range; its group, to come back into.
+                let group = b.group_leaving(page);
+                b.closed.borrow_mut().push(store::Entry { url, title: page.title().into(), pin: None, touched: store::now(), folder: String::new(), home: String::new(), group });
                 b.enable("reopen-tab", true);
             }
             if closes {
@@ -2043,11 +2071,15 @@ impl Browser {
             b.save_soon();
         });
         let b = self.clone();
-        self.tabs.connect_page_reordered(move |_, _, _| b.save_soon());
+        self.tabs.connect_page_reordered(move |_, page, at| {
+            b.group_reordered(page, at);
+            b.save_soon();
+        });
         let b = self.clone();
         self.tabs.connect_setup_menu(move |_, page| {
             if let Some(page) = page {
                 b.state_of("menu-pin", page.is_pinned());
+                b.fill_group_menu(page);
                 b.menu_page.replace(Some(page.clone()));
             }
         });
@@ -2106,6 +2138,7 @@ impl Browser {
             page.connect_pinned_notify(move |p| folders::tab_line(l.upcast_ref(), b2.settings.borrow().tabs_icons, p.is_pinned()));
             let row = gtk::ListBoxRow::builder().child(&line).build();
             Browser::drag_to_split(&row);
+            b.drop_on_row(&row);
             b.glance(&row, &page);
             b.memory_title(&row, &page, &title);
 
@@ -2113,6 +2146,7 @@ impl Browser {
             let (b2, r) = (b.clone(), row.clone());
             menu.connect_pressed(move |_, _, x, y| {
                 b2.state_of("menu-pin", page.is_pinned());
+                b2.fill_group_menu(&page);
                 b2.menu_page.replace(Some(page.clone()));
                 let popover = gtk::PopoverMenu::from_model(Some(&b2.tab_menu));
                 popover.set_parent(&r);
@@ -2146,6 +2180,9 @@ impl Browser {
             if let Some(page) = b.current() {
                 b.list.select_row(b.list.row_at_index(b.tabs.page_position(&page)).as_ref());
             }
+            // The groups looked at again once the row has changed: a group's last tab gone, a
+            // new tab among a group's put after them (groups.rs).
+            b.groups_soon();
         });
 
         // The field.
@@ -2290,7 +2327,12 @@ impl Browser {
         action!("new-private-tab", ["<Ctrl><Shift>n"], |b| drop(b.new_tab("", true)));
         action!("close-tab", ["<Ctrl>w"], |b| {
             if let Some(page) = b.current() {
-                b.close(&page);
+                // A grouped tab's page is put away first, its row kept (groups.rs).
+                if b.puts_away(&page) {
+                    b.put_away(&page);
+                } else {
+                    b.close(&page);
+                }
             }
         });
         action!("reopen-tab", ["<Ctrl><Shift>t"], |b| {
@@ -2298,8 +2340,11 @@ impl Browser {
             if let Some(last) = last {
                 let page = b.add_page(&last.url, Some(&last.title), false, None);
                 b.tabs.set_selected_page(&page);
+                b.group_returning(&page, &last.group);
             }
         });
+        action!("fold-groups", ["<Alt>bracketleft"], |b| b.fold_all_groups(true));
+        action!("unfold-groups", ["<Alt>bracketright"], |b| b.fold_all_groups(false));
         action!("duplicate-tab", ["<Ctrl>d"], |b| {
             if let Some(page) = b.current() {
                 b.duplicate(&page);
@@ -2695,6 +2740,7 @@ impl Browser {
                 b.save_soon();
             }
         });
+        self.group_actions();
         action!("menu-folder", none, |b| {
             let page = b.menu_page.borrow().clone();
             if let Some(page) = page {
@@ -2877,6 +2923,7 @@ fn menubar(app: &adw::Application, marks: &gio::Menu, spaces: &gio::Menu) -> gio
     );
     let view = menu(&[
         &[("Show Tabs in Sidebar", "win.tabs-in-sidebar"), ("Tabs as Icons Only", "win.tabs-icons"), ("Show Tab Memory on Hover", "win.tab-memory"), ("Hide Sidebar", "win.fold"), ("Toggle Floating Sidebar", "win.floating-sidebar"), ("Show Bookmarks Bar", "win.bookmarks-bar")],
+        &[("Fold All Groups", "win.fold-groups"), ("Unfold All Groups", "win.unfold-groups")],
         &[("Reload Page", "win.reload"), ("Reload From Origin", "win.reload-origin"), ("Clear Site Data and Reload…", "win.clear-site-reload"), ("Reading Mode", "win.reader"), ("Float Video", "win.float"), ("Float Videos From This Site", "win.float-here")],
         &[("Capture…", "win.capture"), ("Hide Elements…", "win.hide"), ("Hidden on This Site…", "win.hidden"), ("Block Ads on This Site", "win.shield"), ("Allow Pop-ups on This Site", "win.popups-here")],
         &[("Dark Pages on This Site", "win.dusk"), ("Style This Site…", "win.site-style")],

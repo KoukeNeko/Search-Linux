@@ -153,6 +153,27 @@ pub struct Entry {
     /// Where a pinned tab was when pinned (the Mac's PinDef.home): what it syncs as.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub home: String,
+    /// The tab group a tab not pinned is in (groups.rs), by the group's id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+/// A tab group (the Mac's TabGroup): a named run of ordinary tabs in a space's row, its tabs
+/// naming it by `id`. Kept with the row it is in, session.json's or a space's.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    /// A group saved without its folded state is an open one.
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Which of spaces::COLOURS washes it; 0 none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub colour: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -165,6 +186,8 @@ impl Entry {
 pub struct Session {
     pub tabs: Vec<Entry>,
     pub active: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
 }
 
 /// history.json
@@ -289,6 +312,8 @@ pub struct Settings {
     pub cards: bool,
     /// A peek stays with the tab it came from, hidden behind others (extras.rs); off, another tab puts it away.
     pub peek_stays: bool,
+    /// Ctrl+W closes a grouped tab on the first press, where it puts its page away first (groups.rs).
+    pub close_grouped_tabs: bool,
     /// A video being watched floats out when you leave its tab (float.rs).
     pub floats_on_leave: bool,
     /// Sites whose videos never float out by themselves (the Mac's Grounded).
@@ -420,6 +445,7 @@ impl Default for Settings {
             proxy: Proxy::default(),
             cards: false,
             peek_stays: false,
+            close_grouped_tabs: false,
             floats_on_leave: true,
             grounded: vec![],
             popups_allowed: vec![],
@@ -443,6 +469,9 @@ pub struct Space {
     pub tabs: Vec<Entry>,
     #[serde(default)]
     pub active: i32,
+    /// Its tab groups, while it isn't the space in use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
     /// Which of spaces::COLOURS washes its window; 0 none.
     #[serde(default)]
     pub colour: usize,

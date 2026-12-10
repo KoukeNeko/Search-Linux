@@ -270,6 +270,7 @@ impl Browser {
             b.restyle();
         });
         let peek_stays = self.switch("Peek stays with its tab", "A Shift-clicked link's peek hides behind another tab and is back with its own. Off, another tab puts it away", s.peek_stays, |b, on| b.settings.borrow_mut().peek_stays = on);
+        let close_grouped = self.switch("Ctrl+W closes grouped tabs in one press", "Off: Ctrl+W puts the page away and keeps the tab in its group. Reopen a closed tab with Ctrl+Shift+T", s.close_grouped_tabs, |b, on| b.settings.borrow_mut().close_grouped_tabs = on);
         let pulls = self.switch("Show GitHub pull request status on tabs", "An icon beside the title for open, draft, merged or closed pull requests, read from the pull request's header on github.com", s.pull_request_status, |b, on| {
             b.settings.borrow_mut().pull_request_status = on;
             b.pull_requests_shown(on);
@@ -343,7 +344,7 @@ impl Browser {
             }
         });
         general.add(&group("Search", &[engine.upcast_ref(), custom.upcast_ref(), keywords.upcast_ref(), suggest.upcast_ref(), commands.upcast_ref()]));
-        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), pulls.upcast_ref(), floats.upcast_ref(), one_window.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
+        general.add(&group("Tabs", &[restore.upcast_ref(), next.upcast_ref(), sidebar.upcast_ref(), autoscroll.upcast_ref(), single_keys.upcast_ref(), dusk.upcast_ref(), peek_stays.upcast_ref(), close_grouped.upcast_ref(), pulls.upcast_ref(), floats.upcast_ref(), one_window.upcast_ref(), sleep.upcast_ref(), closing.upcast_ref(), bar.upcast_ref(), theme.upcast_ref(), solid.upcast_ref(), picture.upcast_ref(), intensity.upcast_ref()]));
         // The Mac's Arc-style toolbar.
         let site_only = self.switch("Show only the site in the address bar", "searchbrowser.app, with a link before it that copies the whole address, the bar in the page's own colour. A click on it still gives you the whole address to type in", s.site_only_address, |b, on| {
             b.settings.borrow_mut().site_only_address = on;
