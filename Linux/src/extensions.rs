@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
+pub mod devtools;
+
 pub const SCHEME: &str = "chrome-extension";
 const API: &str = include_str!("ext_api.js");
 /// The message handler an extension's own pages talk through, in their main world.
@@ -956,6 +958,10 @@ impl Browser {
                 if !own {
                     return Err("Not available".into());
                 }
+                // A devtools page and its panels' frames get chrome.devtools for the tab they inspect.
+                if let Some(inspecting) = asker.as_ref().and_then(devtools::inspecting) {
+                    return Ok((format!("(function(){{{}SEARCH_EXT.devtools = {inspecting};\n{API}\n}})();\n", e.config("devtools", PAGE_HANDLER, &e.token)).into_bytes(), "text/javascript"));
+                }
                 let kind = if asker.is_some() && asker == e.background { "background" } else { "page" };
                 return Ok((e.api(kind, PAGE_HANDLER, &e.token).into_bytes(), "text/javascript"));
             }
@@ -1708,6 +1714,8 @@ impl Browser {
             }
             "runtime.sendNativeMessage" => self.ext_native_once(id, arg(0).as_str().unwrap_or(""), arg(1), reply),
             "runtime.connectNative" => self.ext_native_connect(id, arg(0).as_str().unwrap_or(""), arg(1).as_str().unwrap_or(""), reply),
+
+            c if c.starts_with("devtools.") => self.devtools_call(id, &ctx, c, &args, reply),
 
             // -- storage
             c if c.starts_with("storage.") => self.ext_storage(id, &c["storage.".len()..], &args, reply),
@@ -3471,6 +3479,7 @@ impl Browser {
             webkit::LoadEvent::Committed => {
                 self.ext_tab_event(page, "webNavigation.onCommitted", json!({"url": url, "transitionType": "link", "transitionQualifiers": []}));
                 self.ext_tab_event(page, "tabs.onUpdated", json!({"status": "loading", "url": url}));
+                self.devtools_navigated(page, &url);
             }
             webkit::LoadEvent::Finished => {
                 self.ext_tab_event(page, "webNavigation.onDOMContentLoaded", json!({"url": url}));
@@ -3502,6 +3511,7 @@ impl Browser {
             self.ext_toolbar();
         }
         self.ext_store_page();
+        self.devtools_follow();
     }
 
     /// The Web Store's page for an extension says Add to Search.

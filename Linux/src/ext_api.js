@@ -829,6 +829,107 @@
       management: { getSelf: call("management.getSelf"), getAll: call("management.getAll"), get: call("management.get"), setEnabled: quiet(undefined), uninstallSelf: call("management.uninstallSelf"), onInstalled: event("management.onInstalled"), onUninstalled: event("management.onUninstalled"), onEnabled: event("management.onEnabled"), onDisabled: event("management.onDisabled") },
     });
 
+    // chrome.devtools (the Mac's ExtensionDevtools), in a devtools page Search loaded for View ›
+    // Extension DevTools (extensions/devtools.rs) and in its panels. A panel is a frame of that
+    // page, laid over it when the window's panel is picked; it uses its parent's chrome.devtools,
+    // so onShown gets the panel's own window.
+    const devtools = (given) => {
+      const failed = (error) => [null, { isError: true, code: "E_FAILED", description: String(error?.message || error), details: [] }];
+      const unsupported = (name, callback) => settle(Promise.reject(new Error(`chrome.devtools.${name} is not supported by Search.`)), callback);
+      const inspectedWindow = {
+        tabId: given.tabId,
+        eval(expression, options, callback) {
+          if (typeof options === "function") [callback, options] = [options, undefined];
+          const response = send("devtools.inspectedWindow.eval", [String(expression), options || {}]).then((r) => (Array.isArray(r) ? r : failed("No reply from the inspected page")), failed);
+          if (typeof callback !== "function") {
+            return response.then(([value, info]) => {
+              if (info) throw new Error(info.value || info.description);
+              return value;
+            });
+          }
+          response.then(([value, info]) => callback(info ? undefined : value, info || undefined));
+        },
+        reload: (options) => send("devtools.inspectedWindow.reload", [options || {}]),
+        getResources: (callback) => unsupported("inspectedWindow.getResources", callback),
+        onResourceAdded: event("devtools.inspectedWindow.onResourceAdded"),
+        onResourceContentCommitted: event("devtools.inspectedWindow.onResourceContentCommitted"),
+      };
+      // WebKitGTK tells Search nothing of a page's requests: the log is empty and onRequestFinished never fires.
+      const network = {
+        onNavigated: event("devtools.network.onNavigated"),
+        onRequestFinished: event("devtools.network.onRequestFinished"),
+        getHAR: quiet({ version: "1.2", creator: { name: "Search", version: "1.0" }, pages: [], entries: [] }),
+      };
+      const made = new Map();
+      let shown = null;
+      let waiting = null;
+      const hide = () => {
+        const entry = shown === null ? null : made.get(shown);
+        shown = waiting = null;
+        if (!entry) return;
+        entry.frame.style.display = "none";
+        if (entry.loaded) entry.panel.onHidden.emit([]);
+      };
+      const show = (id) => {
+        const entry = made.get(id);
+        if (!entry) return void (waiting = id);
+        waiting = null;
+        if (shown === id) return;
+        if (shown !== null) hide();
+        shown = id;
+        if (entry.frame) {
+          entry.frame.style.display = "block";
+          if (entry.loaded) entry.panel.onShown.emit([entry.frame.contentWindow]);
+          return;
+        }
+        const frame = document.createElement("iframe");
+        frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0;z-index:2147483647;background:Canvas";
+        frame.addEventListener("load", () => {
+          entry.loaded = true;
+          if (shown === id) entry.panel.onShown.emit([frame.contentWindow]);
+        });
+        frame.src = url(entry.page);
+        entry.frame = frame;
+        (document.body || document.documentElement).appendChild(frame);
+      };
+      // From Search, as the window's panel is picked.
+      event("devtools.show").addListener(show);
+      event("devtools.hide").addListener(hide);
+      const panels = {
+        themeName: given.theme,
+        elements: { onSelectionChanged: event("devtools.panels.elements.onSelectionChanged") },
+        sources: { onSelectionChanged: event("devtools.panels.sources.onSelectionChanged") },
+        create(title, iconPath, pagePath, callback) {
+          const page = String(pagePath || "");
+          const created = send("devtools.panels.create", [String(title || ""), String(iconPath || ""), page]).then((id) => {
+            const panel = {
+              onShown: new Event(`devtools.panel.${id}.onShown`),
+              onHidden: new Event(`devtools.panel.${id}.onHidden`),
+              onSearch: new Event(`devtools.panel.${id}.onSearch`),
+              createStatusBarButton() {
+                throw new Error("DevTools status bar buttons are not supported by Search.");
+              },
+              show: () => send("devtools.panels.show", [id]),
+            };
+            made.set(id, { panel, page: page.replace(/^\//, ""), frame: null, loaded: false });
+            if (waiting === id) setTimeout(() => waiting === id && show(id), 0);
+            return panel;
+          });
+          return settle(created, callback);
+        },
+        openResource: (resource, line, column, callback) => unsupported("panels.openResource", typeof column === "function" ? column : callback),
+      };
+      const hub = { inspectedWindow, panels, network };
+      Object.defineProperty(globalThis, "__searchDevtools", { value: hub });
+      return hub;
+    };
+    if (C.devtools) {
+      try {
+        const hub = window.parent !== window ? window.parent.__searchDevtools : devtools(C.devtools);
+        if (hub) chrome.devtools = hub;
+      } catch (_) {}
+    }
+
     // An MV3 service worker runs here as a page: what only a worker has is filled in.
     if (C.kind === "background") {
       const load = (src) => {
